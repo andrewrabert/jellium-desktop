@@ -48,12 +48,12 @@ iced_core = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8c
 iced_runtime = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false }
 iced_widget = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["advanced", "canvas", "image", "wgpu"] }
 iced_wgpu = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["geometry", "image", "web-colors"] }
-gix = { version = "0.90", default-features = false, features = ["status", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["status", "sha1"] }
 interprocess = { version = "2", features = ["tokio"] }
 libc = "0.2"
-nix = { version = "0.31", features = ["event", "fs", "poll", "signal", "socket", "time", "uio", "user"] }
+nix = { version = "0.32", features = ["event", "fs", "poll", "signal", "socket", "time", "uio", "user"] }
 objc2 = "0.6"
-parking_lot = "0.12"
+parking_lot = "0.13"
 objc2-app-kit = "0.3"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDate", "CFRunLoop", "CFString"] }
 objc2-foundation = "0.3"
@@ -71,7 +71,7 @@ tracing = "0.1"
 wgpu = "=30.0.2"
 windows = "0.62"
 windows-core = "0.62"
-windows-sys = "0.61"
+windows-sys = "0.101"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [workspace.lints.rust]
