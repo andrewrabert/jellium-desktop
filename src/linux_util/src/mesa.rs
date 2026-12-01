@@ -33,7 +33,7 @@ const WORKAROUNDS: [Workaround; 2] = [
 /// value. `None` means leave the variable untouched. An existing value is
 /// kept verbatim and `flag` appended to it.
 fn debug_value_for(cef_major: u32, current: Option<&str>, flag: &str) -> Option<String> {
-    if cef_major != COMPRESSION_BROKEN_CEF_MAJOR {
+    if cef_major < COMPRESSION_BROKEN_CEF_MAJOR {
         return None;
     }
     match current.filter(|s| !s.is_empty()) {
@@ -45,7 +45,7 @@ fn debug_value_for(cef_major: u32, current: Option<&str>, flag: &str) -> Option<
 
 /// Export `AMD_DEBUG=nodcc` and `INTEL_DEBUG=noccs` to this process and
 /// everything it spawns (CEF's GPU process, mpv) when the loaded libcef is
-/// the affected major. Any other major leaves the environment alone. Must
+/// an affected major (156+). Earlier majors leave the environment alone. Must
 /// run on the main thread before CEF initialization and mpv boot, so both
 /// inherit it. Returns each variable it set, with its new value.
 pub fn apply_compression_workarounds(cef_major: u32) -> Vec<(&'static str, String)> {
@@ -67,11 +67,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_broken_major_is_patched() {
+    fn majors_from_the_floor_up_are_patched() {
         for flag in ["nodcc", "noccs"] {
             assert_eq!(debug_value_for(154, None, flag), None);
-            assert_eq!(debug_value_for(157, None, flag), None);
+            assert_eq!(debug_value_for(155, None, flag), None);
             assert_eq!(debug_value_for(156, None, flag), Some(flag.to_owned()));
+            assert_eq!(debug_value_for(157, None, flag), Some(flag.to_owned()));
+            assert_eq!(debug_value_for(158, None, flag), Some(flag.to_owned()));
         }
     }
 
