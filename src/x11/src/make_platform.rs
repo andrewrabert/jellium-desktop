@@ -43,7 +43,9 @@ impl Platform for X11Platform {
         _access: &jfn_platform_abi::LifecycleAccess,
         _mpv: *mut c_void,
     ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        crate::lifecycle::init()
+        crate::lifecycle::init()?;
+        jfn_linux_util::dbus::start();
+        Ok(())
     }
 
     fn cleanup(
@@ -118,7 +120,7 @@ impl Platform for X11Platform {
     }
 
     fn media_session(&self) -> &dyn jfn_platform_abi::MediaSink {
-        &jfn_mpris::MprisSink
+        &jfn_linux_util::mpris::MprisSink
     }
 
     fn mpv_host(&self) -> &dyn jfn_platform_abi::MpvHost {

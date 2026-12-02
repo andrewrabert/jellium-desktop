@@ -20,12 +20,15 @@ drm-fourcc = "2"
 iced_graphics.workspace = true
 jfn-input = { path = "../input" }
 jfn-mailbox = { path = "../mailbox" }
+jfn-mpv = { path = "../mpv" }
 jfn-platform-abi = { path = "../platform_abi" }
+jfn-playback = { path = "../playback" }
 khronos-egl = { version = "6", features = ["dynamic"] }
 libloading = "0.9"
 nix.workspace = true
 thiserror.workspace = true
 tiny-skia = "0.12"
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing.workspace = true
 xkbcommon = "0.9"
 zbus.workspace = true

@@ -463,7 +463,7 @@ pub fn cleanup() {
         }
     }
 
-    jfn_linux_util::idle_inhibit::cleanup();
+    jfn_linux_util::dbus::shutdown();
     crate::geometry::cleanup();
     crate::input_lifecycle::cleanup();
 

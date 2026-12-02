@@ -1365,4 +1365,5 @@ disallowed-methods = [
     { path = "wl_proxy::protocols::zwp_linux_explicit_synchronization_unstable_v1::zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1::send_destroy", reason = "swallows Result<(), ObjectError>; use try_send_*" },
     { path = "wl_proxy::protocols::zwp_linux_explicit_synchronization_unstable_v1::zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1::send_get_release", reason = "swallows Result<(), ObjectError>; use try_send_*" },
     { path = "wl_proxy::protocols::zwp_linux_explicit_synchronization_unstable_v1::zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1::send_set_acquire_fence", reason = "swallows Result<(), ObjectError>; use try_send_*" },
+    { path = "zbus::block_on", reason = "runs zbus's own hidden runtime; all D-Bus work belongs on the jfn_linux_util::dbus thread" },
 ]
