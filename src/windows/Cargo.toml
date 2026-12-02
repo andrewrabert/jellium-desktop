@@ -9,7 +9,6 @@ name = "jfn_windows"
 crate-type = ["rlib"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
-jfn-compositor-core = { path = "../compositor_core" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-mpv = { path = "../mpv" }
