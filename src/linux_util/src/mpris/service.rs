@@ -1,32 +1,20 @@
-//! MPRIS direct sink. A [`QueuedSink`] run by the playback sink harness on
-//! its consumer thread, holding a zbus blocking Connection. Each delivered
-//! PlaybackEvent updates the content/snapshot state and emits
-//! PropertiesChanged + Seeked signals.
-//!
-//! Method/property handlers run inline on zbus's reactor thread; outbound
-//! transport (Play/Pause/Stop/etc.) calls jfn_mpv_* directly. Next/
-//! Previous/Seek/SetPosition route to the JS UI via the registered exec_js
-//! callback.
-
-use async_io::block_on;
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zbus::blocking::Connection;
-use zbus::blocking::object_server::InterfaceRef;
+use tokio::sync::mpsc::UnboundedReceiver;
+use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
-use zbus::object_server::{Interface, SignalEmitter};
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::object_server::{Interface, InterfaceRef, SignalEmitter};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
-use crate::projection;
-use jfn_playback::sink_core::{self, QueuedSink};
+use super::projection;
+use jfn_playback::sink_core;
 use jfn_playback::{MediaMetadata, PlaybackEvent, PlaybackEventKind, PlaybackSnapshot};
 
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
-const BASE_SERVICE_NAME: &str = "org.mpris.MediaPlayer2.JelliumDesktop";
 // MPRIS clients poll Position and every event moves it, so it is never
 // part of a changed set
 const POLLED_PROPERTY: &str = "Position";
@@ -64,8 +52,8 @@ fn status_name(s: projection::MprisStatus) -> &'static str {
     }
 }
 
-fn insert_value(m: &mut HashMap<String, OwnedValue>, key: &str, v: Value<'_>) {
-    match OwnedValue::try_from(v) {
+fn insert_value(m: &mut HashMap<String, OwnedVariant>, key: &str, v: Variant<'_>) {
+    match OwnedVariant::try_from(v) {
         Ok(ov) => {
             m.insert(key.to_string(), ov);
         }
@@ -73,45 +61,44 @@ fn insert_value(m: &mut HashMap<String, OwnedValue>, key: &str, v: Value<'_>) {
     }
 }
 
-fn metadata_to_dict(meta: &MediaMetadata) -> HashMap<String, OwnedValue> {
+fn metadata_to_dict(meta: &MediaMetadata) -> HashMap<String, OwnedVariant> {
     let mut m = HashMap::new();
     // mpris:trackid is required by spec.
     if let Ok(track_id) = ObjectPath::try_from("/net/nullsum/JelliumDesktop/track/1") {
-        insert_value(&mut m, "mpris:trackid", Value::from(track_id));
+        insert_value(&mut m, "mpris:trackid", Variant::from(track_id));
     }
     if meta.duration_us > 0 {
-        insert_value(&mut m, "mpris:length", Value::from(meta.duration_us));
+        insert_value(&mut m, "mpris:length", Variant::from(meta.duration_us));
     }
     if !meta.title.is_empty() {
-        insert_value(&mut m, "xesam:title", Value::from(meta.title.as_str()));
+        insert_value(&mut m, "xesam:title", Variant::from(meta.title.as_str()));
     }
     if !meta.artist.is_empty() {
         insert_value(
             &mut m,
             "xesam:artist",
-            Value::from(vec![meta.artist.as_str()]),
+            Variant::from(vec![meta.artist.as_str()]),
         );
     }
     if !meta.album.is_empty() {
-        insert_value(&mut m, "xesam:album", Value::from(meta.album.as_str()));
+        insert_value(&mut m, "xesam:album", Variant::from(meta.album.as_str()));
     }
     if meta.track_number > 0 {
-        insert_value(&mut m, "xesam:trackNumber", Value::from(meta.track_number));
+        insert_value(
+            &mut m,
+            "xesam:trackNumber",
+            Variant::from(meta.track_number),
+        );
     }
     if !meta.art_data_uri.is_empty() {
         insert_value(
             &mut m,
             "mpris:artUrl",
-            Value::from(meta.art_data_uri.as_str()),
+            Variant::from(meta.art_data_uri.as_str()),
         );
     }
     m
 }
-
-// ============================================================================
-// Shared state — accessed by zbus reactor thread (interface impls) and the
-// event-pump thread (worker). Single Mutex; getters are read-only fast paths.
-// ============================================================================
 
 struct State {
     content: Content,
@@ -137,7 +124,7 @@ impl State {
     }
 
     /// metadata_active=false -> clean transport while nothing is loaded.
-    fn visible_metadata(&self) -> HashMap<String, OwnedValue> {
+    fn visible_metadata(&self) -> HashMap<String, OwnedVariant> {
         if self.derived().metadata_active {
             metadata_to_dict(&self.content.metadata)
         } else {
@@ -249,7 +236,7 @@ impl Player {
         2.0
     }
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         self.state.lock().visible_metadata()
     }
     #[zbus(property)]
@@ -286,54 +273,57 @@ impl Player {
     }
 }
 
-// ============================================================================
-// Queued sink
-// ============================================================================
-
-/// The MPRIS transport the harness drives: connects on `init`, releases the
-/// bus name on `teardown`.
-struct Transport {
-    service_name: String,
-    bus: Option<Bus>,
+pub(crate) enum Work {
+    Start { service_name: String },
+    Event(Box<PlaybackEvent>),
+    Stop,
 }
 
 /// A live session-bus registration.
 struct Bus {
     conn: Connection,
+    service_name: String,
     state: Arc<Mutex<State>>,
     iface: InterfaceRef<Player>,
-    last_props: HashMap<String, OwnedValue>,
+    last_props: HashMap<String, OwnedVariant>,
 }
 
-impl Transport {
-    fn new(service_suffix: &str) -> Self {
-        Transport {
-            service_name: format!("{BASE_SERVICE_NAME}{service_suffix}"),
-            bus: None,
+impl Bus {
+    async fn release(self) {
+        if let Err(e) = self.conn.release_name(self.service_name.as_str()).await {
+            eprintln!("mpris: release name {}: {e}", self.service_name);
         }
     }
 }
 
-impl QueuedSink for Transport {
-    fn init(&mut self) {
-        self.bus = connect(&self.service_name);
-    }
-
-    fn deliver(&mut self, ev: &PlaybackEvent) {
-        if let Some(bus) = &mut self.bus {
-            handle_event(ev, &bus.state, &bus.iface, &mut bus.last_props);
+pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
+    let mut bus: Option<Bus> = None;
+    while let Some(work) = rx.recv().await {
+        match work {
+            Work::Start { service_name } => {
+                if bus.is_none() {
+                    bus = connect(service_name).await;
+                }
+            }
+            Work::Event(ev) => {
+                if let Some(bus) = bus.as_mut() {
+                    handle_event(&ev, bus).await;
+                }
+            }
+            Work::Stop => {
+                if let Some(bus) = bus.take() {
+                    bus.release().await;
+                }
+            }
         }
     }
-
-    fn teardown(&mut self) {
-        if let Some(bus) = self.bus.take() {
-            let _ = bus.conn.release_name(self.service_name.as_str());
-        }
+    if let Some(bus) = bus.take() {
+        bus.release().await;
     }
 }
 
-fn connect(service_name: &str) -> Option<Bus> {
-    let conn = match Connection::session() {
+async fn connect(service_name: String) -> Option<Bus> {
+    let conn = match Connection::session().await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("mpris: session bus connect failed: {}", e);
@@ -341,7 +331,7 @@ fn connect(service_name: &str) -> Option<Bus> {
         }
     };
 
-    if let Err(e) = conn.object_server().at(MPRIS_PATH, Root) {
+    if let Err(e) = conn.object_server().at(MPRIS_PATH, Root).await {
         eprintln!("mpris: register root iface: {}", e);
         return None;
     }
@@ -350,19 +340,23 @@ fn connect(service_name: &str) -> Option<Bus> {
     let player = Player {
         state: Arc::clone(&state),
     };
-    if let Err(e) = conn.object_server().at(MPRIS_PATH, player) {
+    if let Err(e) = conn.object_server().at(MPRIS_PATH, player).await {
         eprintln!("mpris: register player iface: {}", e);
         return None;
     }
 
-    let iface = match conn.object_server().interface::<_, Player>(MPRIS_PATH) {
+    let iface = match conn
+        .object_server()
+        .interface::<_, Player>(MPRIS_PATH)
+        .await
+    {
         Ok(iface) => iface,
         Err(e) => {
             eprintln!("mpris: resolve player iface: {e}");
             return None;
         }
     };
-    let last_props = match player_properties(&iface) {
+    let last_props = match player_properties(&iface).await {
         Ok(props) => props,
         Err(e) => {
             eprintln!("mpris: initial property snapshot: {e}");
@@ -370,7 +364,7 @@ fn connect(service_name: &str) -> Option<Bus> {
         }
     };
 
-    if let Err(e) = conn.request_name(service_name) {
+    if let Err(e) = conn.request_name(service_name.as_str()).await {
         eprintln!("mpris: request name {}: {}", service_name, e);
         return None;
     }
@@ -378,27 +372,23 @@ fn connect(service_name: &str) -> Option<Bus> {
 
     Some(Bus {
         conn,
+        service_name,
         state,
         iface,
         last_props,
     })
 }
 
-fn handle_event(
-    ev: &PlaybackEvent,
-    state: &Arc<Mutex<State>>,
-    iface: &InterfaceRef<Player>,
-    last: &mut HashMap<String, OwnedValue>,
-) {
+async fn handle_event(ev: &PlaybackEvent, bus: &mut Bus) {
     let snap = ev.snapshot.clone();
 
     // last_snap_ tracks every snapshot so getPosition() reads the latest.
-    state.lock().snapshot = snap.clone();
+    bus.state.lock().snapshot = snap.clone();
 
     let mut do_recompute = false;
     let mut emit_seeked = false;
     {
-        let mut s = state.lock();
+        let mut s = bus.state.lock();
         match ev.kind {
             PlaybackEventKind::MetadataChanged => {
                 // Same-Id dedup: same-Id setMetadata is a semantic no-op
@@ -449,12 +439,12 @@ fn handle_event(
         }
     }
 
-    if do_recompute && let Err(e) = emit_properties_changed(iface, last) {
+    if do_recompute && let Err(e) = emit_properties_changed(&bus.iface, &mut bus.last_props).await {
         eprintln!("mpris: emit PropertiesChanged: {e}");
     }
 
     if emit_seeked
-        && let Err(e) = block_on(Player::seeked(iface.signal_emitter(), snap.position_us))
+        && let Err(e) = Player::seeked(bus.iface.signal_emitter(), snap.position_us).await
     {
         eprintln!("mpris: emit Seeked: {e}");
     }
@@ -462,22 +452,24 @@ fn handle_event(
 
 /// Every readable Player property, valued by the same getters that answer
 /// `org.freedesktop.DBus.Properties.Get`.
-fn player_properties(iface: &InterfaceRef<Player>) -> zbus::Result<HashMap<String, OwnedValue>> {
+async fn player_properties(
+    iface: &InterfaceRef<Player>,
+) -> zbus::Result<HashMap<String, OwnedVariant>> {
     let emitter = iface.signal_emitter();
     let conn = emitter.connection();
-    let props = block_on(
-        iface
-            .get()
-            .get_all(conn.object_server(), conn, None, emitter),
-    )?;
+    let props = iface
+        .get()
+        .await
+        .get_all(conn.object_server(), conn, None, emitter)
+        .await?;
     Ok(props)
 }
 
 /// Entries of `next` that are absent from `last` or hold a different value.
 fn changed_properties<'a>(
-    last: &HashMap<String, OwnedValue>,
-    next: &'a HashMap<String, OwnedValue>,
-) -> zbus::Result<HashMap<&'a str, Value<'a>>> {
+    last: &HashMap<String, OwnedVariant>,
+    next: &'a HashMap<String, OwnedVariant>,
+) -> zbus::Result<HashMap<&'a str, Variant<'a>>> {
     let mut changed = HashMap::new();
     for (name, value) in next {
         if name == POLLED_PROPERTY || last.get(name) == Some(value) {
@@ -490,38 +482,23 @@ fn changed_properties<'a>(
 
 /// One PropertiesChanged carrying every property whose value moved, after
 /// which `last` becomes the new baseline. Emits nothing when nothing moved.
-fn emit_properties_changed(
+async fn emit_properties_changed(
     iface: &InterfaceRef<Player>,
-    last: &mut HashMap<String, OwnedValue>,
+    last: &mut HashMap<String, OwnedVariant>,
 ) -> zbus::Result<()> {
-    let next = player_properties(iface)?;
+    let next = player_properties(iface).await?;
     let changed = changed_properties(last, &next)?;
     if !changed.is_empty() {
-        block_on(fdo::Properties::properties_changed(
+        fdo::Properties::properties_changed(
             iface.signal_emitter(),
             Player::name(),
             changed,
             Cow::Borrowed(&[]),
-        ))?;
+        )
+        .await?;
     }
     *last = next;
     Ok(())
-}
-
-// ============================================================================
-// start / stop
-// ============================================================================
-
-/// Run the MPRIS sink on the harness thread. `service_suffix` is appended to
-/// the base service name (`org.mpris.MediaPlayer2.JelliumDesktop<suffix>`).
-/// No-op if already running.
-pub(crate) fn start(service_suffix: &str) {
-    let suffix = service_suffix.to_owned();
-    sink_core::run_sink("mpris-sink", move || Transport::new(&suffix));
-}
-
-pub(crate) fn stop() {
-    sink_core::stop();
 }
 
 #[cfg(test)]
@@ -529,33 +506,33 @@ mod tests {
     use super::*;
 
     fn props<'a>(
-        entries: impl IntoIterator<Item = (&'a str, Value<'a>)>,
-    ) -> zbus::Result<HashMap<String, OwnedValue>> {
+        entries: impl IntoIterator<Item = (&'a str, Variant<'a>)>,
+    ) -> zbus::Result<HashMap<String, OwnedVariant>> {
         let mut out = HashMap::new();
         for (name, value) in entries {
-            out.insert(name.to_string(), OwnedValue::try_from(value)?);
+            out.insert(name.to_string(), OwnedVariant::try_from(value)?);
         }
         Ok(out)
     }
 
     fn dict<'a>(
-        entries: impl IntoIterator<Item = (&'a str, Value<'a>)>,
-    ) -> zbus::Result<Value<'static>> {
-        Ok(Value::from(props(entries)?))
+        entries: impl IntoIterator<Item = (&'a str, Variant<'a>)>,
+    ) -> zbus::Result<Variant<'static>> {
+        Ok(Variant::from(props(entries)?))
     }
 
     #[test]
     fn position_is_never_reported() -> zbus::Result<()> {
-        let last = props([("Position", Value::from(0i64))])?;
-        let next = props([("Position", Value::from(5i64))])?;
+        let last = props([("Position", Variant::from(0i64))])?;
+        let next = props([("Position", Variant::from(5i64))])?;
         assert!(changed_properties(&last, &next)?.is_empty());
         Ok(())
     }
 
     #[test]
     fn equal_values_are_dropped() -> zbus::Result<()> {
-        let last = props([("Rate", Value::from(1.0f64))])?;
-        let next = props([("Rate", Value::from(1.0f64))])?;
+        let last = props([("Rate", Variant::from(1.0f64))])?;
+        let next = props([("Rate", Variant::from(1.0f64))])?;
         assert!(changed_properties(&last, &next)?.is_empty());
         Ok(())
     }
@@ -563,22 +540,22 @@ mod tests {
     #[test]
     fn new_keys_are_reported() -> zbus::Result<()> {
         let last = HashMap::new();
-        let next = props([("CanPlay", Value::from(true))])?;
+        let next = props([("CanPlay", Variant::from(true))])?;
         let changed = changed_properties(&last, &next)?;
         assert_eq!(changed.len(), 1);
-        assert_eq!(changed.get("CanPlay"), Some(&Value::from(true)));
+        assert_eq!(changed.get("CanPlay"), Some(&Variant::from(true)));
         Ok(())
     }
 
     #[test]
     fn dict_values_compare_by_content() -> zbus::Result<()> {
         let a = dict([
-            ("xesam:title", Value::from("t")),
-            ("xesam:album", Value::from("a")),
+            ("xesam:title", Variant::from("t")),
+            ("xesam:album", Variant::from("a")),
         ])?;
         let b = dict([
-            ("xesam:album", Value::from("a")),
-            ("xesam:title", Value::from("t")),
+            ("xesam:album", Variant::from("a")),
+            ("xesam:title", Variant::from("t")),
         ])?;
         let last = props([("Metadata", a)])?;
         let next = props([("Metadata", b)])?;

@@ -169,7 +169,7 @@ pub(crate) fn cleanup(
     // KDE palette: KWin atomically drops the palette object with the
     // window. The scheme file is unlinked separately via
     // kde_palette::post_window_cleanup after mpv tears down the surface.
-    jfn_linux_util::idle_inhibit::cleanup();
+    jfn_linux_util::dbus::shutdown();
     rt.selections().cleanup();
     // Must precede root_window::cleanup: the menu's teardown ops go through
     // the root thread's queue.

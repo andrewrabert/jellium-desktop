@@ -5,8 +5,6 @@
 //! platform supplies only a [`QueuedSink`] whose `deliver` drives its
 //! native transport.
 //!
-//! The Linux MPRIS sink (jfn-mpris) has its own zbus-reactor thread and
-//! does not use [`run_sink`], but it shares [`MediaCommand`] /
 //! [`seek_to_ms`] so transport command semantics live in one place.
 
 // =====================================================================
@@ -89,7 +87,6 @@ impl PositionThrottle {
 
 // =====================================================================
 // Consumer-thread harness — used only by the macOS / Windows sinks; the
-// Linux MPRIS sink runs its own zbus thread.
 // =====================================================================
 
 mod harness {
