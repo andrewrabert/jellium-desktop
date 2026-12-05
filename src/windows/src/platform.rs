@@ -208,7 +208,7 @@ pub(crate) fn win_early_init() {}
 /// Poll interval for [`wait_for_hwnd`]'s bounded retry.
 const HWND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-/// Blocks up to 5s for mpv to create its window and publish its window-id,
+/// Waits up to 5s for mpv to create its window and publish its window-id,
 /// by retrying a sync libmpv property read — safe here specifically because
 /// this runs as ordinary sequential boot code, not from inside an mpv event
 /// callback (the deadlock risk the sync-API rule in AGENTS.md is about is
@@ -227,9 +227,8 @@ const HWND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// not merely falls back to a default background color. A short sleep-poll
 /// is the one safe option against a shared, destructively-read queue.
 ///
-/// The caller is the boot thread, outside the runtime; only the pause between
-/// polls enters it, as a timer on the shared runtime through `rt`.
-fn wait_for_hwnd(rt: &tokio::runtime::Handle) -> Option<HWND> {
+/// The pause between polls is a timer the boot task awaits.
+async fn wait_for_hwnd() -> Option<HWND> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let Ok(window_id_prop) = std::ffi::CString::new("window-id") else {
         return None;
@@ -248,15 +247,16 @@ fn wait_for_hwnd(rt: &tokio::runtime::Handle) -> Option<HWND> {
         if Instant::now() >= deadline {
             return None;
         }
-        rt.block_on(async { tokio::time::sleep(HWND_POLL_INTERVAL).await });
+        tokio::time::sleep(HWND_POLL_INTERVAL).await;
     }
 }
 
-pub(crate) fn win_init(
-    rt: &tokio::runtime::Handle,
-    _mpv: *mut c_void,
-) -> Result<(), jfn_platform_abi::PlatformInitError> {
-    let hwnd = match win_ensure_hwnd().or_else(|| wait_for_hwnd(rt)) {
+pub(crate) async fn win_init() -> Result<(), jfn_platform_abi::PlatformInitError> {
+    let acquired = match win_ensure_hwnd() {
+        Some(hwnd) => Some(hwnd),
+        None => wait_for_hwnd().await,
+    };
+    let hwnd = match acquired {
         Some(hwnd) => hwnd,
         None => {
             return Err(jfn_platform_abi::PlatformInitError::backend(
@@ -269,7 +269,7 @@ pub(crate) fn win_init(
     crate::window::republish()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window sample", e))?;
 
-    crate::render::init(rt, hwnd_from_raw(hwnd_raw))?;
+    crate::render::init(hwnd_from_raw(hwnd_raw)).await?;
 
     crate::window::start_notifier()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window notifier", e))?;
@@ -308,9 +308,8 @@ pub(crate) fn win_init(
 /// the mpv ingest worker, never from a window-message callback. Keeps the
 /// composition tree and surfaces alive and rebinds everything attached to the
 /// old HWND: the WndProc hook, the composition target, the input child window
-/// and the media session. `rt` is the shared runtime; the composition
-/// target's retry pause is a timer on it.
-pub(crate) fn win_on_window_handle_changed(rt: &tokio::runtime::Handle, id: i64) {
+/// and the media session.
+pub(crate) async fn win_on_window_handle_changed(id: i64) {
     if id <= 0 || jfn_playback::shutdown::jfn_shutting_down() {
         return;
     }
@@ -336,7 +335,7 @@ pub(crate) fn win_on_window_handle_changed(rt: &tokio::runtime::Handle, id: i64)
         Ok(hook) => STATE.lock().wndproc_hook_raw = hook.0 as usize,
         Err(error) => tracing::error!("VO window hook rebind failed: {error}"),
     }
-    if let Err(error) = crate::render::rebind(rt, hwnd) {
+    if let Err(error) = crate::render::rebind(hwnd).await {
         tracing::error!("VO composition target rebind failed: {error}");
     }
     crate::input::jfn_input_windows_recreate(raw);

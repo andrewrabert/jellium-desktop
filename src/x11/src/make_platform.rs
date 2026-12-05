@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use crate::registry::SurfaceId;
 use crate::surface;
 
+use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
 pub use jfn_platform_abi::{
     DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
@@ -40,23 +41,27 @@ impl Platform for X11Platform {
     // the paint tier resolves in the mpv host's prepare, before init
     fn early_init(&self) {}
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-        rt: &tokio::runtime::Handle,
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        rt: &'a tokio::runtime::Handle,
         _mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        crate::lifecycle::init()?;
-        jfn_linux_util::dbus::start(rt);
-        Ok(())
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move {
+            crate::lifecycle::init()?;
+            jfn_linux_util::dbus::start(rt);
+            Ok(())
+        })
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        crate::lifecycle::cleanup();
-        Ok(())
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async {
+            crate::lifecycle::cleanup().await;
+            Ok(())
+        })
     }
 
     // Runs after mpv_terminate_destroy: mpv's embedded window is gone, so the

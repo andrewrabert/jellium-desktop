@@ -111,9 +111,8 @@ enum DisplayEpoch {
 /// a drop-time concern: it happens mid-life, once mpv has connected, via
 /// [`restore_real_display`].
 struct ProxyState {
-    /// The accept loop, a task on the shared runtime, with that runtime:
-    /// `Drop` waits for the task there, from a thread that is not a worker.
-    acceptor: Option<(tokio::runtime::Handle, tokio::task::JoinHandle<()>)>,
+    /// The accept loop, a task on the shared runtime; [`stop`] awaits it.
+    acceptor: Option<tokio::task::JoinHandle<()>>,
     /// Ends the accept loop. A notification sent before the loop waits is
     /// kept as a permit, so a stop is never lost.
     stop: Arc<Notify>,
@@ -128,9 +127,6 @@ struct ProxyState {
 impl Drop for ProxyState {
     fn drop(&mut self) {
         self.stop.notify_one();
-        if let Some((rt, task)) = self.acceptor.take() {
-            let _ = rt.block_on(task);
-        }
         let _ = std::fs::remove_file(&self.fs_socket_path);
         if let Some(p) = &self.xauth_temp {
             let _ = std::fs::remove_file(p);
@@ -265,7 +261,7 @@ pub fn start(rt: &tokio::runtime::Handle) -> bool {
 
     tracing::info!(target: "Main", "x11 proxy listening on {new_display}");
     *guard = Some(ProxyState {
-        acceptor: Some((rt.clone(), acceptor)),
+        acceptor: Some(acceptor),
         stop,
         fs_socket_path: fs_path,
         xauth_temp,
@@ -312,13 +308,20 @@ pub fn restore_real_display() {
     }
 }
 
-/// Stop accepting new connections and clean up the socket + temp auth files
-/// (via [`ProxyState`]'s `Drop`). Established relays drain on their own when mpv
-/// closes its connection.
-pub fn stop() {
-    // Take out of the lock first, then drop outside it so the thread join in
-    // `Drop` never runs while holding the state mutex.
+/// Stop accepting new connections, wait for the accept loop to end, and clean
+/// up the socket + temp auth files (via [`ProxyState`]'s `Drop`). Established
+/// relays drain on their own when mpv closes its connection.
+pub async fn stop() {
+    // Take out of the lock first, so the wait for the accept loop never runs
+    // while holding the state mutex.
     let taken = state().lock().take();
+    let Some(mut taken) = taken else {
+        return;
+    };
+    taken.stop.notify_one();
+    if let Some(acceptor) = taken.acceptor.take() {
+        let _ = acceptor.await;
+    }
     drop(taken);
 }
 

@@ -238,11 +238,9 @@ impl Actor {
     }
 
     /// Requests shutdown and confirms termination, including TLS destructors.
-    ///
-    /// `rt` is the shared runtime; the caller is never one of its workers.
-    pub fn join(self, rt: &tokio::runtime::Handle) -> JoinOutcome {
+    pub async fn join(self) -> JoinOutcome {
         drop(self.tx.send(Work::Shutdown));
-        join_bounded(self.thread, self.exited, rt, SHUTDOWN_TIMEOUT)
+        join_bounded(self.thread, self.exited, SHUTDOWN_TIMEOUT).await
     }
 }
 
@@ -262,16 +260,12 @@ impl JoinOutcome {
 
 /// `exited` resolves, by value or by closing, once the thread's closure has
 /// ended; the join that follows only covers the thread's own epilogue.
-fn join_bounded(
+async fn join_bounded(
     thread: JoinHandle<()>,
     exited: oneshot::Receiver<()>,
-    rt: &tokio::runtime::Handle,
     timeout: Duration,
 ) -> JoinOutcome {
-    if rt
-        .block_on(async { tokio::time::timeout(timeout, exited).await })
-        .is_err()
-    {
+    if tokio::time::timeout(timeout, exited).await.is_err() {
         return JoinOutcome::TimedOut;
     }
     if thread.join().is_ok() {
@@ -1466,12 +1460,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (thread, exited) = reporting(|| {});
         assert_eq!(
-            super::join_bounded(thread, exited, rt.handle(), super::SHUTDOWN_TIMEOUT),
+            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
             super::JoinOutcome::Terminated
         );
         let (thread, exited) = reporting(|| std::panic::resume_unwind(Box::new("test panic")));
         assert_eq!(
-            super::join_bounded(thread, exited, rt.handle(), super::SHUTDOWN_TIMEOUT),
+            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
             super::JoinOutcome::Panicked
         );
     }
@@ -1484,7 +1478,7 @@ mod tests {
             rx.blocking_recv().unwrap_or_default();
         });
         assert_eq!(
-            super::join_bounded(thread, exited, rt.handle(), super::Duration::ZERO),
+            rt.block_on(super::join_bounded(thread, exited, super::Duration::ZERO)),
             super::JoinOutcome::TimedOut
         );
         // Release the worker after the bounded wait returns.

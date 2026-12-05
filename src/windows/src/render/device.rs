@@ -58,14 +58,10 @@ impl Devices {
     /// the whole create+attach+commit sequence as one unit, covers both that
     /// and the plain `CreateTargetForHwnd`-not-ready-yet race.
     ///
-    /// Blocks the calling thread (the mpv ingest thread, never a runtime
-    /// worker) for the whole retry; the pause between attempts is a timer on
-    /// `rt`, the shared runtime.
-    pub(crate) fn rebind(
-        &mut self,
-        rt: &tokio::runtime::Handle,
-        hwnd: HWND,
-    ) -> windows_core::Result<()> {
+    /// The whole retry runs on `&mut self`: [`super::rebind`] holds the
+    /// render lock from the first attempt to the last. Only the pause between
+    /// two attempts waits, as a timer the caller's task awaits.
+    pub(crate) async fn rebind(&mut self, hwnd: HWND) -> windows_core::Result<()> {
         self._target = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -85,9 +81,7 @@ impl Devices {
                 }
                 Err(e) if std::time::Instant::now() < deadline => {
                     tracing::warn!(target: "platform", "composition target rebind retrying after: {e:?}");
-                    rt.block_on(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -124,10 +118,12 @@ impl Devices {
     }
 }
 
-/// The process's wgpu device, opened at boot — by the shell overlay's start,
-/// before any surface exists — on the adapter this app picked. Chromium's GPU
-/// process is pinned to the same adapter on the command line, so no frame ever
-/// has to name it.
+/// The process's wgpu device, opened on first use on the adapter this app
+/// picked. Chromium's GPU process is pinned to the same adapter on the command
+/// line, so no frame ever has to name it.
+///
+/// The caller is whichever thread reaches for the device first; it has no
+/// runtime to await on, and the open does not wait.
 pub(crate) fn gpu() -> Option<&'static Surfaces> {
-    jfn_gpu_paint::surfaces()
+    Surfaces::init_now(None)
 }

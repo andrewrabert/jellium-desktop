@@ -31,8 +31,8 @@ pub fn install_early() {
 /// runtime from `--platform` / session env. Runs after logging init so
 /// the backend choice is logged. No-op on OSes whose backend
 /// [`install_early`] already installed. `rt` is the shared runtime, which the
-/// Linux backends are constructed with.
-pub fn install_from_cli(cli: &crate::cli::Cli, rt: &tokio::runtime::Handle) {
+/// X11 backend is constructed with.
+pub async fn install_from_cli(cli: &crate::cli::Cli, rt: &tokio::runtime::Handle) {
     #[cfg(target_os = "linux")]
     {
         let backend = match cli.linux.platform {
@@ -58,21 +58,30 @@ pub fn install_from_cli(cli: &crate::cli::Cli, rt: &tokio::runtime::Handle) {
             });
         }
 
-        let p: Box<dyn Platform> = match backend {
-            DisplayBackend::Wayland => jfn_wayland::make_platform::make_wayland_platform(
-                cli.linux.platform_paint.map(|p| match p {
+        // `early_started` is what the backend's `early_init` starts and
+        // cannot itself wait for.
+        let (p, early_started): (Box<dyn Platform>, _) = match backend {
+            DisplayBackend::Wayland => {
+                let paint = cli.linux.platform_paint.map(|p| match p {
                     jfn_linux_util::cli::Paint::Dmabuf => jfn_wayland::WlPaintOverride::Dmabuf,
                     jfn_linux_util::cli::Paint::Gpu => jfn_wayland::WlPaintOverride::Gpu,
                     jfn_linux_util::cli::Paint::Shm => jfn_wayland::WlPaintOverride::Shm,
-                }),
-                rt,
-            ),
-            DisplayBackend::X11 => jfn_x11::make_platform::make_x11_platform(rt),
+                });
+                let (p, decorations_probed) =
+                    jfn_wayland::make_platform::make_wayland_platform(paint);
+                (p, Some(decorations_probed))
+            }
+            DisplayBackend::X11 => (jfn_x11::make_platform::make_x11_platform(rt), None),
             _ => unreachable!(),
         };
         jfn_platform_abi::install(p);
         // SAFETY: installation is process-owner wiring before runtime acquisition.
         unsafe { jfn_platform_abi::get() }.early_init();
+        // Startup stays at this point until the probe has answered, as it did
+        // inside `early_init` when that call could block.
+        if let Some(early_started) = early_started {
+            early_started.await;
+        }
         tracing::info!(target: "Main", "Display backend: {}",
             if backend == DisplayBackend::Wayland { "wayland" } else { "x11" });
     }

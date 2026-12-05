@@ -37,7 +37,7 @@ pub struct Surfaces {
     can_import_shared: bool,
 }
 
-static INSTANCE: std::sync::OnceLock<Option<Surfaces>> = std::sync::OnceLock::new();
+static INSTANCE: tokio::sync::OnceCell<Option<Surfaces>> = tokio::sync::OnceCell::const_new();
 
 /// The process's one wgpu device, or `None` before the first
 /// [`Surfaces::init`] and on a machine with no usable adapter.
@@ -77,22 +77,41 @@ impl Surfaces {
     /// spawned, winning the loader-scan race that otherwise crashes NVIDIA
     /// proprietary (two threads reading a half-populated ICD dispatch table).
     ///
-    /// `rt` is the shared runtime: wgpu's adapter and device requests are
-    /// futures, and the first call blocks on them there. Callers are init
-    /// threads that may block, never a runtime worker.
-    pub fn init(
-        rt: &tokio::runtime::Handle,
-        producer: Option<ProducerId>,
-    ) -> Option<&'static Surfaces> {
+    /// wgpu's adapter and device requests are futures; the first caller
+    /// awaits them, and a caller racing it awaits that same open.
+    pub async fn init(producer: Option<ProducerId>) -> Option<&'static Surfaces> {
         INSTANCE
-            .get_or_init(|| match Self::open(rt, producer) {
-                Ok(surfaces) => Some(surfaces),
-                Err(e) => {
-                    tracing::info!("gpu_paint: device init failed: {e}");
-                    None
+            .get_or_init(|| async {
+                match Self::open(producer).await {
+                    Ok(surfaces) => Some(surfaces),
+                    Err(e) => {
+                        tracing::info!("gpu_paint: device init failed: {e}");
+                        None
+                    }
                 }
             })
+            .await
             .as_ref()
+    }
+
+    /// [`Self::init`] for a caller with nothing to await on: a thread of a
+    /// message loop the project does not choose (AppKit, Win32, CEF) that
+    /// reaches for the device on first use.
+    ///
+    /// Nothing here waits, and nothing here blocks. On the native backends
+    /// wgpu answers its adapter and device requests inside the call that
+    /// makes them; the futures are the shape of its API, not a wait. So the
+    /// open is polled once, by no executor and with no one to wake. An open
+    /// that is not complete after that poll — another thread is in the
+    /// middle of the same open — reads as no device for this call, and the
+    /// next call asks again.
+    pub fn init_now(producer: Option<ProducerId>) -> Option<&'static Surfaces> {
+        let mut open = std::pin::pin!(Self::init(producer));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match open.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(surfaces) => surfaces,
+            std::task::Poll::Pending => None,
+        }
     }
 
     /// Whether *this device* can import CEF's shared buffers.
@@ -104,15 +123,12 @@ impl Surfaces {
         self.can_import_shared
     }
 
-    fn open(
-        rt: &tokio::runtime::Handle,
-        producer: Option<shared::ProducerId>,
-    ) -> Result<Self, SurfaceLost> {
-        let (adapter, device_matched) = pick_adapter(rt, producer).ok_or(Kind::NoAdapter)?;
-        let instance = enumerated(rt).instance.clone();
+    async fn open(producer: Option<shared::ProducerId>) -> Result<Self, SurfaceLost> {
+        let (adapter, device_matched) = pick_adapter(producer).await.ok_or(Kind::NoAdapter)?;
+        let instance = enumerated().await.instance.clone();
         let info = adapter.get_info();
 
-        let opened = shared::open_device(rt, &adapter)?;
+        let opened = shared::open_device(&adapter).await?;
         let shared::Opened {
             device,
             queue,
@@ -208,9 +224,9 @@ impl Surfaces {
 /// answer *which* adapter to open — that needs a frame from the producer,
 /// which needs a browser. Opens no device and no surface, and warms the
 /// enumeration so the frame that does open the device pays nothing for it.
-/// The first enumeration blocks on `rt`, the shared runtime.
-pub fn any_adapter(rt: &tokio::runtime::Handle) -> bool {
-    !enumerated(rt).adapters.is_empty()
+/// The first caller awaits the enumeration.
+pub async fn any_adapter() -> bool {
+    !enumerated().await.adapters.is_empty()
 }
 
 /// The device-wide draw state every surface shares.
@@ -359,7 +375,7 @@ struct Enumerated {
     adapters: Vec<wgpu::Adapter>,
 }
 
-static ENUMERATED: std::sync::OnceLock<Enumerated> = std::sync::OnceLock::new();
+static ENUMERATED: tokio::sync::OnceCell<Enumerated> = tokio::sync::OnceCell::const_new();
 
 /// Enumerate the usable adapters once, and keep them.
 ///
@@ -370,31 +386,30 @@ static ENUMERATED: std::sync::OnceLock<Enumerated> = std::sync::OnceLock::new();
 /// than the startup overlay is on screen. So it happens once, at whichever
 /// call comes first (a platform's pre-flight [`any_adapter`], or [`Surfaces::init`]
 /// itself), and every later caller reuses the result.
-fn enumerated(rt: &tokio::runtime::Handle) -> &'static Enumerated {
-    ENUMERATED.get_or_init(|| {
-        let instance = build_instance();
-        // Callers are init threads that may block, never a runtime worker.
-        let adapters = rt
-            .block_on(instance.enumerate_adapters(native_backends()))
-            .into_iter()
-            .filter(|a| {
-                !matches!(
-                    a.get_info().device_type,
-                    wgpu::DeviceType::Cpu | wgpu::DeviceType::Other
-                )
-            })
-            .collect();
-        Enumerated { instance, adapters }
-    })
+async fn enumerated() -> &'static Enumerated {
+    ENUMERATED
+        .get_or_init(|| async {
+            let instance = build_instance();
+            let adapters = instance
+                .enumerate_adapters(native_backends())
+                .await
+                .into_iter()
+                .filter(|a| {
+                    !matches!(
+                        a.get_info().device_type,
+                        wgpu::DeviceType::Cpu | wgpu::DeviceType::Other
+                    )
+                })
+                .collect();
+            Enumerated { instance, adapters }
+        })
+        .await
 }
 
 /// Pick an adapter, and report whether it is the one CEF produces on. A
 /// mismatch is not fatal — it only means shared import is unavailable.
-fn pick_adapter(
-    rt: &tokio::runtime::Handle,
-    producer: Option<shared::ProducerId>,
-) -> Option<(wgpu::Adapter, bool)> {
-    let adapters = &enumerated(rt).adapters;
+async fn pick_adapter(producer: Option<shared::ProducerId>) -> Option<(wgpu::Adapter, bool)> {
+    let adapters = &enumerated().await.adapters;
 
     if let Some(want) = producer
         && let Some(found) = adapters.iter().find(|a| shared::adapter_matches(a, want))

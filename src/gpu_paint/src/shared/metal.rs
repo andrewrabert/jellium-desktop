@@ -19,22 +19,19 @@ pub(crate) fn adapter_matches(_adapter: &wgpu::Adapter, _want: ProducerId) -> bo
     true
 }
 
-/// The caller is an init thread that may block, never a runtime worker; the
-/// device request is awaited on `rt`, the shared runtime.
-pub(crate) fn open_device(
-    rt: &tokio::runtime::Handle,
-    adapter: &wgpu::Adapter,
-) -> Result<Opened, SurfaceLost> {
-    let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("jfn_gpu_paint device"),
-        required_features: wgpu::Features::empty(),
-        // Adapter limits — the swapchain may be larger than the downlevel
-        // 2048×2048 cap on modern displays.
-        required_limits: adapter.limits(),
-        experimental_features: wgpu::ExperimentalFeatures::default(),
-        memory_hints: wgpu::MemoryHints::Performance,
-        trace: wgpu::Trace::Off,
-    }))?;
+pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("jfn_gpu_paint device"),
+            required_features: wgpu::Features::empty(),
+            // Adapter limits — the swapchain may be larger than the downlevel
+            // 2048×2048 cap on modern displays.
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        })
+        .await?;
     Ok(Opened {
         device,
         queue,

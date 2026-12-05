@@ -187,7 +187,7 @@ pub enum ProxyStartError {
     AlreadyStarted,
 }
 
-pub fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
+pub async fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
     // Capture upstream BEFORE the caller overrides WAYLAND_DISPLAY, so S_app
     // connects to the real compositor rather than our own socket.
     let upstream = std::env::var("WAYLAND_DISPLAY").ok();
@@ -199,7 +199,7 @@ pub fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
         .spawn(move || run_app_state(rt, tx_app, upstream_for_thread))
         .map_err(ProxyStartError::Spawn)?;
     let startup = rx_app
-        .blocking_recv()
+        .await
         .map_err(|_| ProxyStartError::Exited)?
         .map_err(ProxyStartError::Startup)?;
     rt.proxy()

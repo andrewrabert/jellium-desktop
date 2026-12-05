@@ -16,31 +16,38 @@ struct Backend {
 }
 
 impl Platform for Backend {
-    fn init(
-        &self,
-        _access: &LifecycleAccess,
-        _rt: &tokio::runtime::Handle,
+    fn init<'a>(
+        &'a self,
+        _access: &'a LifecycleAccess,
+        _rt: &'a tokio::runtime::Handle,
         _mpv: *mut c_void,
-    ) -> Result<(), PlatformInitError> {
-        self.events.lock().push("acquired host");
-        match self.outcome {
-            Outcome::Success | Outcome::DetachFailure => Ok(()),
-            Outcome::Failure => Err(PlatformInitError::backend(
-                "after host acquisition",
-                std::io::Error::other("injected"),
-            )),
-            Outcome::Panic => panic!("injected panic after host acquisition"),
-        }
+    ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>> {
+        Box::pin(async move {
+            self.events.lock().push("acquired host");
+            match self.outcome {
+                Outcome::Success | Outcome::DetachFailure => Ok(()),
+                Outcome::Failure => Err(PlatformInitError::backend(
+                    "after host acquisition",
+                    std::io::Error::other("injected"),
+                )),
+                Outcome::Panic => panic!("injected panic after host acquisition"),
+            }
+        })
     }
-    fn cleanup(&self, _access: &LifecycleAccess) -> Result<(), DetachError> {
-        self.events.lock().push("detach backend");
-        match self.outcome {
-            Outcome::DetachFailure => Err(DetachError::new(
-                "backend detach",
-                std::io::Error::other("injected"),
-            )),
-            Outcome::Success | Outcome::Failure | Outcome::Panic => Ok(()),
-        }
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), DetachError>> {
+        Box::pin(async move {
+            self.events.lock().push("detach backend");
+            match self.outcome {
+                Outcome::DetachFailure => Err(DetachError::new(
+                    "backend detach",
+                    std::io::Error::other("injected"),
+                )),
+                Outcome::Success | Outcome::Failure | Outcome::Panic => Ok(()),
+            }
+        })
     }
     fn post_window_cleanup(&self, _access: &LifecycleAccess) -> Result<(), HostReleaseError> {
         self.events.lock().push("release host");
@@ -187,8 +194,9 @@ fn prepared(outcome: Outcome) -> (&'static Backend, PreparedPlatform) {
     )
 }
 
-/// Multi-thread, as the process's shared runtime is: cleanup's bounded wait
-/// blocks on its handle, and only a worker can drive that wait's timer.
+/// Multi-thread, as the process's shared runtime is. Each test thread enters
+/// it once per awaited lifecycle step, as the main thread does for its whole
+/// life.
 fn shared_runtime() -> tokio::runtime::Runtime {
     match tokio::runtime::Builder::new_multi_thread()
         .enable_time()
@@ -205,22 +213,22 @@ fn partial_acquisition_failure_and_panic_preserve_ordered_rollback() {
     let rt = shared_runtime();
     for outcome in [Outcome::Failure, Outcome::Panic] {
         let (backend, prepared) = prepared(outcome);
-        let (error, prepared) = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
-            Ok(_) => panic!("fault injection unexpectedly succeeded"),
-            Err(failure) => failure,
-        };
+        let (error, prepared) =
+            match rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut())) {
+                Ok(_) => panic!("fault injection unexpectedly succeeded"),
+                Err(failure) => failure,
+            };
         assert!(matches!(
             (outcome, error),
             (Outcome::Failure, PlatformInitError::Backend { .. })
                 | (Outcome::Panic, PlatformInitError::Panicked)
         ));
         assert!(
-            prepared
-                .cleanup(|| {
-                    backend.events.lock().push("terminate mpv");
-                    Ok::<(), ()>(())
-                })
-                .is_ok()
+            rt.block_on(prepared.cleanup(async {
+                backend.events.lock().push("terminate mpv");
+                Ok::<(), ()>(())
+            }))
+            .is_ok()
         );
         assert_eq!(
             *backend.events.lock(),
@@ -239,7 +247,7 @@ fn busy_cleanup_returns_backend_and_window_owner_for_retry() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
     let rt = shared_runtime();
-    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
+    let runtime = match rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut())) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
@@ -254,13 +262,13 @@ fn busy_cleanup_returns_backend_and_window_owner_for_retry() {
         }
     }
     let window = WindowOwner(backend);
-    let (runtime, terminate) = match runtime.cleanup_with_timeout(
-        move || {
+    let (runtime, terminate) = match rt.block_on(runtime.cleanup_with_timeout(
+        async move {
             drop(window);
             Ok::<(), ()>(())
         },
         std::time::Duration::ZERO,
-    ) {
+    )) {
         Ok(()) => panic!("cleanup ran with a dependent alive"),
         Err(PlatformCleanupError::Busy { runtime, terminate }) => (runtime, terminate),
         Err(PlatformCleanupError::Termination { .. }) => panic!("termination attempted while busy"),
@@ -274,15 +282,14 @@ fn busy_cleanup_returns_backend_and_window_owner_for_retry() {
     );
     drop(dependent);
     assert!(
-        runtime
-            .cleanup(|| {
-                assert!(
-                    try_lease().is_none(),
-                    "cleanup must revoke new native work before window termination"
-                );
-                terminate()
-            })
-            .is_ok()
+        rt.block_on(runtime.cleanup(async {
+            assert!(
+                try_lease().is_none(),
+                "cleanup must revoke new native work before window termination"
+            );
+            terminate.await
+        }))
+        .is_ok()
     );
     assert_eq!(
         *backend.events.lock(),
@@ -300,7 +307,7 @@ fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
     let rt = shared_runtime();
-    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
+    let runtime = match rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut())) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
@@ -332,12 +339,11 @@ fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
         Ok(Ok(()))
     ));
     assert!(
-        runtime
-            .cleanup(|| {
-                backend.events.lock().push("terminate mpv");
-                Ok::<(), ()>(())
-            })
-            .is_ok()
+        rt.block_on(runtime.cleanup(async {
+            backend.events.lock().push("terminate mpv");
+            Ok::<(), ()>(())
+        }))
+        .is_ok()
     );
     assert!(rt.block_on(callback).is_ok());
     assert_eq!(
@@ -357,17 +363,17 @@ fn failed_window_termination_retains_host_and_retry_skips_backend_detachment() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
     let rt = shared_runtime();
-    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
+    let runtime = match rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut())) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
     let captured_owner = std::sync::Arc::new(());
     let observer = std::sync::Arc::downgrade(&captured_owner);
-    let pending: crate::blocking::Work = Box::new(move || {
+    let pending: crate::blocking::Work = Box::pin(async move {
         backend.events.lock().push("terminate mpv");
         drop(captured_owner);
     });
-    let (pending, post_window) = match runtime.cleanup(|| Err(pending)) {
+    let (pending, post_window) = match rt.block_on(runtime.cleanup(async { Err(pending) })) {
         Err(PlatformCleanupError::Termination { error, post_window }) => (error, post_window),
         _ => panic!("termination failure lost its remaining cleanup phase"),
     };
@@ -377,12 +383,11 @@ fn failed_window_termination_retains_host_and_retry_skips_backend_detachment() {
         "failed termination must retain its captured owner"
     );
     assert!(
-        post_window
-            .retry(|| {
-                pending();
-                Ok::<(), ()>(())
-            })
-            .is_ok()
+        rt.block_on(post_window.retry(async {
+            pending.await;
+            Ok::<(), ()>(())
+        }))
+        .is_ok()
     );
     assert!(observer.upgrade().is_none());
     assert_eq!(
@@ -401,14 +406,14 @@ fn failed_backend_detachment_still_terminates_and_releases_the_host() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::DetachFailure);
     let rt = shared_runtime();
-    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
+    let runtime = match rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut())) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
-    match runtime.cleanup(|| {
+    match rt.block_on(runtime.cleanup(async {
         backend.events.lock().push("terminate mpv");
         Ok::<(), ()>(())
-    }) {
+    })) {
         Err(PlatformCleanupError::Detach { rest: Ok(()), .. }) => {}
         _ => panic!("detach failure was not reported with the later phases' outcome"),
     }

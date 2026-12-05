@@ -49,15 +49,15 @@ pub struct ApplicationActions {
     ) -> Result<(), jfn_platform_abi::MenuOpenError>,
 }
 
-/// Owns its surface and actor. Drop requests a bounded stop. Unconfirmed
-/// termination pins the platform lease instead of allowing native destruction.
+/// Owns its surface and actor. [`Shell::shutdown`] stops the actor within a
+/// bound and frees the surface. Drop cannot wait: it requests the stop and
+/// pins the platform lease, as any unconfirmed termination does, instead of
+/// allowing native destruction.
 #[must_use = "the shell owns a render thread and native surface"]
 pub struct Shell {
     actor: Option<Actor>,
     surface: SurfaceHandle,
     platform: Option<jfn_platform_abi::PlatformLease>,
-    /// The shared runtime; the bounded shutdown wait runs on it.
-    rt: tokio::runtime::Handle,
     subscriptions: Option<Subscriptions>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -72,29 +72,27 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 #[must_use = "the application must choose how to handle renderer readiness"]
 pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
-    /// Called on the main thread; the wait itself runs wherever the platform
-    /// runs blocking work, never on a worker of `rt`.
-    pub fn wait(
+    /// Awaited on the main thread; the wait itself runs wherever the platform
+    /// runs work the main loop must stay serviced for.
+    pub async fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
-        rt: &tokio::runtime::Handle,
         timeout: std::time::Duration,
     ) -> Result<(), ReadinessError> {
         use tokio::sync::oneshot::error::TryRecvError;
         let (sender, mut receiver) = oneshot::channel();
-        let rt = rt.clone();
         let ready = self.0;
         platform
             .platform()
-            .run_blocking(Box::new(move || {
-                let waited = rt.block_on(async { tokio::time::timeout(timeout, ready).await });
-                let result = match waited {
+            .run_blocking(Box::pin(async move {
+                let result = match tokio::time::timeout(timeout, ready).await {
                     Ok(Ok(result)) => result.map_err(ReadinessError::Renderer),
                     Ok(Err(_closed)) => Err(ReadinessError::Receive(TryRecvError::Closed)),
                     Err(_elapsed) => Err(ReadinessError::Receive(TryRecvError::Empty)),
                 };
                 drop(sender.send(result));
             }))
+            .await
             .map_err(ReadinessError::Worker)?;
         receiver.try_recv().map_err(ReadinessError::Receive)?
     }
@@ -164,9 +162,8 @@ pub(crate) fn publish_no_overlay() {
 /// The returned readiness receiver reports renderer startup independently of
 /// surface and thread acquisition. The application chooses its failure policy.
 /// Must run after `Platform::init` and before `CefInitialize`.
-pub fn shell_start(
+pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
-    rt: &tokio::runtime::Handle,
     metadata: metadata::ApplicationMetadata,
     actions: ApplicationActions,
 ) -> Result<(Shell, Readiness), StartError> {
@@ -174,7 +171,7 @@ pub fn shell_start(
     CLAIMED
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
-    if jfn_gpu_paint::Surfaces::init(rt, None).is_none() {
+    if jfn_gpu_paint::Surfaces::init(None).await.is_none() {
         publish_no_overlay();
         return Err(StartError::NoAdapter);
     }
@@ -189,10 +186,37 @@ pub fn shell_start(
         actor: None,
         surface,
         platform: Some(platform.lease()),
-        rt: rt.clone(),
         subscriptions: None,
         _thread: std::marker::PhantomData,
     };
+    // The shell's teardown waits, so it is awaited here on every path that
+    // does not hand the shell to the caller, an unwinding one included.
+    let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        attach(&mut shell, platform, metadata, actions)
+    }));
+    let failed = match attached {
+        Ok(Ok(readiness)) => return Ok((shell, readiness)),
+        Ok(Err(error)) => Ok(error),
+        Err(panic) => Err(panic),
+    };
+    if let Err(error) = shell.shutdown().await {
+        tracing::error!("shell drop: {error}");
+    }
+    match failed {
+        Ok(error) => Err(error),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// The part of [`shell_start`] that runs once the shell owns its surface.
+fn attach(
+    shell: &mut Shell,
+    platform: &jfn_platform_abi::PlatformRuntime,
+    metadata: metadata::ApplicationMetadata,
+    actions: ApplicationActions,
+) -> Result<Readiness, StartError> {
+    let plat = platform.platform();
+    let surface = shell.surface;
     jfn_platform_abi::stack::occupy(Plane::ShellOverlay, surface)?;
     *SURFACE.lock() = Some(surface);
 
@@ -227,28 +251,23 @@ pub fn shell_start(
         _window: window,
         _refresh: refresh,
     });
-    Ok((shell, Readiness(ready_rx)))
+    Ok(Readiness(ready_rx))
 }
 
 impl Shell {
-    pub fn shutdown(mut self) -> Result<(), ShellShutdownError> {
-        self.stop()
-    }
-
-    fn stop(&mut self) -> Result<(), ShellShutdownError> {
-        let Some(platform) = self.platform.take() else {
+    pub async fn shutdown(mut self) -> Result<(), ShellShutdownError> {
+        let Some(platform) = self.close() else {
             return Ok(());
         };
-        CLOSED.store(true, std::sync::atomic::Ordering::Release);
-        self.subscriptions.take();
-        // Serialize with any window callback that already obtained the surface.
-        *SURFACE.lock() = None;
         let result = if let Some(actor) = self.actor.take() {
             let (sender, mut receiver) = oneshot::channel();
-            let rt = self.rt.clone();
-            if let Err(error) = platform.platform().run_blocking(Box::new(move || {
-                let _delivery = sender.send(actor.join(&rt));
-            })) {
+            let joined = platform
+                .platform()
+                .run_blocking(Box::pin(async move {
+                    let _delivery = sender.send(actor.join().await);
+                }))
+                .await;
+            if let Err(error) = joined {
                 tracing::error!("shell shutdown: {error}");
                 error.abandon();
             }
@@ -266,12 +285,28 @@ impl Shell {
         platform.platform().free_surface(self.surface);
         Ok(unstacked?)
     }
+
+    /// Detaches the shell from the process; `None` once it already is.
+    fn close(&mut self) -> Option<jfn_platform_abi::PlatformLease> {
+        let platform = self.platform.take()?;
+        CLOSED.store(true, std::sync::atomic::Ordering::Release);
+        self.subscriptions.take();
+        // Serialize with any window callback that already obtained the surface.
+        *SURFACE.lock() = None;
+        Some(platform)
+    }
 }
 impl Drop for Shell {
     fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::error!("shell drop: {error}");
+        let Some(platform) = self.close() else {
+            return;
+        };
+        if let Some(actor) = self.actor.take() {
+            actor.post(Work::Shutdown);
         }
+        // Nothing here confirms the render thread ended.
+        let _ = Box::leak(Box::new(platform));
+        tracing::error!("shell drop: termination unconfirmed");
     }
 }
 

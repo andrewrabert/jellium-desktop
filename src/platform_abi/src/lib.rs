@@ -57,7 +57,7 @@ pub use menu::{
     MenuScript, MenuSelection, MenuShutdownError, PopupSurface, menu_has_selectable,
     menu_initial_row, menu_scripts,
 };
-pub use mpv_host::{DefaultMpvHost, MpvHost, VoWait};
+pub use mpv_host::{DefaultMpvHost, MpvHost, VoPump, VoWait};
 pub use osr_popup::{NoOsrPopup, OsrPopupSurface};
 pub use paint::{Content, FrameRetry, FrameSource, PaintFrame, Presented, Superseded};
 pub use selection::{OnText, PrimarySelection};
@@ -82,8 +82,8 @@ pub use signal::SignalGuard;
 // Main-thread park (non-macOS default for run_main_loop/wake_main_loop)
 // =====================================================================
 //
-// Non-macOS backends have no native run loop to block the process main
-// thread on. The default `Platform::run_main_loop` parks here until the
+// Non-macOS backends have no native run loop to keep the process main
+// thread in. The default `Platform::run_main_loop` waits here until the
 // shutdown manager calls `wake_main_loop`, at which point main runs the
 // teardown tail. A latching `tokio::sync::Notify` permit is enough — it's a
 // single dedicated wait with one waiter, so no fd is needed and there's no
@@ -92,11 +92,11 @@ pub use signal::SignalGuard;
 
 static MAIN_PARK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Block until [`main_park_signal`] is called. Returns immediately if the
+/// Wait until [`main_park_signal`] is called. Returns immediately if the
 /// signal already fired (latched), so a wake racing ahead of the wait is
-/// not lost. Must not be called from a runtime worker thread.
-pub fn main_park_wait(rt: &tokio::runtime::Handle) {
-    rt.block_on(MAIN_PARK.notified());
+/// not lost.
+pub async fn main_park_wait() {
+    MAIN_PARK.notified().await;
     // Put the permit back: the signal stays latched for any later wait.
     MAIN_PARK.notify_one();
 }
@@ -428,6 +428,10 @@ pub trait TitlebarControls: Send + Sync {
     fn start_resize(&self, edge: c_int);
 }
 
+/// The future an async method of an object-safe trait returns. Its caller
+/// awaits it where it was made, so it is not required to be `Send`.
+pub type LocalBoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+
 /// Process-wide platform handle.
 ///
 /// A default body here expresses shared mechanism or an absence the type
@@ -462,13 +466,16 @@ pub trait Platform: Send + Sync {
     fn early_init(&self);
     /// `mpv` is the opaque libmpv `mpv_handle` — a raw C handle, stays raw.
     /// `rt` is the shared runtime; backends spawn their tasks on it.
-    fn init(
-        &self,
-        access: &LifecycleAccess,
-        rt: &tokio::runtime::Handle,
+    fn init<'a>(
+        &'a self,
+        access: &'a LifecycleAccess,
+        rt: &'a tokio::runtime::Handle,
         mpv: *mut c_void,
-    ) -> Result<(), PlatformInitError>;
-    fn cleanup(&self, access: &LifecycleAccess) -> Result<(), DetachError>;
+    ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>>;
+    fn cleanup<'a>(
+        &'a self,
+        access: &'a LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), DetachError>>;
     fn post_window_cleanup(&self, access: &LifecycleAccess) -> Result<(), HostReleaseError>;
 
     // Per-surface
@@ -534,7 +541,9 @@ pub trait Platform: Send + Sync {
     // Fullscreen
     /// Observed mpv native-window replacement. Hosts with an app-owned window
     /// need no rebind; Windows attaches its overlay/input/media to mpv's HWND.
-    fn on_window_handle_changed(&self, _id: i64) {}
+    fn on_window_handle_changed(&self, _id: i64) -> LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 
     fn set_fullscreen(&self, v: bool);
     fn toggle_fullscreen(&self);
@@ -564,11 +573,11 @@ pub trait Platform: Send + Sync {
     ) -> Result<PlacedGeometry, geometry::ClampError>;
 
     fn pump(&self);
-    /// Block the process main thread until [`wake_main_loop`] is called.
-    /// Default parks on the process-wide [`main_park_wait`]; macOS overrides
+    /// Keep the process main thread here until [`wake_main_loop`] is called.
+    /// Default awaits the process-wide [`main_park_wait`]; macOS overrides
     /// with `[NSApp run]`.
-    fn run_main_loop(&self, rt: &tokio::runtime::Handle) {
-        main_park_wait(rt);
+    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(main_park_wait())
     }
     /// Release [`run_main_loop`] so main can run the teardown tail. Safe from
     /// any thread. Default signals [`main_park_signal`]; macOS overrides to
@@ -623,13 +632,15 @@ pub trait Platform: Send + Sync {
     /// Open a filesystem path in the OS file manager.
     fn open_path(&self, path: &Path);
 
-    /// Run `f` to completion without deadlocking work that needs the
+    /// Run `work` to completion without deadlocking work that needs the
     /// main thread (e.g. mpv's VO uninit doing `DispatchQueue.main.sync`).
-    /// Default runs `f` inline; macOS runs it on a side thread while main
-    /// pumps its run loop.
-    fn run_blocking(&self, f: Box<dyn FnOnce() + Send>) -> Result<(), BlockingError> {
-        f();
-        Ok(())
+    /// Default awaits `work` inline; macOS drives it on a side thread while
+    /// main pumps its run loop.
+    fn run_blocking(&self, work: blocking::Work) -> LocalBoxFuture<'_, Result<(), BlockingError>> {
+        Box::pin(async move {
+            work.await;
+            Ok(())
+        })
     }
 
     /// `on_shutdown` runs once per delivered shutdown request. On unix it
@@ -827,19 +838,12 @@ impl LeaseState {
         }
     }
 
-    /// Blocks the calling thread, which must be a blocking thread and not a
-    /// runtime worker: the bounded wait runs on `rt`, the shared runtime.
-    fn wait_for_dependents(
-        &self,
-        rt: &tokio::runtime::Handle,
-        timeout: std::time::Duration,
-    ) -> bool {
+    /// Whether every dependent released its lease within `timeout`.
+    async fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
         let mut count = self.count.subscribe();
-        let released = rt.block_on(async {
-            tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
-                .await
-                .is_ok_and(|seen| seen.is_ok())
-        });
+        let released = tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
+            .await
+            .is_ok_and(|seen| seen.is_ok());
         released || *count.borrow() == 1
     }
 }
@@ -900,9 +904,6 @@ impl std::error::Error for PlatformBusy {}
 #[must_use = "the initialized platform requires ordered cleanup"]
 pub struct PlatformRuntime {
     lease: PlatformLease,
-    /// The shared runtime the backend was initialized with; cleanup's bounded
-    /// wait for dependents runs on it.
-    rt: tokio::runtime::Handle,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 /// Owns early backend setup, including a host window created before mpv.
@@ -935,22 +936,33 @@ impl PreparedPlatform {
             _thread: std::marker::PhantomData,
         })
     }
-    pub fn initialize(
+    pub async fn initialize(
         self,
         rt: &tokio::runtime::Handle,
         mpv: *mut c_void,
     ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::task::Poll;
         let access = LifecycleAccess { _private: () };
         // Keep rollback authority even when a backend unwinds after acquiring
-        // resources. The application still owns mpv and must terminate it
+        // resources, whether it unwinds while making its future or in any
+        // poll of it. The application still owns mpv and must terminate it
         // between backend detachment and post-window cleanup.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.platform.init(&access, rt, mpv)
-        }));
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err((error, self)),
-            Err(_) => return Err((PlatformInitError::Panicked, self)),
+        let result = match catch_unwind(AssertUnwindSafe(|| self.platform.init(&access, rt, mpv))) {
+            Ok(mut init) => {
+                std::future::poll_fn(|cx| {
+                    match catch_unwind(AssertUnwindSafe(|| init.as_mut().poll(cx))) {
+                        Ok(Poll::Ready(result)) => Poll::Ready(result),
+                        Ok(Poll::Pending) => Poll::Pending,
+                        Err(_) => Poll::Ready(Err(PlatformInitError::Panicked)),
+                    }
+                })
+                .await
+            }
+            Err(_) => Err(PlatformInitError::Panicked),
+        };
+        if let Err(error) = result {
+            return Err((error, self));
         }
         let lease = PlatformLease {
             platform: self.platform,
@@ -962,21 +974,21 @@ impl PreparedPlatform {
         });
         Ok(PlatformRuntime {
             lease,
-            rt: rt.clone(),
             _thread: std::marker::PhantomData,
         })
     }
-    pub fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PreparedCleanupError<E>>
+    pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PreparedCleanupError<E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         let access = LifecycleAccess { _private: () };
-        let detached = self.platform.cleanup(&access);
+        let detached = self.platform.cleanup(&access).await;
         let rest = PostWindowCleanup {
             platform: self.platform,
             _thread: std::marker::PhantomData,
         }
-        .retry(terminate_window);
+        .retry(terminate_window)
+        .await;
         match detached {
             Ok(()) => rest.map_err(PreparedCleanupError::PostWindow),
             Err(error) => Err(PreparedCleanupError::Detach { error, rest }),
@@ -992,42 +1004,46 @@ impl PlatformRuntime {
     }
     /// ```compile_fail
     /// fn twice(runtime: jfn_platform_abi::PlatformRuntime) {
-    ///     let _ = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(()));
-    ///     let _ = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(()));
+    ///     let _ = runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) });
+    ///     let _ = runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) });
     /// }
     /// ```
     ///
-    /// The callback terminates mpv after backend detachment/cleanup and before
-    /// post-window cleanup. It is never called while dependents remain alive.
+    /// `terminate_window` terminates mpv after backend detachment/cleanup and
+    /// before post-window cleanup. It is never polled while dependents remain alive.
     /// A busy result returns both owners, including captures of the termination
-    /// callback, so callers can release dependencies and retry without destroying
+    /// future, so callers can release dependencies and retry without destroying
     /// the window prematurely. New global lease admission stops before a bounded
     /// wait for existing callbacks; a busy result keeps admission retired.
-    pub fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
+    pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         self.cleanup_with_timeout(terminate_window, std::time::Duration::from_secs(2))
+            .await
     }
 
-    fn cleanup_with_timeout<F, E>(
+    async fn cleanup_with_timeout<F, E>(
         self,
         terminate_window: F,
         timeout: std::time::Duration,
     ) -> Result<(), PlatformCleanupError<F, E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         // Retire admission before waiting: native input threads may still be
         // running until backend cleanup, but may no longer start new work.
         *LIVE_PLATFORM.lock() = None;
         if *self.lease.live.count.borrow() != 1 {
             let live = std::sync::Arc::clone(&self.lease.live);
-            let rt = self.rt.clone();
             let (done, mut result) = tokio::sync::oneshot::channel();
-            if let Err(error) = self.platform().run_blocking(Box::new(move || {
-                let _ = done.send(live.wait_for_dependents(&rt, timeout));
-            })) {
+            let waited = self
+                .platform()
+                .run_blocking(Box::pin(async move {
+                    let _ = done.send(live.wait_for_dependents(timeout).await);
+                }))
+                .await;
+            if let Err(error) = waited {
                 tracing::error!("platform quiescence: {error}");
                 // This pending job owns only the wait state/channel, never a
                 // native resource. Dropping it leaves both native owners here.
@@ -1045,12 +1061,12 @@ impl PlatformRuntime {
             }
         }
         let access = LifecycleAccess { _private: () };
-        let detached = self.platform().cleanup(&access);
+        let detached = self.platform().cleanup(&access).await;
         let remaining = PostWindowCleanup {
             platform: self.lease.platform,
             _thread: std::marker::PhantomData,
         };
-        let rest = remaining.retry(terminate_window);
+        let rest = remaining.retry(terminate_window).await;
         match detached {
             Ok(()) => rest.map_err(|failure| match failure {
                 PostWindowError::Termination { error, post_window } => {
@@ -1199,11 +1215,11 @@ pub struct PostWindowCleanup {
 impl PostWindowCleanup {
     /// Retry only the remaining termination, without detaching the backend a
     /// second time. Host cleanup runs only on successful termination.
-    pub fn retry<E>(
+    pub async fn retry<E>(
         self,
-        terminate_window: impl FnOnce() -> Result<(), E>,
+        terminate_window: impl Future<Output = Result<(), E>>,
     ) -> Result<(), PostWindowError<E>> {
-        match terminate_window() {
+        match terminate_window.await {
             Ok(()) => self.finish().map_err(PostWindowError::HostRelease),
             Err(error) => Err(PostWindowError::Termination {
                 error,

@@ -63,7 +63,7 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 // init / cleanup
 // =====================================================================
 
-pub(crate) fn init(
+pub(crate) async fn init(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
@@ -125,7 +125,7 @@ pub(crate) fn init(
     }
 
     if want_gpu_paint {
-        match jfn_gpu_paint::Surfaces::init(rt.tokio(), None) {
+        match jfn_gpu_paint::Surfaces::init(None).await {
             Some(gpu) => core.install_gpu_paint(gpu),
             None => {
                 tracing::info!("paint: no usable GPU device; using wl_shm");
@@ -163,13 +163,13 @@ pub(crate) fn init(
     Ok(())
 }
 
-pub(crate) fn cleanup(
+pub(crate) async fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::MenuShutdownError> {
     // KDE palette: KWin atomically drops the palette object with the
     // window. The scheme file is unlinked separately via
     // kde_palette::post_window_cleanup after mpv tears down the surface.
-    jfn_linux_util::dbus::shutdown();
+    jfn_linux_util::dbus::shutdown().await;
     rt.selections().cleanup();
     // Must precede root_window::cleanup: the menu's teardown ops go through
     // the root thread's queue.

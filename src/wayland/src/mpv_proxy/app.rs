@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 
 use error_reporter::Report;
 use tempfile::TempDir;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use wl_proxy::baseline::Baseline;
 use wl_proxy::client::Client;
@@ -165,6 +167,26 @@ pub(super) fn run_app_state(
     tx: oneshot::Sender<Result<AppStartup, String>>,
     upstream: Option<String>,
 ) {
+    // The loop is this thread's alone: a private current-thread runtime whose
+    // only driver is fd readiness.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let _ = tx.send(Err(format!("S_app event loop: {e}")));
+            return;
+        }
+    };
+    runtime.block_on(serve_app_state(rt, tx, upstream));
+}
+
+async fn serve_app_state(
+    rt: &'static WlRuntime,
+    tx: oneshot::Sender<Result<AppStartup, String>>,
+    upstream: Option<String>,
+) {
     let mut builder = State::builder(Baseline::ALL_OF_THEM).with_log_prefix("jfn-app");
     if let Some(name) = &upstream {
         builder = builder.with_server_display_name(name);
@@ -173,6 +195,19 @@ pub(super) fn run_app_state(
         Ok(s) => s,
         Err(e) => {
             let _ = tx.send(Err(format!("S_app build: {}", Report::new(e))));
+            return;
+        }
+    };
+
+    // SAFETY: the registration holds a share of the epoll fd's `Rc`, so the
+    // fd stays open, and the same one, until the registration drops.
+    let registered =
+        unsafe { AsyncFd::register_with_interest(state.poll_fd().clone(), Interest::READABLE) };
+    let poll = match registered {
+        Ok(poll) => poll,
+        Err(e) => {
+            let source = std::io::Error::from(e);
+            let _ = tx.send(Err(format!("S_app poll source: {source}")));
             return;
         }
     };
@@ -209,7 +244,7 @@ pub(super) fn run_app_state(
     client_m.display().set_handler(ForwardDisplayH);
     ctx.with_shell(|sh| sh.mpv_client = Some(client_m.clone()));
 
-    let (mpv_worker, mpv_startup) = match MpvWorker::spawn(rt, mpv_bridge) {
+    let (mpv_worker, mpv_startup) = match MpvWorker::spawn(rt, mpv_bridge).await {
         Ok(worker) => worker,
         Err(e) => {
             let _ = tx.send(Err(Report::new(e).to_string()));
@@ -229,12 +264,28 @@ pub(super) fn run_app_state(
     }
 
     while state.is_not_destroyed() {
-        match state.dispatch(None) {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("proxy: S_app dispatch: {}", Report::new(e));
-                return;
-            }
+        // One turn: flush, wait for the poll fd, dispatch what arrived.
+        let dispatched = match state.before_poll() {
+            Ok(()) => match poll.readable().await {
+                Ok(mut ready) => {
+                    let dispatched = state.dispatch_available();
+                    // Readiness stays set until a dispatch finds nothing to
+                    // do, so work left behind is dispatched on the next turn.
+                    if matches!(dispatched, Ok(false)) {
+                        ready.clear_ready();
+                    }
+                    dispatched.map(drop)
+                }
+                Err(e) => {
+                    eprintln!("proxy: S_app wait: {e}");
+                    return;
+                }
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = dispatched {
+            eprintln!("proxy: S_app dispatch: {}", Report::new(e));
+            return;
         }
         ensure_root(&ctx);
         maybe_build_root(&ctx);

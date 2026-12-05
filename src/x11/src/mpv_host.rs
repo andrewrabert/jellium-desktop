@@ -1,8 +1,7 @@
-use jfn_platform_abi::{MpvHost, WindowDecorations};
+use jfn_platform_abi::{LocalBoxFuture, MpvHost, WindowDecorations};
 
 pub struct X11MpvHost {
-    /// The shared runtime: the GPU device is opened on it, and the proxy's
-    /// accept loop is a task on it.
+    /// The shared runtime: the proxy's accept loop is a task on it.
     rt: tokio::runtime::Handle,
 }
 
@@ -16,22 +15,26 @@ impl MpvHost for X11MpvHost {
     fn prepare(
         &self,
         _configured: Option<WindowDecorations>,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        // Resolve the paint tier — creating the app's Vulkan instance — before
-        // the proxy repoints DISPLAY and before mpv init, so NVIDIA's ICD lazy
-        // global init runs against the real server and beats mpv's VO thread to
-        // the loader scan. See `crate::paint`.
-        crate::paint::resolve_and_store(&self.rt);
-        if !crate::mpv_proxy::start(&self.rt) {
-            tracing::error!(target: "Main", "x11 mpv proxy failed to start; mpv will connect directly");
-        }
-        Ok(())
+    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move {
+            // Resolve the paint tier — creating the app's Vulkan instance —
+            // before the proxy repoints DISPLAY and before mpv init, so
+            // NVIDIA's ICD lazy global init runs against the real server and
+            // beats mpv's VO thread to the loader scan. See `crate::paint`.
+            crate::paint::resolve_and_store().await;
+            if !crate::mpv_proxy::start(&self.rt) {
+                tracing::error!(target: "Main", "x11 mpv proxy failed to start; mpv will connect directly");
+            }
+            Ok(())
+        })
     }
 
-    fn ensure_host_window(&self) {
-        if !crate::lifecycle::ensure_host_window() {
-            tracing::error!(target: "Main", "x11 host window creation failed");
-        }
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            if !crate::lifecycle::ensure_host_window() {
+                tracing::error!(target: "Main", "x11 host window creation failed");
+            }
+        })
     }
 
     fn embed_wid(&self) -> Option<i64> {
