@@ -9,9 +9,12 @@ fn failed_backend_returns_its_cleanup_owner() -> Result<(), Box<dyn std::error::
     let rt = tokio::runtime::Runtime::new()?;
     jfn_platform_abi::install(jfn_x11::make_platform::make_x11_platform(rt.handle()));
     let prepared = PreparedPlatform::claim(unsafe { jfn_platform_abi::get() })?;
-    let (error, prepared) = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
+    let initialized = rt.block_on(prepared.initialize(rt.handle(), std::ptr::null_mut()));
+    let (error, prepared) = match initialized {
         Ok(runtime) => {
-            if let Err(error) = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(())) {
+            let cleaned =
+                rt.block_on(runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) }));
+            if let Err(error) = cleaned {
                 match error {
                     jfn_platform_abi::PlatformCleanupError::Busy { runtime, terminate } => {
                         let _ = Box::leak(Box::new((runtime, terminate)));
@@ -41,10 +44,10 @@ fn failed_backend_returns_its_cleanup_owner() -> Result<(), Box<dyn std::error::
     ));
     assert!(std::error::Error::source(&error).is_some());
     let mut terminated = false;
-    match prepared.cleanup(|| {
+    match rt.block_on(prepared.cleanup(async {
         terminated = true;
         Ok::<(), std::convert::Infallible>(())
-    }) {
+    })) {
         Ok(()) => {}
         Err(jfn_platform_abi::PreparedCleanupError::PostWindow(
             jfn_platform_abi::PostWindowError::Termination { error, .. },

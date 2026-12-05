@@ -4,7 +4,7 @@
 
 use std::ffi::c_int;
 
-use jfn_platform_abi::{MpvHost, VoWait, WindowDecorations};
+use jfn_platform_abi::{LocalBoxFuture, MpvHost, VoPump, VoWait, WindowDecorations};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
 /// Whether the system's Metal device advertises the Mac2 GPU family.
@@ -34,7 +34,7 @@ impl MpvHost for MacosMpvHost {
     fn prepare(
         &self,
         _configured: Option<WindowDecorations>,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::PlatformInitError>> {
         unsafe {
             // Used by mpv's macOS Cocoa Common to locate the bundle.
             let key = c"MPVBUNDLE";
@@ -64,29 +64,31 @@ impl MpvHost for MacosMpvHost {
                 );
             }
         }
-        Ok(())
+        Box::pin(std::future::ready(Ok(())))
     }
 
-    fn run_vo_wait(&self, pump: &mut dyn FnMut(VoWait) -> std::ops::ControlFlow<()>) {
-        unsafe {
-            jfn_mpv::api::jfn_mpv_set_wakeup_callback(
-                crate::macos_mpv_wakeup_cb,
-                std::ptr::null_mut(),
-            );
-        }
-        // Block until the main run loop services a source — e.g. the
-        // dispatch block posted by the wakeup callback — never inside
-        // mpv's own blocking wait, which would starve the run loop.
-        loop {
-            // Drain AppKit before testing readiness: draining it after the
-            // check could consume the last queued wake and then park forever.
-            crate::macos_pump();
-            if let std::ops::ControlFlow::Break(()) = pump(VoWait::Drain) {
-                break;
+    fn run_vo_wait<'a>(&'a self, pump: &'a mut dyn VoPump) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move {
+            unsafe {
+                jfn_mpv::api::jfn_mpv_set_wakeup_callback(
+                    crate::macos_mpv_wakeup_cb,
+                    std::ptr::null_mut(),
+                );
             }
-            crate::backend::macos_wait_for_source();
-        }
-        jfn_mpv::api::jfn_mpv_clear_wakeup_callback();
+            // Block until the main run loop services a source — e.g. the
+            // dispatch block posted by the wakeup callback — never inside
+            // mpv's own blocking wait, which would starve the run loop.
+            loop {
+                // Drain AppKit before testing readiness: draining it after the
+                // check could consume the last queued wake and then park forever.
+                crate::macos_pump();
+                if pump.turn(VoWait::Drain).await.is_break() {
+                    break;
+                }
+                crate::backend::macos_wait_for_source();
+            }
+            jfn_mpv::api::jfn_mpv_clear_wakeup_callback();
+        })
     }
 
     fn logical_content_size(&self) -> Option<jfn_platform_abi::LogicalSize> {

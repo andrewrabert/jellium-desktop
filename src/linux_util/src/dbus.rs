@@ -12,7 +12,6 @@ struct Running {
     /// The playback-event subscription is handed to the MPRIS task at most
     /// once, however many times the media sink starts and stops.
     mpris_subscribed: bool,
-    rt: Handle,
     mpris_task: JoinHandle<()>,
     inhibit_task: JoinHandle<()>,
 }
@@ -32,15 +31,13 @@ pub fn start(rt: &Handle) {
         mpris: mpris_tx,
         inhibit: inhibit_tx,
         mpris_subscribed: false,
-        rt: rt.clone(),
         mpris_task: rt.spawn(mpris::service::run(mpris_rx)),
         inhibit_task: rt.spawn(idle_inhibit::run(inhibit_rx)),
     });
 }
 
-/// Returns once both tasks have ended. Called from a thread that is not a
-/// runtime worker.
-pub fn shutdown() {
+/// Returns once both tasks have ended.
+pub async fn shutdown() {
     let Some(running) = RUNNING.lock().take() else {
         return;
     };
@@ -48,13 +45,12 @@ pub fn shutdown() {
         mpris,
         inhibit,
         mpris_subscribed: _,
-        rt,
         mpris_task,
         inhibit_task,
     } = running;
     drop(mpris);
     drop(inhibit);
-    let (mpris_end, inhibit_end) = rt.block_on(async { (mpris_task.await, inhibit_task.await) });
+    let (mpris_end, inhibit_end) = (mpris_task.await, inhibit_task.await);
     log_task_end("mpris", mpris_end);
     log_task_end("idle-inhibit", inhibit_end);
 }

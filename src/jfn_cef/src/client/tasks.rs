@@ -84,6 +84,8 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
+            // One step on TID_UI: hide, wait for the Hidden commit to land,
+            // close. No other UI-thread work runs in between.
             let _ = self
                 .inner
                 .surface()
@@ -101,35 +103,38 @@ wrap_task! {
 /// ownership transfer, a canceled accepted task is reported by its dropped
 /// reply sender, and a delivered task waits for the client's RAII owner
 /// channel to close after `OnBeforeClose`.
-pub(crate) fn post_close_and_wait(
+pub(crate) async fn post_close_and_wait(
     inner: Arc<Inner>,
     deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
     let owner_disconnected = inner.owner_disconnection();
     let session = Arc::clone(&inner.session);
     let (delivered, delivery) = oneshot::channel();
-    let mut task = CloseTask::new(inner, Arc::new(Mutex::new(Some(delivered))));
-    let accepted = crate::ui_task::post_ui(&mut task).is_ok();
-    drop(task);
+    // The CEF task object stays on this side of the wait.
+    let accepted = {
+        let mut task = CloseTask::new(inner, Arc::new(Mutex::new(Some(delivered))));
+        post_ui(&mut task).is_ok()
+    };
     if !accepted {
         return Err(CloseDeliveryError::PostRejected);
     }
-    wait_for_close(&session, delivery, owner_disconnected, deadline)
+    wait_for_close(&session, delivery, owner_disconnected, deadline).await
 }
 
-fn wait_for_close(
+async fn wait_for_close(
     session: &crate::runtime::Session,
     delivery: oneshot::Receiver<()>,
     owner_disconnected: UnboundedSender<Infallible>,
     deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
-    match session.wait_until(deadline, delivery) {
+    match session.wait_until(deadline, delivery).await {
         None => return Err(CloseDeliveryError::Timeout("close delivery")),
         Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
         Some(Ok(())) => {}
     }
     session
         .wait_until(deadline, owner_disconnected.closed())
+        .await
         .ok_or(CloseDeliveryError::Timeout("browser owner release"))
 }
 
@@ -157,8 +162,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// Multi-thread, as the process's shared runtime is: a session's bounded
-    /// waits block on its handle, and only a worker can drive their timer.
+    /// Multi-thread, as the process's shared runtime is.
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .enable_time()
@@ -183,7 +187,12 @@ mod tests {
         let (disconnected, _owner) = owner();
         let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
+            rt.block_on(wait_for_close(
+                &session(&rt),
+                delivery,
+                disconnected,
+                Instant::now()
+            )),
             Err(CloseDeliveryError::Timeout("close delivery"))
         );
     }
@@ -195,7 +204,12 @@ mod tests {
         let (disconnected, _owner) = owner();
         let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
+            rt.block_on(wait_for_close(
+                &session(&rt),
+                delivery,
+                disconnected,
+                Instant::now()
+            )),
             Err(CloseDeliveryError::TaskCanceled)
         );
     }
@@ -207,7 +221,12 @@ mod tests {
         let (disconnected, _owner) = owner();
         let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
+            rt.block_on(wait_for_close(
+                &session(&rt),
+                delivery,
+                disconnected,
+                Instant::now()
+            )),
             Err(CloseDeliveryError::Timeout("browser owner release"))
         );
     }
@@ -220,12 +239,12 @@ mod tests {
         drop(owner);
         let rt = runtime();
         assert_eq!(
-            wait_for_close(
+            rt.block_on(wait_for_close(
                 &session(&rt),
                 delivery,
                 disconnected,
                 Instant::now() + Duration::from_secs(1)
-            ),
+            )),
             Ok(())
         );
     }

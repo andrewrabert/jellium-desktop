@@ -230,8 +230,8 @@ pub(crate) struct Session {
     /// kept here.
     producers:
         parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>>>,
-    /// The shared runtime. The non-runtime threads that close this session,
-    /// or wait on an acknowledgement for it, block on it.
+    /// The shared runtime. CEF's UI thread blocks on it, at the edge of
+    /// CEF's own loop, for the acknowledgement of a commit it issued.
     rt: tokio::runtime::Handle,
 }
 /// Native work holds a count, never the lifecycle mutex. Synchronous callbacks
@@ -258,23 +258,23 @@ impl Session {
             rt: rt.clone(),
         }
     }
-    /// Blocks the calling non-runtime thread on `wait`.
+    /// Blocks CEF's UI thread on `wait`. This is the interop edge of CEF's
+    /// message loop: that loop's own thread takes from tokio the
+    /// acknowledgement it must not run past. Only TID_UI calls it, and only
+    /// where TID_UI is CEF's own thread, never one that drives a runtime.
     pub(crate) fn block_on<F: Future>(&self, wait: F) -> F::Output {
         self.rt.block_on(wait)
     }
-    /// Blocks the calling non-runtime thread on `wait` until `deadline`;
-    /// `None` when the deadline passes first. A `wait` that is already
-    /// complete is reported even when the deadline has passed.
-    pub(crate) fn wait_until<F: Future>(
+    /// Awaits `wait` until `deadline`; `None` when the deadline passes
+    /// first. A `wait` that is already complete is reported even when the
+    /// deadline has passed.
+    pub(crate) async fn wait_until<F: Future>(
         &self,
         deadline: std::time::Instant,
         wait: F,
     ) -> Option<F::Output> {
         let deadline = tokio::time::Instant::from_std(deadline);
-        // The timer must be created inside the runtime that drives it.
-        self.rt
-            .block_on(async { tokio::time::timeout_at(deadline, wait).await })
-            .ok()
+        tokio::time::timeout_at(deadline, wait).await.ok()
     }
     pub(crate) fn track_producer(
         &self,
@@ -284,13 +284,13 @@ impl Session {
         producers.retain(|owner| !owner.is_closed());
         producers.push(owner);
     }
-    pub(crate) fn wait_for_producers(
+    pub(crate) async fn wait_for_producers(
         &self,
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
         let producers = self.producers.lock().clone();
         for owner in &producers {
-            if self.wait_until(deadline, owner.closed()).is_none() {
+            if self.wait_until(deadline, owner.closed()).await.is_none() {
                 return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
             }
         }
@@ -317,9 +317,13 @@ impl Session {
         let _permit = self.acquire()?;
         Some(work())
     }
-    pub(crate) fn drain<E>(&self, close: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    /// `close` starts only once admission is revoked: it is first polled here.
+    pub(crate) async fn drain<E>(
+        &self,
+        close: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         self.revoke();
-        close()?;
+        close.await?;
         self.dispatch_state.lock().phase = SessionState::Drained;
         Ok(())
     }
@@ -333,7 +337,7 @@ impl Session {
         };
     }
     /// Stop admission immediately, then wait for the permits already issued.
-    pub(crate) fn revoke_until(
+    pub(crate) async fn revoke_until(
         &self,
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
@@ -352,6 +356,7 @@ impl Session {
             }
         };
         self.wait_until(deadline, idle)
+            .await
             .ok_or(crate::CloseDeliveryError::Timeout("producer dispatch"))
     }
     pub(crate) fn is_active(&self) -> bool {
@@ -413,7 +418,8 @@ impl BrowserCef {
     /// Native startup pins a platform lease before its first mutation. A reported
     /// failure releases that lease after rollback; unwinding retains it until exit.
     ///
-    /// `rt` is the shared runtime; the session's bounded waits block on it.
+    /// `rt` is the shared runtime; CEF's UI thread blocks on it for the
+    /// acknowledgement of a commit it issued.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
@@ -438,12 +444,13 @@ impl BrowserCef {
 
 impl InitializedCef {
     /// Retains ownership on failure so the caller can retry browser drain.
-    pub fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
+    pub async fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
         if self.shutdown_complete {
             return Ok(());
         }
         self.session
             .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await
             .map_err(|_| ShutdownError)?;
         crate::ready::stop();
         if !self.session.is_drained() {
@@ -485,8 +492,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::oneshot::channel;
 
-    /// Multi-thread, as the process's shared runtime is: a session's bounded
-    /// waits block on its handle, and only a worker can drive their timer.
+    /// Multi-thread, as the process's shared runtime is.
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .enable_time()
@@ -511,13 +517,16 @@ mod tests {
         let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert_eq!(
-            session.drain(|| Err::<(), _>("close rejected")),
+            rt.block_on(session.drain(async { Err::<(), _>("close rejected") })),
             Err("close rejected")
         );
         assert!(!session.is_active());
         assert!(session.dispatch(|| ()).is_none());
         assert!(!session.is_drained());
-        assert_eq!(session.drain(|| Ok::<(), &str>(())), Ok(()));
+        assert_eq!(
+            rt.block_on(session.drain(async { Ok::<(), &str>(()) })),
+            Ok(())
+        );
         assert!(session.is_drained());
     }
 
@@ -568,7 +577,10 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(session.dispatch_state.lock().in_flight, 0);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        assert!(
+            rt.block_on(session.revoke_until(std::time::Instant::now()))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -577,17 +589,17 @@ mod tests {
         let session = Arc::new(Session::new(rt.handle()));
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
-        let worker = Arc::clone(&session);
-        let result = std::thread::spawn(move || worker.revoke_until(std::time::Instant::now()))
-            .join()
-            .unwrap();
+        let result = rt.block_on(session.revoke_until(std::time::Instant::now()));
         assert_eq!(
             result,
             Err(crate::CloseDeliveryError::Timeout("producer dispatch"))
         );
         assert!(!session.is_active());
         drop(gate);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        assert!(
+            rt.block_on(session.revoke_until(std::time::Instant::now()))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -599,13 +611,12 @@ mod tests {
         session.track_producer(disconnected);
         session.revoke();
         assert_eq!(
-            session.wait_for_producers(std::time::Instant::now()),
+            rt.block_on(session.wait_for_producers(std::time::Instant::now())),
             Err(crate::CloseDeliveryError::Timeout("probe owner release"))
         );
         drop(owner);
         assert!(
-            session
-                .wait_for_producers(std::time::Instant::now())
+            rt.block_on(session.wait_for_producers(std::time::Instant::now()))
                 .is_ok()
         );
     }
@@ -618,7 +629,10 @@ mod tests {
         assert!(!session.register_overlay());
         session.revoke();
         assert!(!session.register_overlay());
-        assert!(session.drain(|| Ok::<_, ()>(())).is_ok());
+        assert!(
+            rt.block_on(session.drain(async { Ok::<_, ()>(()) }))
+                .is_ok()
+        );
         assert!(session.is_drained());
         assert!(!session.register_overlay());
     }
@@ -642,18 +656,19 @@ mod tests {
         let worker_session = Arc::clone(&session);
         let (started_tx, started_rx) = channel();
         let (done_tx, mut done_rx) = channel();
-        let worker = std::thread::spawn(move || {
+        let worker = rt.spawn(async move {
             started_tx.send(()).unwrap();
             worker_session
                 .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                .await
                 .unwrap();
             done_tx.send(()).unwrap();
         });
-        started_rx.blocking_recv().unwrap();
+        rt.block_on(started_rx).unwrap();
         assert!(done_rx.try_recv().is_err());
         drop(dispatch);
-        done_rx.blocking_recv().unwrap();
-        worker.join().unwrap();
+        rt.block_on(&mut done_rx).unwrap();
+        rt.block_on(worker).unwrap();
         assert!(session.dispatch(|| ()).is_none());
     }
 }

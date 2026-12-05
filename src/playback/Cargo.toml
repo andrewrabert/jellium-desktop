@@ -15,7 +15,7 @@ jfn-platform-abi = { path = "../platform_abi" }
 jfn-js-json = { path = "../js_json" }
 serde.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]

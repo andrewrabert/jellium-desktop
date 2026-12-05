@@ -368,11 +368,14 @@ pub fn macos_wake_main_loop() {
     }
 }
 
-/// Run `f` on a side thread while the main thread pumps CFRunLoop until
+/// Run `work` on a side thread while the main thread pumps CFRunLoop until
 /// it completes. Work that does `DispatchQueue.main.sync` (e.g. mpv's VO
 /// uninit during TerminateDestroy) finishes without deadlocking main.
+///
+/// The side thread drives `work` on a runtime of its own, with the timer a
+/// bounded wait in it needs: main is in its run loop here, not in a runtime.
 pub fn macos_run_blocking(
-    f: Box<dyn FnOnce() + Send>,
+    work: jfn_platform_abi::blocking::Work,
 ) -> Result<(), jfn_platform_abi::BlockingError> {
     extern "C" fn sigalrm_noop(_: std::ffi::c_int) {}
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -386,14 +389,17 @@ pub fn macos_run_blocking(
         }
     }
     let completion = Completion(done.clone());
-    let t = jfn_platform_abi::blocking::spawn_preserving(f, |work| {
+    let t = jfn_platform_abi::blocking::spawn_preserving(work, |work| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
         std::thread::Builder::new()
             .name("jfn-blocking".into())
             .spawn(move || {
                 let _completion = completion;
                 use nix::sys::signal::{SigHandler, Signal, signal};
                 let _ = unsafe { signal(Signal::SIGALRM, SigHandler::Handler(sigalrm_noop)) };
-                work();
+                runtime.block_on(work);
             })
     })?;
     while !done.load(Ordering::Acquire) {
@@ -465,8 +471,8 @@ use crate::compositor::{
 // =====================================================================
 
 use jfn_platform_abi::{
-    IdleInhibitLevel, MenuDelivery, MenuKind, OnText, Scale, SurfaceHandle, SurfaceSize,
-    WindowGeometry, WindowPos,
+    IdleInhibitLevel, LocalBoxFuture, MenuDelivery, MenuKind, OnText, Scale, SurfaceHandle,
+    SurfaceSize, WindowGeometry, WindowPos,
 };
 
 /// MPNowPlaying-backed [`jfn_platform_abi::MediaSink`].
@@ -497,21 +503,23 @@ impl Platform for MacosPlatform {
         macos_early_init();
     }
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-        _rt: &tokio::runtime::Handle,
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        _rt: &'a tokio::runtime::Handle,
         mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        macos_init(mpv)
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move { macos_init(mpv) })
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        macos_cleanup();
-        Ok(())
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async {
+            macos_cleanup();
+            Ok(())
+        })
     }
 
     // mpv's window is gone by the time this runs and AppKit owns nothing past
@@ -685,9 +693,9 @@ impl Platform for MacosPlatform {
         macos_pump();
     }
 
-    // main blocks in `[NSApp run]`, the AppKit loop, not on the runtime
-    fn run_main_loop(&self, _rt: &tokio::runtime::Handle) {
-        macos_run_main_loop();
+    // main stays in `[NSApp run]`, the AppKit loop, until it is stopped
+    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async { macos_run_main_loop() })
     }
 
     fn wake_main_loop(&self) {
@@ -724,9 +732,9 @@ impl Platform for MacosPlatform {
 
     fn run_blocking(
         &self,
-        f: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), jfn_platform_abi::BlockingError> {
-        macos_run_blocking(f)
+        work: jfn_platform_abi::blocking::Work,
+    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::BlockingError>> {
+        Box::pin(async move { macos_run_blocking(work) })
     }
 }
 

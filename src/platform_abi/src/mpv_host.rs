@@ -2,9 +2,9 @@
 //! readiness, the VO wait loop, and severing host links at teardown.
 //!
 //! No mpv types appear here — shared code owns all mpv event handling via
-//! the `pump` closure, and the platform owns only the wait strategy.
+//! its [`VoPump`], and the platform owns only the wait strategy.
 
-use crate::WindowDecorations;
+use crate::{LocalBoxFuture, WindowDecorations};
 
 /// Whether the boot event pump may block after checking readiness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,12 @@ pub enum VoWait {
     Drain,
     /// Wait for an mpv event or an explicit host-readiness wakeup.
     Event,
+}
+
+/// The application's side of the VO wait: one turn drains pending events and
+/// says whether startup has ended.
+pub trait VoPump {
+    fn turn(&mut self, wait: VoWait) -> LocalBoxFuture<'_, std::ops::ControlFlow<()>>;
 }
 
 /// Platform side of mpv's lifecycle. Defaults cover backends where mpv
@@ -26,8 +32,8 @@ pub trait MpvHost: Send + Sync {
     fn prepare(
         &self,
         _configured: Option<WindowDecorations>,
-    ) -> Result<(), crate::PlatformInitError> {
-        Ok(())
+    ) -> LocalBoxFuture<'_, Result<(), crate::PlatformInitError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Whether the host window state mpv's VO depends on (scale, first
@@ -37,7 +43,9 @@ pub trait MpvHost: Send + Sync {
         true
     }
 
-    fn ensure_host_window(&self) {}
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 
     /// Native window ID mpv should embed into (its `wid` option), or `None`
     /// when mpv creates its own window. Hosts that return `Some` must have
@@ -49,13 +57,9 @@ pub trait MpvHost: Send + Sync {
     /// Drain pending events and return Break when application startup ends.
     /// Event may block in mpv; Drain must return promptly so native main-loop
     /// sources can run. Publish readiness before waking this wait. Backends
-    /// must return only when the callback yields Break, preserving app results.
-    fn run_vo_wait(&self, pump: &mut dyn FnMut(VoWait) -> std::ops::ControlFlow<()>) {
-        loop {
-            if let std::ops::ControlFlow::Break(()) = pump(VoWait::Event) {
-                return;
-            }
-        }
+    /// must return only when the pump yields Break, preserving app results.
+    fn run_vo_wait<'a>(&'a self, pump: &'a mut dyn VoPump) -> LocalBoxFuture<'a, ()> {
+        Box::pin(async move { while pump.turn(VoWait::Event).await.is_continue() {} })
     }
 
     /// The host window's logical content size, or `None` when mpv's

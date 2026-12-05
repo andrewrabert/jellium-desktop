@@ -18,6 +18,7 @@ use crate::paint_override::WlPaintOverride;
 use crate::runtime::WlRuntime;
 use crate::wl_ops;
 
+use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
 pub use jfn_platform_abi::{
     DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
@@ -62,9 +63,8 @@ pub struct WaylandPlatform {
 }
 
 impl WaylandPlatform {
-    /// `rt` is the process's shared tokio runtime.
-    pub fn new(paint_request: Option<WlPaintOverride>, rt: &tokio::runtime::Handle) -> Self {
-        let runtime = WlRuntime::install(rt, paint_request);
+    pub fn new(paint_request: Option<WlPaintOverride>) -> Self {
+        let runtime = WlRuntime::install(paint_request);
         Self {
             runtime,
             mpv_host: crate::mpv_host::WaylandMpvHost::new(runtime),
@@ -101,23 +101,28 @@ impl Platform for WaylandPlatform {
         self.rt().probe_decorations();
     }
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-        rt: &tokio::runtime::Handle,
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        rt: &'a tokio::runtime::Handle,
         _mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        crate::lifecycle::init(self.rt())?;
-        jfn_linux_util::dbus::start(rt);
-        Ok(())
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move {
+            crate::lifecycle::init(self.rt()).await?;
+            jfn_linux_util::dbus::start(rt);
+            Ok(())
+        })
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        crate::lifecycle::cleanup(self.rt())
-            .map_err(|e| jfn_platform_abi::DetachError::new("Wayland menu shutdown", e))
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async move {
+            crate::lifecycle::cleanup(self.rt())
+                .await
+                .map_err(|e| jfn_platform_abi::DetachError::new("Wayland menu shutdown", e))
+        })
     }
 
     fn post_window_cleanup(
@@ -377,9 +382,16 @@ impl Platform for WaylandPlatform {
 
 /// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
 /// the selected backend is Wayland.
+///
+/// The future that comes with it is the wait for the decoration probe that
+/// the platform's `early_init` starts. `early_init` cannot wait, so its
+/// caller awaits this right after it: startup goes no further until the
+/// probe has answered or run out of time, and the answer is in place before
+/// anything can ask the platform for it.
 pub fn make_wayland_platform(
     paint_request: Option<WlPaintOverride>,
-    rt: &tokio::runtime::Handle,
-) -> Box<dyn Platform> {
-    Box::new(WaylandPlatform::new(paint_request, rt))
+) -> (Box<dyn Platform>, impl Future<Output = ()>) {
+    let platform = WaylandPlatform::new(paint_request);
+    let runtime = platform.rt();
+    (Box::new(platform), runtime.decorations_probed())
 }

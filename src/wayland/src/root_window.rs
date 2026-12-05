@@ -710,7 +710,7 @@ fn has_decoration_manager(globals: &wayland_client::globals::GlobalList) -> bool
 /// must exist before the VO-wait gate (which reads its size + scale), but the
 /// mpv VO display it needs only appears mid-wait — so this is idempotent and
 /// polled each tick until the display is available.
-pub(crate) fn ensure_started(rt: &'static WlRuntime) {
+pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     if rt.root().started.load(Ordering::Acquire) {
         return;
     }
@@ -772,7 +772,7 @@ pub(crate) fn ensure_started(rt: &'static WlRuntime) {
     let FractionalScale {
         manager: frac_mgr,
         scale: frac_scale,
-    } = bind_fractional_scale(rt, &globals, &qh, &surface);
+    } = bind_fractional_scale(rt, &globals, &qh, &surface).await;
     let decorations_negotiated = negotiate_decorations(rt, &globals, decoration_request);
 
     #[cfg(feature = "kde-palette")]
@@ -843,7 +843,7 @@ struct FractionalScale {
 /// Binds fractional scale for `surface` and seeds the window's scale from the
 /// first output that states one. Without a stated scale the window waits for
 /// `preferred_scale`, or, where nothing can send one, resolves it itself.
-fn bind_fractional_scale(
+async fn bind_fractional_scale(
     rt: &'static WlRuntime,
     globals: &wayland_client::globals::GlobalList,
     qh: &QueueHandle<RootState>,
@@ -857,10 +857,10 @@ fn bind_fractional_scale(
         tracing::warn!(target: "Main", "root window: no wp_fractional_scale_manager_v1; no preferred_scale will arrive");
     }
     let probed = crate::scale_probe::probe_scale_bounded(
-        rt.tokio(),
         crate::scale_probe::ProbeTarget::FirstOutput,
         SCALE_PROBE_TIMEOUT,
-    );
+    )
+    .await;
     match (probed, manager.is_some()) {
         (Ok(scale), _) => rt.window().seed_scale(scale),
         (Err(e), true) => tracing::error!(

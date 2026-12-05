@@ -83,13 +83,8 @@ pub struct PlaybackCoordinator {
     /// Handed to the worker by `start`; `None` afterwards, which makes a
     /// second `start` a no-op.
     rx: Option<UnboundedReceiver<Input>>,
-    /// The worker task with the runtime it runs on, and the delivery thread;
-    /// `stop` waits on both.
-    worker: Option<(
-        tokio::runtime::Handle,
-        JoinHandle<()>,
-        std::thread::JoinHandle<()>,
-    )>,
+    /// The worker task and the delivery thread; `stop` waits on both.
+    worker: Option<(JoinHandle<()>, std::thread::JoinHandle<()>)>,
 }
 
 #[derive(Clone)]
@@ -131,21 +126,19 @@ impl PlaybackCoordinator {
         };
         let (batches, delivery) = unbounded_channel();
         let delivered = Arc::clone(&self.shared);
-        let delivery = std::thread::spawn(move || deliver(delivery, &delivered));
+        let delivery = std::thread::spawn(move || deliver_batches(delivery, &delivered));
         let shared = Arc::clone(&self.shared);
-        self.worker = Some((rt.clone(), rt.spawn(worker(rx, shared, batches)), delivery));
+        self.worker = Some((rt.spawn(worker(rx, shared, batches)), delivery));
     }
 
     /// Close the input queue and wait until the worker has drained it and
-    /// every batch it produced has been delivered. Must be called from a
-    /// thread that is not a runtime worker.
-    pub fn stop(&mut self) {
-        drop(self.window_subscription.take());
-        drop(self.shared.tx.lock().take());
-        let Some((rt, worker, delivery)) = self.worker.take() else {
+    /// every batch it produced has been delivered.
+    pub async fn stop(&mut self) {
+        self.close();
+        let Some((worker, delivery)) = self.worker.take() else {
             return;
         };
-        if let Err(e) = rt.block_on(worker) {
+        if let Err(e) = worker.await {
             eprintln!("[playback] coordinator worker failed: {e:?}");
         }
         // The worker held the only batch sender, so the delivery thread ends
@@ -153,6 +146,13 @@ impl PlaybackCoordinator {
         if let Err(e) = delivery.join() {
             eprintln!("[playback] coordinator delivery thread panicked: {e:?}");
         }
+    }
+
+    /// Close the input queue: the worker drains what was accepted and ends,
+    /// and the delivery thread ends after it.
+    fn close(&mut self) {
+        drop(self.window_subscription.take());
+        drop(self.shared.tx.lock().take());
     }
 
     pub fn handle(&self) -> CoordinatorHandle {
@@ -208,9 +208,11 @@ impl Default for PlaybackCoordinator {
     }
 }
 
+/// A drop cannot wait: it closes the queue, and the worker and the delivery
+/// thread end on their own. [`PlaybackCoordinator::stop`] is the awaited form.
 impl Drop for PlaybackCoordinator {
     fn drop(&mut self) {
-        self.stop();
+        self.close();
     }
 }
 
@@ -240,9 +242,18 @@ async fn worker(
     }
 }
 
-/// Body of the delivery thread: one dispatch per worker pass, in order.
-fn deliver(mut batches: UnboundedReceiver<Batch>, shared: &Shared) {
-    while let Some((events, actions)) = batches.blocking_recv() {
+/// Entry of the delivery thread: its body is one async loop on a private
+/// runtime, whose only wait is the worker's batches.
+fn deliver_batches(batches: UnboundedReceiver<Batch>, shared: &Shared) {
+    match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt.block_on(deliver(batches, shared)),
+        Err(e) => eprintln!("[playback] failed to build coordinator delivery runtime: {e}"),
+    }
+}
+
+/// One dispatch per worker pass, in order.
+async fn deliver(mut batches: UnboundedReceiver<Batch>, shared: &Shared) {
+    while let Some((events, actions)) = batches.recv().await {
         dispatch(shared, &events, &actions);
     }
 }
@@ -452,7 +463,7 @@ mod tests {
         handle.enqueue(Input::FileLoaded);
         handle.enqueue(Input::Position(42));
         coord.start(rt.handle());
-        coord.stop();
+        rt.block_on(coord.stop());
         assert_eq!(coord.snapshot().presence, PlayerPresence::Present);
         assert_eq!(coord.snapshot().position_us, 42);
         assert!(coord.shared.tx.lock().is_none());
@@ -488,6 +499,6 @@ mod tests {
         let s = coord.snapshot();
         assert_eq!(s.presence, PlayerPresence::Present);
         assert_eq!(s.phase, PlaybackPhase::Starting);
-        coord.stop();
+        rt.block_on(coord.stop());
     }
 }

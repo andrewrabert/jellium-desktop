@@ -27,7 +27,7 @@ struct Overlay {
     application_menu: Mutex<Option<crate::ApplicationMenu>>,
     session: Arc<crate::runtime::Session>,
     platform: Mutex<Option<jfn_platform_abi::PlatformLease>>,
-    close: Mutex<()>,
+    close: tokio::sync::Mutex<()>,
     window_subscription: Mutex<Option<jfn_platform_abi::WindowSubscription>>,
     /// CEF is the sole strong authority after a creation request is accepted.
     /// Written and read on TID_UI only (`ensure_browser`, `SetRefreshTask`).
@@ -99,7 +99,7 @@ impl WebOverlay {
                 application_menu: Mutex::new(Some(config.application_menu)),
                 session: Arc::clone(&runtime.session),
                 platform: Mutex::new(Some(runtime.platform_lease())),
-                close: Mutex::new(()),
+                close: tokio::sync::Mutex::new(()),
                 window_subscription: Mutex::new(None),
                 client: OnceLock::new(),
                 deferred_navigation: DeferredNavigation::new(),
@@ -203,6 +203,7 @@ impl WebOverlay {
         if !client.create("") {
             return Err(SyncError::Create);
         }
+        // TID_UI does nothing further until the Shown commit has landed.
         client
             .surface()
             .set_visibility(&client.session, Visibility::Shown);
@@ -315,9 +316,9 @@ impl WebOverlay {
         });
     }
 
-    /// Posts one TID_UI close and blocks until `OnBeforeClose` has fired.
-    /// Callable from any non-TID_UI thread.
-    pub fn close_blocking(&self) -> Result<(), CloseDeliveryError> {
+    /// Posts one TID_UI close and resolves once `OnBeforeClose` has fired.
+    /// Awaited from a task, never from TID_UI.
+    pub async fn close(&self) -> Result<(), CloseDeliveryError> {
         // Retained overlay handles remain harmless after CefShutdown.
         if self.inner.session.is_drained() {
             return Ok(());
@@ -325,7 +326,7 @@ impl WebOverlay {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // Never wait for another closer: this also keeps a CEF UI caller from
         // blocking the very browser-close task that the other caller awaits.
-        let Some(_closing) = self.inner.close.try_lock() else {
+        let Ok(_closing) = self.inner.close.try_lock() else {
             return Err(CloseDeliveryError::Timeout("concurrent close"));
         };
         if self.inner.session.is_drained() {
@@ -334,31 +335,35 @@ impl WebOverlay {
         if cef::currently_on(ThreadId::UI) != 0 {
             return Err(CloseDeliveryError::WrongThread);
         }
-        self.inner.session.revoke_until(deadline)?;
-        drain_and_release(&self.inner.session, &self.inner.platform, || {
+        self.inner.session.revoke_until(deadline).await?;
+        drain_and_release(&self.inner.session, &self.inner.platform, async {
             crate::ready::stop();
             self.inner.window_subscription.lock().take();
             // This barrier runs after every accepted UI task, including browser
             // creation. Looking up the client before it would miss queued creation.
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
-            if crate::ui_task::post_ui(&mut task).is_err() {
+            // The CEF task object stays on this side of the wait.
+            let accepted = {
+                let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
+                crate::ui_task::post_ui(&mut task).is_ok()
+            };
+            if !accepted {
                 return Err(CloseDeliveryError::PostRejected);
             }
-            drop(task);
-            let client = match self.inner.session.wait_until(deadline, rx) {
+            let client = match self.inner.session.wait_until(deadline, rx).await {
                 None => return Err(CloseDeliveryError::Timeout("drain barrier")),
                 Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
                 Some(Ok(client)) => client,
             };
             if let Some(client) = client {
-                post_close_and_wait(client, deadline)?;
+                post_close_and_wait(client, deadline).await?;
             }
-            self.inner.session.wait_for_producers(deadline)?;
+            self.inner.session.wait_for_producers(deadline).await?;
             let application_menu = self.inner.application_menu.lock().take();
             drop(application_menu);
             Ok(())
-        })?;
+        })
+        .await?;
         *STARTED.lock() = Weak::new();
         Ok(())
     }
@@ -366,17 +371,19 @@ impl WebOverlay {
 
 /// Release the overlay's creation dependency only after native drain succeeds.
 /// Inert clones can then survive CEF and platform shutdown without pinning them.
-fn drain_and_release<T, E>(
+async fn drain_and_release<T, E>(
     session: &crate::runtime::Session,
     dependency: &Mutex<Option<T>>,
-    close: impl FnOnce() -> Result<(), E>,
+    close: impl Future<Output = Result<(), E>>,
 ) -> Result<(), E> {
-    session.drain(|| {
-        close()?;
-        let released = dependency.lock().take();
-        drop(released);
-        Ok(())
-    })
+    session
+        .drain(async {
+            close.await?;
+            let released = dependency.lock().take();
+            drop(released);
+            Ok(())
+        })
+        .await
 }
 
 /// The exclusive owner of the web overlay's platform handle.
@@ -404,9 +411,11 @@ impl WebOverlaySurface {
         Ok(surface)
     }
 
-    /// Returns once the commit carrying `visibility` has landed. The caller is
-    /// TID_UI, never a runtime thread, so the wait blocks on the session's
-    /// runtime.
+    /// Returns once the commit carrying `visibility` has landed. The caller
+    /// is TID_UI. A backend that applied the change within the call leaves
+    /// nothing to wait for; one whose compositor acknowledges the commit
+    /// later holds TID_UI here, blocked on the session's runtime, until it
+    /// has. Those backends run CEF's loop on a thread of CEF's own.
     pub(crate) fn set_visibility(
         &self,
         session: &crate::runtime::Session,
@@ -416,7 +425,10 @@ impl WebOverlaySurface {
             .platform
             .platform()
             .set_surface_visibility(self.handle, visibility);
-        session.block_on(commit.acknowledged())
+        match commit.applied() {
+            Ok(visibility) => visibility,
+            Err(pending) => session.block_on(pending.acknowledged()),
+        }
     }
 
     pub(crate) fn resize(&self, size: SurfaceSize) {
@@ -631,11 +643,11 @@ mod tests {
         let retained_handle = Arc::new(Mutex::new(Some(platform)));
         let closer = Arc::clone(&retained_handle);
         assert!(
-            drain_and_release(&session, &closer, || {
+            rt.block_on(drain_and_release(&session, &closer, async {
                 assert!(observer.upgrade().is_some());
                 assert!(!session.is_drained());
                 Ok::<(), ()>(())
-            })
+            }))
             .is_ok()
         );
         assert!(session.is_drained());
@@ -655,12 +667,19 @@ mod tests {
         let observer = Arc::downgrade(&platform);
         let retained_handle = Mutex::new(Some(platform));
         assert_eq!(
-            drain_and_release(&session, &retained_handle, || Err("close rejected")),
+            rt.block_on(drain_and_release(&session, &retained_handle, async {
+                Err("close rejected")
+            })),
             Err("close rejected")
         );
         assert!(!session.is_drained());
         assert!(observer.upgrade().is_some());
-        assert!(drain_and_release(&session, &retained_handle, || Ok::<(), ()>(())).is_ok());
+        assert!(
+            rt.block_on(drain_and_release(&session, &retained_handle, async {
+                Ok::<(), ()>(())
+            }))
+            .is_ok()
+        );
         assert!(observer.upgrade().is_none());
     }
 }

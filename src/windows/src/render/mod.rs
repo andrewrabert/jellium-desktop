@@ -145,14 +145,10 @@ unsafe impl Send for Registry {}
 static STATE: Mutex<Registry> = Mutex::new(Registry::new());
 
 /// Build the DComp device, HWND target, and root visual. Partial device state
-/// is dropped on failure; errors retain the native operation's cause. The
-/// adapter enumeration blocks on `rt`, the shared runtime.
-pub(crate) fn init(
-    rt: &tokio::runtime::Handle,
-    hwnd: HWND,
-) -> Result<(), jfn_platform_abi::PlatformInitError> {
+/// is dropped on failure; errors retain the native operation's cause.
+pub(crate) async fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
-    if !jfn_gpu_paint::any_adapter(rt) {
+    if !jfn_gpu_paint::any_adapter().await {
         return Err(Error::backend(
             "DirectComposition adapter selection",
             "no usable GPU adapter",
@@ -173,11 +169,18 @@ pub(crate) fn init(
 }
 
 /// Point the composition target at a replacement mpv VO window. The visual
-/// tree and surfaces are kept; only the HWND target is recreated. The retry
-/// pause is a timer on `rt`, the shared runtime.
-pub(crate) fn rebind(rt: &tokio::runtime::Handle, hwnd: HWND) -> windows_core::Result<()> {
+/// tree and surfaces are kept; only the HWND target is recreated.
+///
+/// The render lock is held across the whole retry, pauses included: from the
+/// moment the old target is dropped until a new one is attached, no present,
+/// resize or commit on another thread sees the tree without a target. Those
+/// threads block on the lock for that long, as they always have. The caller
+/// is a task on a thread of its own (the mpv ingest thread, or the main
+/// thread at boot), so nothing else on its runtime contends for the lock.
+#[allow(clippy::await_holding_lock)] // the guard spans the retry by design
+pub(crate) async fn rebind(hwnd: HWND) -> windows_core::Result<()> {
     if let Some(devices) = STATE.lock().devices.as_mut() {
-        devices.rebind(rt, hwnd)?;
+        devices.rebind(hwnd).await?;
     }
     Ok(())
 }

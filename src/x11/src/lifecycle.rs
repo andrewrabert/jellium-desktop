@@ -445,7 +445,7 @@ pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
     Ok(())
 }
 
-pub fn cleanup() {
+pub async fn cleanup() {
     if let Some(selections) = crate::selection::selections() {
         selections.cleanup();
     }
@@ -463,7 +463,7 @@ pub fn cleanup() {
         }
     }
 
-    jfn_linux_util::dbus::shutdown();
+    jfn_linux_util::dbus::shutdown().await;
     crate::geometry::cleanup();
     crate::input_lifecycle::cleanup();
 
@@ -476,7 +476,7 @@ pub fn cleanup() {
         let _ = conn.flush();
     }
 
-    crate::mpv_proxy::stop();
+    crate::mpv_proxy::stop().await;
 }
 
 /// The primary screen's pixel extent, read on a short-lived connection to the

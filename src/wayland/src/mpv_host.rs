@@ -3,7 +3,7 @@
 
 use crate::mpv_proxy::start;
 use crate::runtime::WlRuntime;
-use jfn_platform_abi::{MpvHost, PlatformInitError, WindowDecorations};
+use jfn_platform_abi::{LocalBoxFuture, MpvHost, PlatformInitError, WindowDecorations};
 
 pub struct WaylandMpvHost {
     rt: &'static WlRuntime,
@@ -16,8 +16,11 @@ impl WaylandMpvHost {
 }
 
 impl MpvHost for WaylandMpvHost {
-    fn prepare(&self, configured: Option<WindowDecorations>) -> Result<(), PlatformInitError> {
-        start_proxy(self.rt, configured)
+    fn prepare(
+        &self,
+        configured: Option<WindowDecorations>,
+    ) -> LocalBoxFuture<'_, Result<(), PlatformInitError>> {
+        Box::pin(start_proxy(self.rt, configured))
     }
 
     fn host_ready(&self) -> bool {
@@ -30,8 +33,8 @@ impl MpvHost for WaylandMpvHost {
         None
     }
 
-    fn ensure_host_window(&self) {
-        crate::root_window::ensure_started(self.rt);
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(crate::root_window::ensure_started(self.rt))
     }
 
     fn detach(&self) {}
@@ -39,11 +42,12 @@ impl MpvHost for WaylandMpvHost {
 
 /// The app's own Wayland connection runs through the proxy, so without it
 /// there is no display to initialize the platform on.
-fn start_proxy(
+async fn start_proxy(
     rt: &'static WlRuntime,
     configured: Option<WindowDecorations>,
 ) -> Result<(), PlatformInitError> {
     let proxy = start(rt)
+        .await
         .and_then(|proxy| rt.proxy().set_proxy(proxy))
         .map_err(|e| PlatformInitError::backend("Wayland mpv proxy start", e))?;
     let disp = proxy.display_name().to_string_lossy().into_owned();

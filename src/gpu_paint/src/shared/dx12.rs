@@ -39,14 +39,8 @@ const fn pack_luid(luid: LUID) -> ProducerId {
 
 /// D3D12 can always open a shared handle; whether the *frame* opens is a
 /// per-import question and whether this is CEF's adapter is the caller's.
-///
-/// The caller is an init thread that may block, never a runtime worker; the
-/// device request is awaited on `rt`, the shared runtime.
-pub(crate) fn open_device(
-    rt: &tokio::runtime::Handle,
-    adapter: &wgpu::Adapter,
-) -> Result<Opened, SurfaceLost> {
-    let (device, queue) = rt.block_on(adapter.request_device(&device_descriptor(adapter)))?;
+pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+    let (device, queue) = adapter.request_device(&device_descriptor(adapter)).await?;
     Ok(Opened {
         device,
         queue,

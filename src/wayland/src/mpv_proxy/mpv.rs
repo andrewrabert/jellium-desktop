@@ -88,7 +88,7 @@ pub(super) struct MpvWorker {
 }
 
 impl MpvWorker {
-    pub(super) fn spawn(
+    pub(super) async fn spawn(
         rt: &'static WlRuntime,
         bridge: OwnedFd,
     ) -> Result<(Self, MpvStartup), MpvWorkerError> {
@@ -101,7 +101,7 @@ impl MpvWorker {
             thread: Some(thread),
         };
         // A closed channel means the worker returned early; its result says why.
-        match rx.blocking_recv() {
+        match rx.await {
             Ok(startup) => Ok((worker, startup)),
             Err(_) => Err(worker
                 .join()
