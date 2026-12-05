@@ -6,7 +6,7 @@
 //!
 //! Every emitted line is filtered through the `redact` module so auth tokens
 //! are 'x'-ed out. Anything other code writes to the real stderr (CEF
-//! subprocesses, ffmpeg) is captured by a pipe-and-poll thread and
+//! subprocesses, ffmpeg) is captured by a pipe-reading thread and
 //! re-emitted as `[CEF]` debug records.
 
 mod redact;
@@ -135,14 +135,15 @@ impl Write for RotatingFile {
 mod imp {
     use super::{Category, Level, emit};
     use nix::errno::Errno;
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::unistd::{dup, dup2_stderr, isatty, pipe, read, write};
     use std::io::{self, Write};
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::sync::Arc;
+    use std::os::fd::OwnedFd;
     use std::thread::{self, JoinHandle};
 
-    use jfn_wake_event::WakeEvent;
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+    use tokio::sync::oneshot;
 
     // Holds a dup of the original stderr taken before StderrCapture's
     // dup2 redirect; writing via io::stderr() here would feed each log
@@ -171,7 +172,7 @@ mod imp {
 
     pub(super) struct StderrCapture {
         original_fd: Option<OwnedFd>,
-        wake: Arc<WakeEvent>,
+        stop: Option<oneshot::Sender<()>>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -179,17 +180,30 @@ mod imp {
         pub(super) fn start() -> Option<Self> {
             let original = dup(io::stderr()).ok()?;
             let (pipe_read, pipe_write) = pipe().ok()?;
-            let wake = Arc::new(WakeEvent::new()?);
+            // Only the read end: stderr itself (the write end) stays blocking.
+            fcntl(&pipe_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
+            // The capture thread's private runtime. Everything fallible is
+            // done before the redirect, so a failure leaves stderr untouched.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .ok()?;
+            let pipe_read = {
+                let _in_rt = rt.enter();
+                // SAFETY: the registration owns the pipe's read end, so the fd
+                // stays open, and the same one, until the registration drops.
+                unsafe { AsyncFd::register_with_interest(pipe_read, Interest::READABLE) }.ok()?
+            };
+            let (stop, stopped) = oneshot::channel();
 
             dup2_stderr(&pipe_write).ok()?;
             drop(pipe_write);
 
-            let thread_wake = Arc::clone(&wake);
-            let join = thread::spawn(move || capture_loop(&pipe_read, &thread_wake));
+            let join = thread::spawn(move || rt.block_on(capture_loop(pipe_read, stopped)));
 
             Some(StderrCapture {
                 original_fd: Some(original),
-                wake,
+                stop: Some(stop),
                 join: Some(join),
             })
         }
@@ -197,12 +211,14 @@ mod imp {
         pub(super) fn stop(&mut self) {
             // Order: restore STDERR FIRST (so any concurrent writer drains to
             // the real fd from now on), THEN wake the capture thread, THEN
-            // join. The wake outlives the join: it is dropped with the
-            // StderrCapture, after the thread is gone.
+            // join.
             if let Some(original) = self.original_fd.take() {
                 let _ = dup2_stderr(&original);
             }
-            self.wake.signal();
+            if let Some(stop) = self.stop.take() {
+                // An Err means the thread already ended on its own.
+                let _ = stop.send(());
+            }
             if let Some(h) = self.join.take()
                 && let Err(e) = h.join()
             {
@@ -211,28 +227,32 @@ mod imp {
         }
     }
 
-    fn capture_loop(pipe_read: &OwnedFd, wake: &WakeEvent) {
+    async fn capture_loop(pipe_read: AsyncFd<OwnedFd>, mut stopped: oneshot::Receiver<()>) {
         let mut buf = [0u8; 4096];
         let mut partial = Vec::<u8>::new();
         loop {
-            let mut pfds = [
-                PollFd::new(pipe_read.as_fd(), PollFlags::POLLIN),
-                PollFd::new(wake.as_fd(), PollFlags::POLLIN),
-            ];
-            if poll(&mut pfds, PollTimeout::NONE).is_err() {
-                break;
-            }
-            let readable =
-                |pfd: &PollFd| pfd.revents().is_some_and(|r| r.contains(PollFlags::POLLIN));
-            if readable(&pfds[1]) {
-                break;
-            }
-            if readable(&pfds[0]) {
-                let Ok(n) = read(pipe_read, &mut buf) else {
-                    break;
+            // Stop wins over a readable pipe; a dropped sender stops too.
+            let mut ready = tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                ready = pipe_read.readable() => match ready {
+                    Ok(ready) => ready,
+                    Err(_) => break,
+                },
+            };
+            // Drain until the pipe is empty, asking for stop before each
+            // further read as the wait above does before the first.
+            loop {
+                let n = match read(pipe_read.get_ref(), &mut buf) {
+                    Ok(n) => n,
+                    Err(Errno::EAGAIN) => {
+                        ready.clear_ready();
+                        break;
+                    }
+                    Err(_) => return,
                 };
                 if n == 0 {
-                    break;
+                    return;
                 }
                 partial.extend_from_slice(&buf[..n]);
                 while let Some(pos) = partial.iter().position(|&b| b == b'\n') {
@@ -241,6 +261,9 @@ mod imp {
                         let msg = String::from_utf8_lossy(&line).into_owned();
                         emit(Category::Cef, Level::Debug, &msg);
                     }
+                }
+                if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    return;
                 }
             }
         }

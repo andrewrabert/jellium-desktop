@@ -16,6 +16,7 @@ parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "signal", "macros"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 

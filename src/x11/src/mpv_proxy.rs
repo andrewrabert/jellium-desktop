@@ -51,13 +51,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, Mode, PostAction};
 use nix::errno::Errno;
 use nix::sys::socket::{
     ControlMessage, ControlMessageOwned, MsgFlags, Shutdown, recvmsg, send, sendmsg, shutdown,
 };
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 use x11rb::connection::Connection as _;
 use x11rb::reexports::x11rb_protocol::errors::ParseError;
 use x11rb::reexports::x11rb_protocol::parse_display::{
@@ -111,7 +112,9 @@ enum DisplayEpoch {
 /// [`restore_real_display`].
 struct ProxyState {
     accept_thread: Option<JoinHandle<()>>,
-    stop: calloop::ping::Ping,
+    /// Ends the accept loop. A notification sent before the loop waits is
+    /// kept as a permit, so a stop is never lost.
+    stop: Arc<Notify>,
     /// Filesystem socket to unlink (dropping the listener does not).
     fs_socket_path: PathBuf,
     xauth_temp: Option<PathBuf>,
@@ -122,7 +125,7 @@ struct ProxyState {
 
 impl Drop for ProxyState {
     fn drop(&mut self) {
-        self.stop.ping();
+        self.stop.notify_one();
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
@@ -233,14 +236,8 @@ pub fn start() -> bool {
         return false;
     };
 
-    let (stop, stop_source) = match calloop::ping::make_ping() {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!(target: "Main", "proxy stop ping failed: {e}");
-            let _ = std::fs::remove_file(&bound.fs_path);
-            return false;
-        }
-    };
+    let stop = Arc::new(Notify::new());
+    let stop_source = Arc::clone(&stop);
 
     let orig_xauth = std::env::var("XAUTHORITY").ok();
     let xauth_temp = provision_auth(parsed.display, bound.number).unwrap_or(None);
@@ -362,51 +359,84 @@ fn bind_listeners() -> Option<BoundListeners> {
     None
 }
 
+/// Runs on the accept thread: a private current-thread runtime waits on both
+/// listeners and on the stop notification.
 fn run_acceptor(
     abstract_l: UnixListener,
     fs_l: UnixListener,
-    stop: calloop::ping::PingSource,
+    stop: Arc<Notify>,
     upstream: Vec<UpstreamAddr>,
     roots: Arc<[u32]>,
 ) {
-    let mut event_loop: EventLoop<'_, ()> = match EventLoop::try_new() {
-        Ok(el) => el,
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(rt) => rt,
         Err(e) => {
-            tracing::error!(target: "x11-proxy", "acceptor event loop creation failed: {e}");
+            tracing::error!(target: "x11-proxy", "acceptor runtime creation failed: {e}");
             return;
         }
     };
-    let signal = event_loop.get_signal();
-    let handle = event_loop.handle();
-
-    for listener in [abstract_l, fs_l] {
-        let upstream = upstream.clone();
-        let roots = roots.clone();
-        let res = handle.insert_source(
-            Generic::new(listener, Interest::READ, Mode::Level),
-            move |_readiness, listener, ()| {
-                accept_one(listener, &upstream, &roots);
-                Ok(PostAction::Continue)
-            },
-        );
-        if let Err(e) = res {
-            tracing::error!(target: "x11-proxy", "listener source registration failed: {e}");
-            return;
+    runtime.block_on(async {
+        let registered =
+            register_listener(abstract_l).and_then(|a| Ok((a, register_listener(fs_l)?)));
+        let (abstract_l, fs_l) = match registered {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(target: "x11-proxy", "listener source registration failed: {e}");
+                return;
+            }
+        };
+        tokio::select! {
+            () = stop.notified() => {}
+            e = accept_loop(&abstract_l, &upstream, &roots) => {
+                tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+            }
+            e = accept_loop(&fs_l, &upstream, &roots) => {
+                tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+            }
         }
-    }
+    });
+}
 
-    if let Err(e) = handle.insert_source(stop, move |(), (), ()| signal.stop()) {
-        tracing::error!(target: "x11-proxy", "stop source registration failed: {e}");
-        return;
-    }
+/// Registers a listener for read readiness with the calling runtime. The
+/// listener is made non-blocking so an `accept` with nothing queued reports
+/// `WouldBlock` instead of parking the loop; accepted streams stay blocking.
+fn register_listener(listener: UnixListener) -> io::Result<AsyncFd<UnixListener>> {
+    listener.set_nonblocking(true)?;
+    // SAFETY: the registration owns the listener, so its fd stays open, and
+    // the same one, until the registration drops.
+    unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }
+        .map_err(io::Error::from)
+}
 
-    if let Err(e) = event_loop.run(None, &mut (), |()| {}) {
-        tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+/// Accepts on one listener for as long as its readiness can be awaited;
+/// returns the error that ended it.
+async fn accept_loop(
+    listener: &AsyncFd<UnixListener>,
+    upstream: &[UpstreamAddr],
+    roots: &Arc<[u32]>,
+) -> io::Error {
+    loop {
+        let mut ready = match listener.readable().await {
+            Ok(ready) => ready,
+            Err(e) => return e,
+        };
+        // Readiness is cleared only when the accept queue is empty, so a
+        // backlog keeps the listener ready until it has been drained.
+        if let Ok(accepted) = ready.try_io(|l| l.get_ref().accept()) {
+            accept_one(accepted, upstream, roots);
+        }
     }
 }
 
-fn accept_one(listener: &UnixListener, upstream: &[UpstreamAddr], roots: &Arc<[u32]>) {
-    match listener.accept() {
+fn accept_one(
+    accepted: io::Result<(UnixStream, SocketAddr)>,
+    upstream: &[UpstreamAddr],
+    roots: &Arc<[u32]>,
+) {
+    match accepted {
         Ok((stream, _)) => {
             let up = upstream.to_vec();
             let roots = roots.clone();

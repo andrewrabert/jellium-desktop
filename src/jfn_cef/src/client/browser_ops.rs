@@ -98,7 +98,8 @@ impl Inner {
         wi.external_begin_frame_enabled = if external_bf { 1 } else { 0 };
 
         // Zero is CEF's own default.
-        let fr = self.frame_rate.load().map_or(0, FrameRate::get);
+        let frame_rate = *self.frame_rate.lock();
+        let fr = frame_rate.map_or(0, FrameRate::get);
         let bs = BrowserSettings {
             background_color: 0,
             windowless_frame_rate: fr,

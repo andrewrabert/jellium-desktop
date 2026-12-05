@@ -14,13 +14,11 @@ members = [
     "logging",
     "macos",
     "macos_sink",
-    "mailbox",
     "mpv",
     "paths",
     "platform_abi",
     "playback",
     "instance_ipc",
-    "wake_event",
     "wayland",
     "windows",
     "windows_sink",
@@ -35,11 +33,7 @@ publish = false
 
 [workspace.dependencies]
 arc-swap = "1"
-calloop = "0.14"
-calloop-wayland-source = "0.4"
 cef = { version = "=158", default-features = false }
-crossbeam-channel = "0.5"
-crossbeam-utils = "0.8"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 gethostname = "1"
 iced_graphics = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false }

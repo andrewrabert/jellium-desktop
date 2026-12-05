@@ -4,7 +4,8 @@ use jfn_platform_abi::{
     MpvCreatedWindow, PhysicalSize, Scale, WindowExtent, WindowPlacement, WindowPos, WindowSource,
     WindowState, WindowStateError, notify_window_changed,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{
@@ -37,35 +38,49 @@ static NOTIFY: Mutex<NotifyState> = Mutex::new(NotifyState {
     dirty: false,
     stop: false,
 });
-static NOTIFY_WAKE: Condvar = Condvar::new();
+static NOTIFY_WAKE: Notify = Notify::const_new();
 static NOTIFIER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Start the notifier thread. Idempotent; runs until [`stop_notifier`].
-pub(crate) fn start_notifier() {
+///
+/// The thread owns a private current-thread runtime and enters it only to wait
+/// on `NOTIFY_WAKE`; `notify_window_changed` runs outside it, so a subscriber
+/// may block. `Notify::notify_one` stores a permit when the thread is not
+/// waiting, so a wake-up raised while it is inside `notify_window_changed` is
+/// not lost; `NotifyState::dirty` coalesces any number of them into one call.
+pub(crate) fn start_notifier() -> std::io::Result<()> {
     let mut slot = NOTIFIER.lock();
     if slot.is_some() {
-        return;
+        return Ok(());
     }
     {
         let mut st = NOTIFY.lock();
         st.dirty = false;
         st.stop = false;
     }
-    *slot = Some(std::thread::spawn(|| {
-        loop {
-            {
-                let mut st = NOTIFY.lock();
-                while !st.dirty && !st.stop {
-                    NOTIFY_WAKE.wait(&mut st);
-                }
-                if st.stop {
-                    return;
-                }
-                st.dirty = false;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let handle = std::thread::Builder::new()
+        .name("jfn-window-notify".into())
+        .spawn(move || run_notifier(&rt))?;
+    *slot = Some(handle);
+    Ok(())
+}
+
+fn run_notifier(rt: &tokio::runtime::Runtime) {
+    loop {
+        let dirty = {
+            let mut st = NOTIFY.lock();
+            if st.stop {
+                return;
             }
+            std::mem::take(&mut st.dirty)
+        };
+        if dirty {
             notify_window_changed();
+        } else {
+            rt.block_on(NOTIFY_WAKE.notified());
         }
-    }));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

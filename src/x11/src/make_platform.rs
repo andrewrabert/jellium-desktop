@@ -41,10 +41,11 @@ impl Platform for X11Platform {
     fn init(
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
+        rt: &tokio::runtime::Handle,
         _mpv: *mut c_void,
     ) -> Result<(), jfn_platform_abi::PlatformInitError> {
         crate::lifecycle::init()?;
-        jfn_linux_util::dbus::start();
+        jfn_linux_util::dbus::start(rt);
         Ok(())
     }
 

@@ -10,14 +10,13 @@
 //! the overlay's own drop.
 
 use cef::{Browser, RunContextMenuCallback};
-use crossbeam_channel::{Receiver, Sender};
-use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::ipc::BrowserMessage;
 use crate::menu_ownership::{MenuOwnership, Session};
@@ -190,8 +189,10 @@ pub(crate) struct Inner {
     pub(crate) session: Arc<crate::runtime::Session>,
     // identity / state queries (slice 1)
     name: Mutex<String>,
-    _owner_connected: Sender<Infallible>,
-    owner_disconnected: Receiver<Infallible>,
+    /// Held for as long as CEF owns this client; its drop closes every clone
+    /// of `owner_disconnected`.
+    _owner_connected: UnboundedReceiver<Infallible>,
+    owner_disconnected: UnboundedSender<Infallible>,
     /// Which navigation this browser's pixels belong to, written on TID_UI
     /// alone — by the requests bring-up produces and by the main-frame load
     /// callback — and read on every paint.
@@ -214,14 +215,14 @@ pub(crate) struct Inner {
     height: AtomicI32,
     /// The scale the platform reported for the last applied size; `None`
     /// before any size has been applied.
-    scale: AtomicCell<Option<jfn_platform_abi::Scale>>,
+    scale: Mutex<Option<jfn_platform_abi::Scale>>,
 
     /// How the browser's pixels reach the surface; fixed for the process.
     pub(super) paint_mode: PaintMode,
     paint_scheduler: PaintScheduler,
 
     /// The rate the browser is asked to paint at; `None` leaves CEF's default.
-    pub(crate) frame_rate: AtomicCell<Option<FrameRate>>,
+    pub(crate) frame_rate: Mutex<Option<FrameRate>>,
 
     // resize-debounce (slice 3)
     resize_scheduled: AtomicBool,
@@ -312,7 +313,7 @@ impl Inner {
         frame_rate: Option<FrameRate>,
     ) -> Arc<Self> {
         let paint_scheduler = paint_mode.make_scheduler();
-        let (owner_connected, owner_disconnected) = crossbeam_channel::unbounded();
+        let (owner_disconnected, owner_connected) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Self {
             session,
             name: Mutex::new(String::new()),
@@ -325,10 +326,10 @@ impl Inner {
             surface,
             width: AtomicI32::new(0),
             height: AtomicI32::new(0),
-            scale: AtomicCell::new(None),
+            scale: Mutex::new(None),
             paint_mode,
             paint_scheduler,
-            frame_rate: AtomicCell::new(frame_rate),
+            frame_rate: Mutex::new(frame_rate),
             resize_scheduled: AtomicBool::new(false),
             last_was_resized_ns: AtomicI64::new(0),
             popup: Mutex::new(PopupState {
@@ -351,7 +352,8 @@ impl Inner {
         self.name.lock().clone()
     }
 
-    pub(crate) fn owner_disconnection(&self) -> Receiver<Infallible> {
+    /// Closed once this client has been dropped.
+    pub(crate) fn owner_disconnection(&self) -> UnboundedSender<Infallible> {
         self.owner_disconnected.clone()
     }
 

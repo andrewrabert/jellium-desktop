@@ -274,8 +274,11 @@ impl Player {
 }
 
 pub(crate) enum Work {
-    Start { service_name: String },
-    Event(Box<PlaybackEvent>),
+    Start {
+        service_name: String,
+    },
+    /// The playback-event subscription; its events are handled from here on.
+    Events(UnboundedReceiver<PlaybackEvent>),
     Stop,
 }
 
@@ -296,25 +299,47 @@ impl Bus {
     }
 }
 
+/// The next playback event; never resolves while there is no subscription.
+async fn next_event(
+    events: &mut Option<UnboundedReceiver<PlaybackEvent>>,
+) -> Option<PlaybackEvent> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
     let mut bus: Option<Bus> = None;
-    while let Some(work) = rx.recv().await {
-        match work {
-            Work::Start { service_name } => {
-                if bus.is_none() {
-                    bus = connect(service_name).await;
+    let mut events: Option<UnboundedReceiver<PlaybackEvent>> = None;
+    loop {
+        tokio::select! {
+            // Work first: an event published after a `Start` was queued is
+            // then always handled by the bus that `Start` connects.
+            biased;
+            work = rx.recv() => match work {
+                Some(Work::Start { service_name }) => {
+                    if bus.is_none() {
+                        bus = connect(service_name).await;
+                    }
                 }
-            }
-            Work::Event(ev) => {
-                if let Some(bus) = bus.as_mut() {
-                    handle_event(&ev, bus).await;
+                Some(Work::Events(subscription)) => events = Some(subscription),
+                Some(Work::Stop) => {
+                    if let Some(bus) = bus.take() {
+                        bus.release().await;
+                    }
                 }
-            }
-            Work::Stop => {
-                if let Some(bus) = bus.take() {
-                    bus.release().await;
+                None => break,
+            },
+            ev = next_event(&mut events) => match ev {
+                Some(ev) => {
+                    if let Some(bus) = bus.as_mut() {
+                        handle_event(&ev, bus).await;
+                    }
                 }
-            }
+                // The publisher is gone: no further events can arrive.
+                None => events = None,
+            },
         }
     }
     if let Some(bus) = bus.take() {

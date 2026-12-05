@@ -4,8 +4,8 @@ use std::ffi::c_int;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use calloop::EventLoop;
-use calloop::channel::{Channel, Event as ChannelEvent, Sender, channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
 
 use x11rb::connection::Connection as X11rbConnection;
 use x11rb::cursor::Handle as X11rbCursorHandle;
@@ -24,8 +24,7 @@ use jfn_input::{
     jfn_input_dispatch_scroll,
 };
 use jfn_linux_util::input::{compose_feed, compose_pending, jfn_input_dispatch_key_raw};
-use jfn_playback::shutdown::jfn_shutdown_register_waker;
-use jfn_wake_event::{Drain, WakeEvent, WakeSource};
+use jfn_playback::shutdown::jfn_shutdown_subscribe;
 
 use crate::conn_source::XcbSource;
 
@@ -42,13 +41,13 @@ const XKB_KEY_XF86FORWARD: u32 = 0x1008ff27;
 
 #[derive(Clone)]
 pub(crate) struct CursorChannel {
-    tx: Sender<CursorShape>,
+    tx: UnboundedSender<CursorShape>,
     latest: Arc<AtomicU32>,
 }
 
 impl CursorChannel {
-    fn new() -> (CursorChannel, Channel<CursorShape>) {
-        let (tx, rx) = channel();
+    fn new() -> (CursorChannel, UnboundedReceiver<CursorShape>) {
+        let (tx, rx) = unbounded_channel();
         let ch = CursorChannel {
             tx,
             latest: Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32)),
@@ -73,14 +72,15 @@ pub struct Handle {
     cursor_join: Option<std::thread::JoinHandle<()>>,
     input_join: Option<std::thread::JoinHandle<()>>,
     cursor: Option<CursorChannel>,
-    dispatch: Option<Sender<QueuedInputEvent>>,
+    dispatch: Option<UnboundedSender<QueuedInputEvent>>,
+    /// Stops the input loop the way the shutdown fan-out does. A stored
+    /// permit covers a loop that has not reached its wait yet.
+    stop: Arc<Notify>,
 }
 
 impl Handle {
     pub fn join(&mut self) {
-        if let Some(ev) = x11_shutdown_waker() {
-            ev.signal();
-        }
+        self.stop.notify_one();
         // The input thread is the producer for both channels, so it must be
         // gone before either sender drops — otherwise a queued event is lost.
         if let Some(j) = self.join.take()
@@ -175,7 +175,10 @@ enum InputError {
     DispatchClosed,
 }
 
-fn queue(dispatch: &Sender<QueuedInputEvent>, ev: QueuedInputEvent) -> Result<(), InputError> {
+fn queue(
+    dispatch: &UnboundedSender<QueuedInputEvent>,
+    ev: QueuedInputEvent,
+) -> Result<(), InputError> {
     dispatch.send(ev).map_err(|_| InputError::DispatchClosed)
 }
 
@@ -197,7 +200,7 @@ struct State {
     mouse_button_modifiers: u32,
 
     cursor: CursorChannel,
-    dispatch: Sender<QueuedInputEvent>,
+    dispatch: UnboundedSender<QueuedInputEvent>,
 }
 
 unsafe impl Send for State {}
@@ -610,20 +613,17 @@ fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
     let _ = conn.flush();
 }
 
-/// Per-process X11 shutdown waker. Allocated on first use and registered
-/// with the shutdown fan-out so the input loop can wait on its fd alongside
-/// xcb. The geometry loop waits on the same fd.
-pub(crate) fn x11_shutdown_waker() -> Option<&'static WakeEvent> {
-    use std::sync::OnceLock;
-    static EV: OnceLock<Option<&'static WakeEvent>> = OnceLock::new();
-    *EV.get_or_init(|| {
-        let leaked: &'static WakeEvent = Box::leak(Box::new(WakeEvent::new()?));
-        jfn_shutdown_register_waker(leaked);
-        Some(leaked)
-    })
+/// Resolves once the process-wide shutdown has fanned out, including when it
+/// had already done so before the receiver was taken. Each X11 loop waits on
+/// its own receiver.
+pub(crate) async fn shutdown_fanned_out(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|fanned_out| *fanned_out).await.is_err() {
+        // No sender is left to announce a shutdown.
+        std::future::pending::<()>().await;
+    }
 }
 
-fn input_thread_body(mut st: State) {
+fn input_thread_body(mut st: State, stop: &Notify) {
     if !setup_xkb(&st.conn.clone(), &mut st) {
         eprintln!("[x11] xkb setup failed; key input disabled");
     }
@@ -646,45 +646,47 @@ fn input_thread_body(mut st: State) {
     let _ = st.conn.flush();
     crate::selection::install(&st.conn, st.screen_num);
 
-    let mut event_loop: EventLoop<'_, State> = match EventLoop::try_new() {
-        Ok(el) => el,
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(rt) => rt,
         Err(e) => {
             eprintln!("[x11] failed to create input event loop: {e}");
             return;
         }
     };
-    let signal = event_loop.get_signal();
-    let handle = event_loop.handle();
-
-    if let Err(e) =
-        handle.insert_source(XcbSource::new(st.conn.clone()), |ev, (), st: &mut State| {
-            if let Err(e) = handle_event(st, ev) {
-                tracing::error!(target: "x11::input", "input event: {e}");
+    runtime.block_on(async {
+        let mut shutdown = jfn_shutdown_subscribe();
+        let mut source = match XcbSource::new(st.conn.clone()) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("[x11] failed to register xcb event source: {e}");
+                return;
             }
-        })
-    {
-        eprintln!("[x11] failed to register xcb event source: {e}");
-        return;
-    }
+        };
 
-    if let Some(ev) = x11_shutdown_waker() {
-        // `Drain::Never`: the geometry loop waits on the same eventfd, and
-        // level-triggered-undrained is what lets both threads see one signal.
-        let res = handle.insert_source(WakeSource::new(ev.fd(), Drain::Never), move |(), (), _| {
-            signal.stop();
-        });
-        if let Err(e) = res {
-            eprintln!("[x11] failed to register shutdown source: {e}");
-            return;
+        loop {
+            tokio::select! {
+                ev = source.next() => match ev {
+                    Ok(ev) => {
+                        if let Err(e) = handle_event(&mut st, ev) {
+                            tracing::error!(target: "x11::input", "input event: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[x11] input event loop exited: {e}");
+                        break;
+                    }
+                },
+                () = shutdown_fanned_out(&mut shutdown) => break,
+                () = stop.notified() => break,
+            }
         }
-    }
-
-    if let Err(e) = event_loop.run(None, &mut st, |_| {}) {
-        eprintln!("[x11] input event loop exited: {e}");
-    }
+    });
 }
 
-fn cursor_thread_body(screen_num: i32, window: u32, requests: Channel<CursorShape>) {
+fn cursor_thread_body(screen_num: i32, window: u32, mut requests: UnboundedReceiver<CursorShape>) {
     let Some(conn) = crate::x11_state::x11rb_conn() else {
         return;
     };
@@ -704,27 +706,10 @@ fn cursor_thread_body(screen_num: i32, window: u32, requests: Channel<CursorShap
         cursor_handle,
     };
 
-    let mut event_loop: EventLoop<'_, CursorState> = match EventLoop::try_new() {
-        Ok(el) => el,
-        Err(e) => {
-            eprintln!("[x11] failed to create cursor event loop: {e}");
-            return;
-        }
-    };
-    let signal = event_loop.get_signal();
-    let res = event_loop
-        .handle()
-        .insert_source(requests, move |ev, (), st: &mut CursorState| match ev {
-            ChannelEvent::Msg(shape) => apply_cursor(st, shape),
-            ChannelEvent::Closed => signal.stop(),
-        });
-    if let Err(e) = res {
-        eprintln!("[x11] failed to register cursor request source: {e}");
-        return;
-    }
-
-    if let Err(e) = event_loop.run(None, &mut st, |_| {}) {
-        eprintln!("[x11] cursor event loop exited: {e}");
+    // This thread waits on nothing but its requests; the loop ends once every
+    // sender is gone and the queue is empty.
+    while let Some(shape) = requests.blocking_recv() {
+        apply_cursor(&mut st, shape);
     }
 }
 
@@ -771,29 +756,12 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
     }
 }
 
-fn input_dispatch_thread_body(events: Channel<QueuedInputEvent>) {
-    let mut event_loop: EventLoop<'_, PointerFocus> = match EventLoop::try_new() {
-        Ok(el) => el,
-        Err(e) => {
-            eprintln!("[x11] failed to create input dispatch event loop: {e}");
-            return;
-        }
-    };
-    let signal = event_loop.get_signal();
-    let res = event_loop
-        .handle()
-        .insert_source(events, move |ev, (), focus| match ev {
-            ChannelEvent::Msg(ev) => dispatch_input_event(focus, ev),
-            ChannelEvent::Closed => signal.stop(),
-        });
-    if let Err(e) = res {
-        eprintln!("[x11] failed to register input dispatch source: {e}");
-        return;
-    }
-
+fn input_dispatch_thread_body(mut events: UnboundedReceiver<QueuedInputEvent>) {
+    // This thread waits on nothing but its events; the loop ends once every
+    // sender is gone and the queue is empty.
     let mut focus = PointerFocus::new();
-    if let Err(e) = event_loop.run(None, &mut focus, |_| {}) {
-        eprintln!("[x11] input dispatch event loop exited: {e}");
+    while let Some(ev) = events.blocking_recv() {
+        dispatch_input_event(&mut focus, ev);
     }
 }
 
@@ -876,7 +844,7 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
         return None;
     };
     let (cursor, cursor_requests) = CursorChannel::new();
-    let (dispatch, dispatch_events) = channel();
+    let (dispatch, dispatch_events) = unbounded_channel();
     let (root, net_active_window) = crate::x11_state::host()
         .map(|h| (h.root, h.atoms.net_active_window))
         .unwrap_or((0, 0));
@@ -921,9 +889,11 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
         }
     };
 
+    let stop = Arc::new(Notify::new());
+    let loop_stop = stop.clone();
     let join = match std::thread::Builder::new()
         .name("jfn-x11-input".into())
-        .spawn(move || input_thread_body(st))
+        .spawn(move || input_thread_body(st, &loop_stop))
     {
         Ok(j) => j,
         Err(e) => {
@@ -938,6 +908,7 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
         input_join: Some(input_join),
         cursor: Some(cursor),
         dispatch: Some(dispatch),
+        stop,
     })
 }
 

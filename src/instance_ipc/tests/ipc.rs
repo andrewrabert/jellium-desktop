@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Debug;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Req {
@@ -166,13 +166,15 @@ fn drop_with_open_connection_does_not_hang() {
     let listener = serving(&rt, &instance, echo_len);
     let _client = rt.block_on(Stream::connect(&instance)).unwrap();
 
-    let (tx, rx) = mpsc::channel();
+    // The drop is the blocking call under test, so it keeps its own thread.
+    let (tx, rx) = oneshot::channel();
     let joiner = thread::spawn(move || {
         drop(listener);
         tx.send(()).unwrap();
     });
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("dropping Listener with an open connection hung");
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), rx).await })
+        .expect("dropping Listener with an open connection hung")
+        .expect("dropping thread ended without reporting");
     joiner.join().unwrap();
 }
 

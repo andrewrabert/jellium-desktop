@@ -6,18 +6,22 @@
 
 use crate::popup_protocol::{PopupCommand, Popups};
 use crate::protocol::{InputTarget, SeatInput, SurfacePoint};
-use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle, LoopSignal, ping::PingSource};
-use calloop_wayland_source::WaylandSource;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use nix::sys::socket::{MsgFlags, recv};
 use parking_lot::Mutex;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use std::ffi::{c_int, c_void};
+use std::io::ErrorKind;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -33,10 +37,10 @@ use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
-use wayland_backend::client::Backend;
+use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use xkbcommon::xkb;
 
 use jfn_input::buttons::{BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_SIDE};
@@ -111,6 +115,14 @@ unsafe impl Sync for Callbacks {}
 // crate restricts them to the worker thread by construction.
 unsafe impl Send for State {}
 
+/// The armed key-repeat timer: the key it repeats, when it next fires, and the
+/// period it re-arms with.
+struct KeyRepeat {
+    key: KeyEvent,
+    deadline: Instant,
+    period: Duration,
+}
+
 pub(crate) struct State {
     pub(crate) rt: &'static WlRuntime,
     cb: Callbacks,
@@ -127,7 +139,7 @@ pub(crate) struct State {
     pub(crate) seat: wl_seat::WlSeat,
     pub(crate) popups: Popups,
     pub(crate) protocol: SeatInput,
-    popup_commands: Receiver<PopupCommand>,
+    popup_commands: UnboundedReceiver<PopupCommand>,
     pointer_serial: u32,
 
     // Scroll accumulation across a single pointer frame.
@@ -144,15 +156,15 @@ pub(crate) struct State {
     // Latest desired cursor (re-applied on pointer enter).
     cursor_type: Arc<AtomicU32>,
 
+    /// Set by [`InputThread::shutdown`]; the loop ends on the wake after it.
     stop: Arc<AtomicBool>,
-    signal: Option<LoopSignal>,
-    pub(crate) loop_handle: Option<LoopHandle<'static, State>>,
-    /// Bumped by every arm/disarm; a timer whose generation is stale drops
-    /// itself instead of firing, so no source is ever removed mid-dispatch.
+    /// Bumped by every arm/disarm; a firing that finds the generation changed
+    /// under it leaves the timer as the arm/disarm set it instead of re-arming.
     repeat_generation: u64,
     repeat_rate: i32,
     repeat_delay: i32,
-    repeat_key: Option<KeyEvent>,
+    /// The loop sleeps until its deadline; `None` is a disarmed timer.
+    repeat: Option<KeyRepeat>,
     /// The last key press, so a `Repeated` event carrying no UTF-8 can stand
     /// for the text the press carried.
     pressed_key: Option<KeyEvent>,
@@ -188,37 +200,33 @@ impl State {
             return;
         }
         self.disarm_repeat();
-        self.repeat_key = Some(key);
-        let generation = self.repeat_generation;
         // A zero delay would fire the first repeat in the same breath as the
         // press, so a reported delay/rate of 0 must not reach 0ms.
         let period = Duration::from_millis(u64::from((1000u32 / self.repeat_rate as u32).max(1)));
         let delay = Duration::from_millis(self.repeat_delay.max(1) as u64);
-        let Some(handle) = self.loop_handle.clone() else {
-            return;
-        };
-        let inserted = handle.insert_source(
-            Timer::from_duration(delay),
-            move |_, (), state: &mut State| {
-                if state.repeat_generation != generation {
-                    return TimeoutAction::Drop;
-                }
-                state.fire_key_repeat();
-                if state.repeat_generation != generation {
-                    return TimeoutAction::Drop;
-                }
-                TimeoutAction::ToDuration(period)
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::error!(target: "Main", "input: repeat timer: {e}");
-            self.repeat_key = None;
-        }
+        self.repeat = Some(KeyRepeat {
+            key,
+            deadline: Instant::now() + delay,
+            period,
+        });
     }
 
     fn disarm_repeat(&mut self) {
-        self.repeat_key = None;
+        self.repeat = None;
         self.repeat_generation = self.repeat_generation.wrapping_add(1);
+    }
+
+    /// The repeat deadline passed: sends the repeat and re-arms one period
+    /// from now, unless sending it armed or disarmed the timer.
+    fn repeat_due(&mut self) {
+        let generation = self.repeat_generation;
+        self.fire_key_repeat();
+        if self.repeat_generation != generation {
+            return;
+        }
+        if let Some(repeat) = self.repeat.as_mut() {
+            repeat.deadline = Instant::now() + repeat.period;
+        }
     }
 
     fn send_key(&mut self, event: &KeyEvent, pressed: bool) {
@@ -245,7 +253,7 @@ impl State {
     }
 
     fn fire_key_repeat(&mut self) {
-        let Some(event) = self.repeat_key.clone() else {
+        let Some(event) = self.repeat.as_ref().map(|repeat| repeat.key.clone()) else {
             return;
         };
         self.send_key(&event, true);
@@ -686,7 +694,7 @@ impl KeyboardHandler for State {
         _: u32,
         event: KeyEvent,
     ) {
-        let armed = self.repeat_key.as_ref().map(|e| e.raw_code);
+        let armed = self.repeat.as_ref().map(|repeat| repeat.key.raw_code);
         self.send_key(&event, false);
         if armed == Some(event.raw_code) {
             self.disarm_repeat();
@@ -781,81 +789,175 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
 pub struct InputThread {
     cursor_type: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
-    ping: calloop::ping::Ping,
+    wake: Arc<Notify>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    popup_commands: Sender<PopupCommand>,
+    popup_commands: UnboundedSender<PopupCommand>,
+}
+
+/// Dispatches what the queue holds, serving the popup commands each batch
+/// produced, until a pass finds the queue empty.
+fn dispatch_queued(queue: &mut EventQueue<State>, state: &mut State) -> Result<(), DispatchError> {
+    loop {
+        let dispatched = queue.dispatch_pending(state);
+        state.drain_popup_commands();
+        if dispatched? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Resolves when the armed key-repeat timer is due; never while it is disarmed.
+async fn repeat_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `WouldBlock` when the display socket holds nothing more to read.
+pub(crate) fn socket_pending(fd: &OwnedFd) -> std::io::Result<usize> {
+    let mut probe = [0u8; 1];
+    recv(
+        fd.as_raw_fd(),
+        &mut probe,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    )
+    .map_err(std::io::Error::from)
 }
 
 // The display fd is shared with other readers; a blocking dispatch here would
-// deadlock them, so the queue is driven through `WaylandSource`.
+// deadlock them, so the loop holds a read guard only while it waits and reads
+// only once the socket is readable. The guard is dropped before any other
+// wake is handled.
+async fn input_loop(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    socket: &AsyncFd<OwnedFd>,
+    wake: &Notify,
+) {
+    let rt = state.rt;
+    let selections = rt.selections();
+    let qh = queue.handle();
+    loop {
+        // WouldBlock means the compositor is behind on our requests; the next
+        // turn flushes again.
+        if let Err(WaylandError::Io(e)) = queue.flush()
+            && e.kind() != ErrorKind::WouldBlock
+        {
+            tracing::error!(target: "Main", "input: event loop: {e}");
+            return;
+        }
+        // No guard means events are already queued: dispatch before waiting.
+        let Some(guard) = queue.prepare_read() else {
+            if let Err(e) = dispatch_queued(queue, state) {
+                tracing::error!(target: "Main", "input: event loop: {e}");
+                return;
+            }
+            continue;
+        };
+        let repeat_at = state.repeat.as_ref().map(|repeat| repeat.deadline);
+        tokio::select! {
+            ready = socket.readable() => {
+                let mut ready = match ready {
+                    Ok(ready) => ready,
+                    Err(e) => {
+                        tracing::error!(target: "Main", "input: event loop: {e}");
+                        return;
+                    }
+                };
+                match guard.read() {
+                    Ok(_) => {}
+                    // Another reader of the shared display got there first.
+                    Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        tracing::error!(target: "Main", "input: event loop: {e}");
+                        return;
+                    }
+                }
+                // tokio reports readiness once per arrival, and the read above
+                // may leave bytes behind or find them taken by another reader.
+                // Readiness is cleared only once the socket is seen empty.
+                let _ = ready.try_io(|socket| socket_pending(socket.get_ref()));
+                if let Err(e) = dispatch_queued(queue, state) {
+                    tracing::error!(target: "Main", "input: event loop: {e}");
+                    return;
+                }
+            }
+            () = wake.notified() => {
+                drop(guard);
+                state.drain_popup_commands();
+                state.apply_cursor(conn);
+                let _ = conn.flush();
+                if state.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            () = selections.woken() => {
+                drop(guard);
+                state.serve_selections(&qh);
+            }
+            ready = state.selection.pipe_ready() => {
+                drop(guard);
+                state.serve_pipe(ready);
+            }
+            () = repeat_deadline(repeat_at) => {
+                drop(guard);
+                state.repeat_due();
+            }
+        }
+    }
+}
+
 fn run_input_loop(
     conn: Connection,
-    queue: wayland_client::EventQueue<State>,
+    mut queue: EventQueue<State>,
     mut state: State,
-    wake: PingSource,
+    wake: Arc<Notify>,
 ) {
-    let mut event_loop = match EventLoop::<State>::try_new() {
-        Ok(l) => l,
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(e) => {
             tracing::error!(target: "Main", "input: event loop: {e}");
             return;
         }
     };
-    let handle = event_loop.handle();
-    state.signal = Some(event_loop.get_signal());
-    state.loop_handle = Some(handle.clone());
-
-    if let Some(source) = state.rt.selections().take_source() {
-        let qh = queue.handle();
-        if let Err(e) = handle.insert_source(source, move |(), (), state: &mut State| {
-            state.serve_selections(&qh);
-        }) {
-            tracing::error!(target: "Main", "input: selection source: {e}");
+    let registered = {
+        let _context = runtime.enter();
+        conn.as_fd().try_clone_to_owned().and_then(|fd| {
+            // SAFETY: the registration owns the dup, so the fd stays open,
+            // and the same one, until the registration drops.
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+                .map_err(std::io::Error::from)
+        })
+    };
+    let socket = match registered {
+        Ok(socket) => socket,
+        Err(e) => {
+            tracing::error!(target: "Main", "input: wayland source: {e}");
+            return;
         }
-    }
-
-    let wake_conn = conn.clone();
-    let stop = state.stop.clone();
-    if let Err(e) = handle.insert_source(wake, move |(), (), state: &mut State| {
-        state.drain_popup_commands();
-        state.apply_cursor(&wake_conn);
-        let _ = wake_conn.flush();
-        if stop.load(Ordering::Relaxed)
-            && let Some(signal) = &state.signal
-        {
-            signal.stop();
-        }
-    }) {
-        tracing::error!(target: "Main", "input: wake source: {e}");
-        return;
-    }
-    if let Err(e) = handle.insert_source(
-        WaylandSource::new(conn, queue),
-        |_, queue, state: &mut State| {
-            let result = queue.dispatch_pending(state);
-            state.drain_popup_commands();
-            result
-        },
-    ) {
-        tracing::error!(target: "Main", "input: wayland source: {e}");
-        return;
-    }
-    if let Err(e) = event_loop.run(None, &mut state, |_| {}) {
-        tracing::error!(target: "Main", "input: event loop: {e}");
-    }
+    };
+    runtime.block_on(input_loop(&conn, &mut queue, &mut state, &socket, &wake));
     state.protocol.cancel_pointer();
     state.protocol.cancel_keyboard(state.modifiers);
     state.protocol.cancel_touch(state.modifiers);
     state.drain_selection_reads();
+    // The pipes `state` still holds are registered with `runtime`, so they go
+    // first.
+    drop(state);
+    drop(socket);
 }
 
 fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Option<InputThread> {
     if display.is_null() {
         return None;
     }
-    let (ping, wake) = calloop::ping::make_ping()
-        .inspect_err(|e| tracing::error!(target: "Main", "input: ping: {e}"))
-        .ok()?;
+    let wake = Arc::new(Notify::new());
     let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
     let conn = Connection::from_backend(backend);
     let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
@@ -873,7 +975,7 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
 
     let cursor_type = Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32));
     let stop = Arc::new(AtomicBool::new(false));
-    let (popup_tx, popup_commands) = unbounded();
+    let (popup_tx, popup_commands) = unbounded_channel();
     let xdg_shell = XdgShell::bind(&globals, &qh).ok()?;
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).ok()?;
     let pool = smithay_client_toolkit::shm::slot::SlotPool::new(4 * 1024 * 1024, &shm).ok();
@@ -915,21 +1017,20 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
         modifiers: 0,
         cursor_type: cursor_type.clone(),
         stop: stop.clone(),
-        signal: None,
-        loop_handle: None,
         repeat_generation: 0,
         repeat_rate: 0,
         repeat_delay: 0,
-        repeat_key: None,
+        repeat: None,
         pressed_key: None,
         selection: crate::selection::SelectionState::bind(rt.selections(), &globals, &qh, &seat),
     };
 
-    let worker = thread::spawn(move || run_input_loop(conn, queue, state, wake));
+    let loop_wake = wake.clone();
+    let worker = thread::spawn(move || run_input_loop(conn, queue, state, loop_wake));
     Some(InputThread {
         cursor_type,
         stop,
-        ping,
+        wake,
         worker: Mutex::new(Some(worker)),
         popup_commands: popup_tx,
     })
@@ -946,20 +1047,20 @@ pub fn init(
 impl InputThread {
     pub(crate) fn popup(&self, command: PopupCommand) {
         if self.popup_commands.send(command).is_ok() {
-            self.ping.ping();
+            self.wake.notify_one();
         }
     }
 
     pub(crate) fn set_cursor(&self, cef_cursor_type: u32) {
         self.cursor_type.store(cef_cursor_type, Ordering::Release);
-        self.ping.ping();
+        self.wake.notify_one();
     }
 
     /// Stop the worker and join it. Idempotent: a second call finds the join
     /// handle already taken.
     pub(crate) fn shutdown(&self, _rt: &'static WlRuntime) {
         self.stop.store(true, Ordering::Relaxed);
-        self.ping.ping();
+        self.wake.notify_one();
         if let Some(w) = self.worker.lock().take() {
             let _ = w.join();
         }

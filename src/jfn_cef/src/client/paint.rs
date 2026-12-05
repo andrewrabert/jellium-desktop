@@ -27,7 +27,7 @@ impl Inner {
     /// The scale and logical view size CEF's `GetScreenInfo` answers with, or
     /// `None` before a size has been applied.
     pub(crate) fn screen_info_values(&self) -> Option<(jfn_platform_abi::Scale, i32, i32)> {
-        let scale = self.scale.load()?;
+        let scale = (*self.scale.lock())?;
         Some((
             scale,
             self.width.load(Ordering::Acquire),

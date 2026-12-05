@@ -8,7 +8,7 @@ use cef::{CefString, Frame, ImplFrame, ImplTask, Task, WrapTask, wrap_task};
 use crate::client::{Inner, now_ns};
 use crate::frame_rate::FrameRate;
 use crate::ui_task::{UiTaskRejected, post_ui, post_ui_delayed};
-use crossbeam_utils::atomic::AtomicCell;
+use parking_lot::Mutex;
 
 const BOOST_MULTIPLIER: NonZeroU32 = match NonZeroU32::new(2) {
     Some(n) => n,
@@ -45,7 +45,7 @@ const JS_PAINT_NUDGE: &str = r#"
 
 struct PaintState {
     /// The rate the boost displaced; `None` while no boost is live.
-    saved_frame_rate: AtomicCell<Option<FrameRate>>,
+    saved_frame_rate: Mutex<Option<FrameRate>>,
     resize_gen: AtomicU64,
     invalidate_running: AtomicBool,
     invalidate_stop: AtomicBool,
@@ -59,7 +59,7 @@ struct PaintState {
 impl PaintState {
     fn new() -> Self {
         Self {
-            saved_frame_rate: AtomicCell::new(None),
+            saved_frame_rate: Mutex::new(None),
             resize_gen: AtomicU64::new(0),
             invalidate_running: AtomicBool::new(false),
             invalidate_stop: AtomicBool::new(false),
@@ -93,10 +93,11 @@ impl PaintState {
     }
 
     fn update_boost_saved_frame_rate(&self, target: FrameRate) -> bool {
-        if self.saved_frame_rate.load().is_none() {
+        let mut saved = self.saved_frame_rate.lock();
+        if saved.is_none() {
             return false;
         }
-        self.saved_frame_rate.store(Some(target));
+        *saved = Some(target);
         true
     }
 }
@@ -290,12 +291,21 @@ fn active_kick_apply(
 ) -> Result<(), UiTaskRejected> {
     // Boost CEF compositor rate while the loop is live — JS rAF ties to
     // compositor rate, so this speeds up convergence to post-resize dims.
-    if let Some(fps) = inner.frame_rate.load()
+    let frame_rate = *inner.frame_rate.lock();
+    if let Some(fps) = frame_rate
         && inner.browser_alive()
-        && state.saved_frame_rate.load().is_none()
     {
-        state.saved_frame_rate.store(Some(fps));
-        inner.set_frame_rate(fps.times(BOOST_MULTIPLIER));
+        let boosted = {
+            let mut saved = state.saved_frame_rate.lock();
+            let unboosted = saved.is_none();
+            if unboosted {
+                *saved = Some(fps);
+            }
+            unboosted
+        };
+        if boosted {
+            inner.set_frame_rate(fps.times(BOOST_MULTIPLIER));
+        }
     }
     active_invalidate_tick(scheduler, state, inner)
 }
@@ -304,7 +314,8 @@ fn active_kick_apply(
 /// running flag. Both exits — the stop flag and a display that reports no
 /// refresh interval — go through here.
 fn stop_invalidate(state: &PaintState, inner: &Arc<Inner>) {
-    if let Some(saved) = state.saved_frame_rate.swap(None)
+    let saved = state.saved_frame_rate.lock().take();
+    if let Some(saved) = saved
         && inner.browser_alive()
     {
         inner.set_frame_rate(saved);
@@ -374,7 +385,8 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
             state
                 .last_skip_reset_ns
                 .store(now_ns_val, Ordering::Release);
-            let pump = inner.frame_rate.load().map_or(0, |fps| 1 + fps.get());
+            let frame_rate = *inner.frame_rate.lock();
+            let pump = frame_rate.map_or(0, |fps| 1 + fps.get());
             state.pump_paint_count.store(pump, Ordering::Release);
             state.paints_since_resize.store(0, Ordering::Release);
         }

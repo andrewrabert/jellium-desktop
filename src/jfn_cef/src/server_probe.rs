@@ -22,7 +22,8 @@ enum Phase {
 }
 
 struct ProbeState {
-    _owner: crossbeam_channel::Sender<std::convert::Infallible>,
+    /// Dropped with the probe; the session observes that as a closed channel.
+    _owner: tokio::sync::mpsc::UnboundedReceiver<std::convert::Infallible>,
     url: String,
     phase: Phase,
     base: String,
@@ -51,7 +52,7 @@ impl Probe {
         url: &str,
         on_done: ProbeCallback,
     ) -> Probe {
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let (disconnected, owner) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(ProbeState {
             _owner: owner,
             url: normalize_input(url),

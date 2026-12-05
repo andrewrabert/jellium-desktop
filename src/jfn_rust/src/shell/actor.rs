@@ -5,7 +5,6 @@
 //! process talks to the overlay by posting [`Work`].
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +28,9 @@ use crate::shell::modal::{Identity, Stack, Transition};
 use crate::shell::paint::Painter;
 use crate::shell::state::{self, ChromeInputs};
 use crate::shell::theme::Theme;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 /// How long the actor waits for a surface target before giving up: the
 /// backend creates the window on its own thread, moments after `alloc_surface`.
@@ -135,8 +137,8 @@ impl Deadline {
 /// The actor's channel, built before its thread exists. Work posted into it
 /// waits in the queue the thread takes at spawn rather than being dropped.
 pub struct Channel {
-    tx: Sender<Work>,
-    rx: parking_lot::Mutex<Option<Receiver<Work>>>,
+    tx: UnboundedSender<Work>,
+    rx: parking_lot::Mutex<Option<UnboundedReceiver<Work>>>,
 }
 
 impl Default for Channel {
@@ -147,7 +149,7 @@ impl Default for Channel {
 
 impl Channel {
     pub fn new() -> Channel {
-        let (tx, rx) = channel();
+        let (tx, rx) = unbounded_channel();
         Channel {
             tx,
             rx: parking_lot::Mutex::new(Some(rx)),
@@ -158,23 +160,27 @@ impl Channel {
         drop(self.tx.send(work));
     }
 
-    fn sender(&self) -> Sender<Work> {
+    fn sender(&self) -> UnboundedSender<Work> {
         self.tx.clone()
     }
 
-    fn take_receiver(&self) -> Option<Receiver<Work>> {
+    fn take_receiver(&self) -> Option<UnboundedReceiver<Work>> {
         self.rx.lock().take()
     }
 }
 
 pub struct Actor {
-    tx: Sender<Work>,
+    tx: UnboundedSender<Work>,
     thread: JoinHandle<()>,
+    /// Closes when the render thread's closure has ended, by return or unwind.
+    exited: oneshot::Receiver<()>,
 }
 
 impl Actor {
     /// Spawns the render thread. It is the sole writer of the swapchain and of
     /// the `CAMetalLayer` / `IDCompositionVisual` / `wl_surface` behind it.
+    /// Presenting blocks, so the thread is its own; every wait it makes runs on
+    /// its private current-thread runtime.
     ///
     /// One pass, in order:
     ///   1. drain every queued [`Work`], blocking only when the queue is empty
@@ -204,20 +210,29 @@ impl Actor {
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
         platform: jfn_platform_abi::PlatformLease,
-        on_ready: std::sync::mpsc::SyncSender<Result<(), LoopStartError>>,
+        on_ready: oneshot::Sender<Result<(), LoopStartError>>,
     ) -> Result<Actor, crate::shell::StartError> {
-        let rx = channel
+        let mut rx = channel
             .take_receiver()
             .ok_or(crate::shell::StartError::ReceiverUnavailable)?;
         let tx = channel.sender();
         let wake_tx = channel.sender();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (exit, exited) = oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("jfn-shell".to_owned())
             .spawn(move || {
+                // Dropped last, after the lease and the runtime.
+                let _exit = exit;
                 let _platform = platform;
-                run(surface, &rx, &wake_tx, metadata, actions, on_ready);
+                let runtime = runtime;
+                run(
+                    &runtime, surface, &mut rx, &wake_tx, metadata, actions, on_ready,
+                );
             })?;
-        Ok(Actor { tx, thread })
+        Ok(Actor { tx, thread, exited })
     }
 
     pub fn post(&self, work: Work) {
@@ -225,9 +240,11 @@ impl Actor {
     }
 
     /// Requests shutdown and confirms termination, including TLS destructors.
-    pub fn join(self) -> JoinOutcome {
+    ///
+    /// `rt` is the shared runtime; the caller is never one of its workers.
+    pub fn join(self, rt: &tokio::runtime::Handle) -> JoinOutcome {
         drop(self.tx.send(Work::Shutdown));
-        join_bounded(self.thread, SHUTDOWN_TIMEOUT)
+        join_bounded(self.thread, self.exited, rt, SHUTDOWN_TIMEOUT)
     }
 }
 
@@ -245,23 +262,25 @@ impl JoinOutcome {
     }
 }
 
-fn join_bounded(thread: JoinHandle<()>, timeout: Duration) -> JoinOutcome {
-    let (tx, rx) = channel();
-    if std::thread::Builder::new()
-        .name("jfn-shell-join".to_owned())
-        .spawn(move || {
-            let result = if thread.join().is_ok() {
-                JoinOutcome::Terminated
-            } else {
-                JoinOutcome::Panicked
-            };
-            tx.send(result).unwrap_or_default();
-        })
+/// `exited` resolves, by value or by closing, once the thread's closure has
+/// ended; the join that follows only covers the thread's own epilogue.
+fn join_bounded(
+    thread: JoinHandle<()>,
+    exited: oneshot::Receiver<()>,
+    rt: &tokio::runtime::Handle,
+    timeout: Duration,
+) -> JoinOutcome {
+    if rt
+        .block_on(async { tokio::time::timeout(timeout, exited).await })
         .is_err()
     {
-        return JoinOutcome::JoinerUnavailable;
+        return JoinOutcome::TimedOut;
     }
-    rx.recv_timeout(timeout).unwrap_or(JoinOutcome::TimedOut)
+    if thread.join().is_ok() {
+        JoinOutcome::Terminated
+    } else {
+        JoinOutcome::Panicked
+    }
 }
 
 /// A key ignored by the focused widget that the modal layer handles.
@@ -519,7 +538,7 @@ struct Updated {
 struct Loop {
     actions: crate::shell::ApplicationActions,
     surface: SurfaceHandle,
-    wake_tx: Sender<Work>,
+    wake_tx: UnboundedSender<Work>,
     painter: Painter,
     model: Model,
     cache: user_interface::Cache,
@@ -545,16 +564,19 @@ struct Loop {
     drew_nothing_yet: bool,
 }
 
+/// `rt` is this thread's private runtime: every wait of the loop is a
+/// `block_on` of it, and nothing else of the loop runs inside it.
 fn run(
+    rt: &tokio::runtime::Runtime,
     surface: SurfaceHandle,
-    rx: &Receiver<Work>,
-    wake_tx: &Sender<Work>,
+    rx: &mut UnboundedReceiver<Work>,
+    wake_tx: &UnboundedSender<Work>,
     metadata: crate::shell::metadata::ApplicationMetadata,
     actions: crate::shell::ApplicationActions,
-    on_ready: std::sync::mpsc::SyncSender<Result<(), LoopStartError>>,
+    on_ready: oneshot::Sender<Result<(), LoopStartError>>,
 ) {
     let mut pending = Vec::new();
-    let target = match wait_for_target(surface, rx, wake_tx, &mut pending) {
+    let target = match wait_for_target(rt, surface, rx, wake_tx, &mut pending) {
         Ok(target) => target,
         Err(error) => {
             crate::shell::publish_no_overlay();
@@ -573,7 +595,7 @@ fn run(
     drop(on_ready.send(Ok(())));
     state.batch = pending;
     state.immediate = true;
-    state.run(rx);
+    state.run(rt, rx);
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -608,7 +630,7 @@ impl Loop {
     /// Brings the swapchain up at the window's current extent.
     fn start(
         surface: SurfaceHandle,
-        wake_tx: &Sender<Work>,
+        wake_tx: &UnboundedSender<Work>,
         target: jfn_gpu_paint::WindowTarget,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
@@ -669,9 +691,9 @@ impl Loop {
         })
     }
 
-    fn run(mut self, rx: &Receiver<Work>) {
+    fn run(mut self, rt: &tokio::runtime::Runtime, rx: &mut UnboundedReceiver<Work>) {
         loop {
-            if !self.immediate && self.wait(rx) == Flow::Stop {
+            if !self.immediate && self.wait(rt, rx) == Flow::Stop {
                 break;
             }
             self.pending = Deadline::none();
@@ -682,28 +704,30 @@ impl Loop {
             if self.absorb_batch() == Flow::Stop {
                 break;
             }
-            self.pass();
+            self.pass(rt);
         }
     }
 
     /// Blocks until work arrives or the nearest deadline is due. A deadline
     /// already in the past yields one immediate pass rather than a
     /// zero-length wait the loop would spin on.
-    fn wait(&mut self, rx: &Receiver<Work>) -> Flow {
+    fn wait(&mut self, rt: &tokio::runtime::Runtime, rx: &mut UnboundedReceiver<Work>) -> Flow {
         let deadline = self.pending.merge(self.model.deadline());
         let now = Instant::now();
         if deadline.elapsed(now) {
             return Flow::Continue;
         }
         let blocked = match deadline.wait_for(now) {
-            Some(timeout) => match rx.recv_timeout(timeout) {
-                Ok(work) => Some(work),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-            },
-            None => match rx.recv() {
-                Ok(work) => Some(work),
-                Err(_) => return Flow::Stop,
+            Some(timeout) => {
+                match rt.block_on(async { tokio::time::timeout(timeout, rx.recv()).await }) {
+                    Ok(Some(work)) => Some(work),
+                    Err(_elapsed) => None,
+                    Ok(None) => return Flow::Stop,
+                }
+            }
+            None => match rt.block_on(rx.recv()) {
+                Some(work) => Some(work),
+                None => return Flow::Stop,
             },
         };
         self.batch.extend(blocked);
@@ -712,7 +736,7 @@ impl Loop {
 
     /// Takes the whole queue, so a pointer stream faster than the refresh
     /// rate collapses into one pass instead of backing up.
-    fn drain(&mut self, rx: &Receiver<Work>) -> Flow {
+    fn drain(&mut self, rx: &mut UnboundedReceiver<Work>) -> Flow {
         loop {
             match rx.try_recv() {
                 Ok(work) => self.batch.push(work),
@@ -816,7 +840,7 @@ impl Loop {
     /// One pass: rebuild the tree, update it with the drained events, and
     /// either draw the settled result or fold the changes back into the model
     /// for an immediate next pass.
-    fn pass(&mut self) {
+    fn pass(&mut self, rt: &tokio::runtime::Runtime) {
         self.model.transition(Transition::Tick(Instant::now()));
         // Derive the modal view from the actor-owned connection.
         self.model.screen = self.model.connection.screen();
@@ -891,7 +915,7 @@ impl Loop {
                 this.drew_nothing_yet = false;
                 // The fontdb scan is paid on the warm-up thread, not here, and
                 // no paragraph caches against a fallback family.
-                if let Err(error) = crate::shell::wait_fonts_ready() {
+                if let Err(error) = rt.block_on(crate::shell::wait_fonts_ready()) {
                     tracing::error!("shell cannot paint: {error}");
                     return;
                 }
@@ -944,7 +968,7 @@ fn resolve_deferred(
     model: &Model,
     deferred: &mut Vec<Deferred>,
     queued: &mut Vec<Apply>,
-    wake_tx: &Sender<Work>,
+    wake_tx: &UnboundedSender<Work>,
     actions: crate::shell::ApplicationActions,
 ) {
     let fields = Fields::collect(ui, painter.renderer());
@@ -1024,7 +1048,7 @@ fn update_ui(
     events: &mut Vec<Event>,
     cursor: Cursor,
     waker: &shell::Waker,
-    wake_tx: &Sender<Work>,
+    wake_tx: &UnboundedSender<Work>,
 ) -> Updated {
     events.push(Event::Window(
         window::Event::RedrawRequested(Instant::now()),
@@ -1094,7 +1118,7 @@ enum Painted {
 
 /// The shell overlay's own producer: a deferred acquire with no retry deadline
 /// asks it for the wake that re-runs the pass.
-struct Redraw(Sender<Work>);
+struct Redraw(UnboundedSender<Work>);
 
 impl FrameSource for Redraw {
     fn request_frame(&self) {
@@ -1188,7 +1212,7 @@ fn queue_edit(
     target: &Target,
     command: jfn_input::EditCommand,
     queued: &mut Vec<Apply>,
-    tx: &Sender<Work>,
+    tx: &UnboundedSender<Work>,
 ) {
     use jfn_input::EditCommand as E;
     let field = match target {
@@ -1215,7 +1239,7 @@ fn queue_edit(
 
 /// Requests the OS clipboard's text; the reply arrives as
 /// [`Work::SelectionText`].
-fn read_clipboard(tx: Sender<Work>, reader: Reader) {
+fn read_clipboard(tx: UnboundedSender<Work>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
@@ -1231,7 +1255,7 @@ fn read_clipboard(tx: Sender<Work>, reader: Reader) {
 
 /// Requests the primary selection's text, replying `None` on a backend that
 /// serves none.
-fn read_primary(tx: Sender<Work>, reader: Reader) {
+fn read_primary(tx: UnboundedSender<Work>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
@@ -1347,9 +1371,10 @@ fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
 }
 
 fn wait_for_target(
+    rt: &tokio::runtime::Runtime,
     surface: SurfaceHandle,
-    rx: &Receiver<Work>,
-    wake_tx: &Sender<Work>,
+    rx: &mut UnboundedReceiver<Work>,
+    wake_tx: &UnboundedSender<Work>,
     pending: &mut Vec<Work>,
 ) -> Result<jfn_gpu_paint::WindowTarget, TargetWaitError> {
     let lease = jfn_platform_abi::try_lease().ok_or(TargetWaitError::NoPlatform)?;
@@ -1361,13 +1386,14 @@ fn wait_for_target(
             drop(tx.send(Work::Redraw));
         }),
     );
-    await_target(rx, pending, Instant::now() + TARGET_WAIT, || {
+    await_target(rt, rx, pending, Instant::now() + TARGET_WAIT, || {
         plat.surface_window_target(surface)
     })
 }
 
 fn await_target<T>(
-    rx: &Receiver<Work>,
+    rt: &tokio::runtime::Runtime,
+    rx: &mut UnboundedReceiver<Work>,
     pending: &mut Vec<Work>,
     deadline: Instant,
     mut query: impl FnMut() -> Option<T>,
@@ -1379,11 +1405,12 @@ fn await_target<T>(
         if Instant::now() >= deadline {
             return Err(TargetWaitError::Timeout);
         }
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Work::Shutdown) => return Err(TargetWaitError::Shutdown),
-            Ok(work) => pending.push(work),
-            Err(RecvTimeoutError::Disconnected) => return Err(TargetWaitError::Disconnected),
-            Err(RecvTimeoutError::Timeout) => return Err(TargetWaitError::Timeout),
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        match rt.block_on(async { tokio::time::timeout(timeout, rx.recv()).await }) {
+            Ok(Some(Work::Shutdown)) => return Err(TargetWaitError::Shutdown),
+            Ok(Some(work)) => pending.push(work),
+            Ok(None) => return Err(TargetWaitError::Disconnected),
+            Err(_elapsed) => return Err(TargetWaitError::Timeout),
         }
     }
 }
@@ -1417,43 +1444,66 @@ pub(crate) fn window_point(p: Point) -> WindowPoint {
 
 #[cfg(test)]
 mod tests {
+    /// A thread that reports the end of its closure the way the actor does.
+    fn reporting(
+        body: impl FnOnce() + Send + 'static,
+    ) -> (std::thread::JoinHandle<()>, super::oneshot::Receiver<()>) {
+        let (exit, exited) = super::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let _exit = exit;
+            body();
+        });
+        (thread, exited)
+    }
+
+    /// The loop's private runtime, as [`super::Actor::spawn`] builds it.
+    fn private_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn bounded_join_observes_exit_and_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (thread, exited) = reporting(|| {});
         assert_eq!(
-            super::join_bounded(std::thread::spawn(|| {}), super::SHUTDOWN_TIMEOUT),
+            super::join_bounded(thread, exited, rt.handle(), super::SHUTDOWN_TIMEOUT),
             super::JoinOutcome::Terminated
         );
+        let (thread, exited) = reporting(|| std::panic::resume_unwind(Box::new("test panic")));
         assert_eq!(
-            super::join_bounded(
-                std::thread::spawn(|| std::panic::resume_unwind(Box::new("test panic"))),
-                super::SHUTDOWN_TIMEOUT
-            ),
+            super::join_bounded(thread, exited, rt.handle(), super::SHUTDOWN_TIMEOUT),
             super::JoinOutcome::Panicked
         );
     }
 
     #[test]
     fn bounded_join_does_not_wait_for_a_blocked_worker() {
-        let (tx, rx) = super::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            rx.recv().unwrap_or_default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = super::oneshot::channel::<()>();
+        let (thread, exited) = reporting(move || {
+            rx.blocking_recv().unwrap_or_default();
         });
         assert_eq!(
-            super::join_bounded(thread, super::Duration::ZERO),
+            super::join_bounded(thread, exited, rt.handle(), super::Duration::ZERO),
             super::JoinOutcome::TimedOut
         );
-        // Release the worker and its joiner after the bounded wait returns.
+        // Release the worker after the bounded wait returns.
         drop(tx);
     }
 
     #[test]
     fn target_wait_preserves_work_and_observes_readiness() {
-        let (tx, rx) = super::channel();
+        let rt = private_runtime();
+        let (tx, mut rx) = super::unbounded_channel();
         tx.send(super::Work::OpenAbout).unwrap();
         let mut pending = Vec::new();
         let mut queries = 0;
         let target = super::await_target(
-            &rx,
+            &rt,
+            &mut rx,
             &mut pending,
             super::Instant::now() + super::TARGET_WAIT,
             || {
@@ -1467,12 +1517,14 @@ mod tests {
 
     #[test]
     fn target_wait_stops_on_shutdown_or_deadline() {
-        let (tx, rx) = super::channel();
+        let rt = private_runtime();
+        let (tx, mut rx) = super::unbounded_channel();
         tx.send(super::Work::Shutdown).unwrap();
         let mut pending = Vec::new();
         assert_eq!(
             super::await_target(
-                &rx,
+                &rt,
+                &mut rx,
                 &mut pending,
                 super::Instant::now() + super::TARGET_WAIT,
                 || None::<()>
@@ -1482,7 +1534,13 @@ mod tests {
         // A continuous work stream must not extend the deadline.
         tx.send(super::Work::Redraw).unwrap();
         assert_eq!(
-            super::await_target(&rx, &mut pending, super::Instant::now(), || None::<()>),
+            super::await_target(
+                &rt,
+                &mut rx,
+                &mut pending,
+                super::Instant::now(),
+                || None::<()>
+            ),
             Err(super::TargetWaitError::Timeout)
         );
         assert!(pending.is_empty());

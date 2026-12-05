@@ -1,10 +1,10 @@
-//! One calloop `EventSource` over an X connection, shared by x11rb and xcb.
+//! tokio readiness over an X connection's socket, shared by x11rb and xcb.
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
-use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
+use tokio::io::unix::AsyncFd;
 use x11rb::connection::Connection as _;
 use x11rb::errors::ConnectionError;
 use x11rb::protocol::Event;
@@ -20,99 +20,71 @@ pub(crate) trait PollConn: 'static {
     /// Reads the socket, then yields the next parsed event; never blocks.
     fn next_event(&self) -> Result<Option<Self::Event>, Self::Error>;
 
-    /// Yields only events already parsed into userspace; errors read as `None`
-    /// and are reported by the next `next_event`.
-    fn next_queued_event(&self) -> Option<Self::Event>;
+    /// A failure of the readiness registration itself, in this connection's
+    /// own error type.
+    fn readiness_error(error: std::io::Error) -> Self::Error;
 }
 
+/// The connection's socket as tokio sees it. It closes nothing: the
+/// connection held beside it owns the descriptor.
+struct Socket(RawFd);
+
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+/// The event stream of one X connection. Awaited from the loop task of the
+/// thread that owns the connection's dispatch.
 pub(crate) struct ConnSource<C: PollConn> {
+    // Declared before `conn` so the registration is dropped while the socket
+    // is still open.
+    ready: AsyncFd<Socket>,
     conn: Arc<C>,
-    fd: BorrowedFd<'static>,
     pending: VecDeque<C::Event>,
-    token: Option<Token>,
 }
 
 impl<C: PollConn> ConnSource<C> {
-    pub(crate) fn new(conn: Arc<C>) -> ConnSource<C> {
-        // SAFETY: the fd is the connection's socket, and `conn` (held alongside
-        // it) keeps that socket open for as long as this borrow is live.
-        let fd = unsafe { BorrowedFd::borrow_raw(conn.socket_fd()) };
-        ConnSource {
+    /// Registers the socket with the runtime of the calling task, so this
+    /// must run inside the runtime that will await [`ConnSource::next`].
+    pub(crate) fn new(conn: Arc<C>) -> std::io::Result<ConnSource<C>> {
+        // SAFETY: `conn` is stored beside the registration and declared after
+        // it, so the connection's socket stays open, and the same one, until
+        // the registration has dropped.
+        let ready = unsafe {
+            AsyncFd::register_with_interest(Socket(conn.socket_fd()), tokio::io::Interest::READABLE)
+        }?;
+        Ok(ConnSource {
+            ready,
             conn,
-            fd,
             pending: VecDeque::new(),
-            token: None,
-        }
-    }
-}
-
-impl<C: PollConn> EventSource for ConnSource<C> {
-    type Event = C::Event;
-    type Metadata = ();
-    type Ret = ();
-    type Error = C::Error;
-
-    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
-
-    fn process_events<F: FnMut(C::Event, &mut ())>(
-        &mut self,
-        _readiness: Readiness,
-        token: Token,
-        mut callback: F,
-    ) -> Result<PostAction, C::Error> {
-        if self.token != Some(token) {
-            return Ok(PostAction::Continue);
-        }
-        while let Some(ev) = self.conn.next_event()? {
-            self.pending.push_back(ev);
-        }
-        while let Some(ev) = self.pending.pop_front() {
-            callback(ev, &mut ());
-        }
-        Ok(PostAction::Continue)
+        })
     }
 
-    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
-        let token = factory.token();
-        self.token = Some(token);
-        // SAFETY: `self.fd` stays valid for as long as `self.conn` is alive,
-        // and unregistration always happens before this source is dropped.
-        unsafe { poll.register(self.fd, Interest::READ, Mode::Level, token) }
-    }
-
-    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
-        let token = factory.token();
-        self.token = Some(token);
-        poll.reregister(self.fd, Interest::READ, Mode::Level, token)
-    }
-
-    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
-        self.token = None;
-        poll.unregister(self.fd)
-    }
-
-    /// Every X round trip drains the socket and parses whatever events it finds
-    /// into userspace, so the fd can look idle to `poll(2)` while events sit
-    /// unhandled. Returning synthetic readiness here is what gets those events
-    /// dispatched instead of blocking on socket traffic that may never come.
-    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
-        while let Some(ev) = self.conn.next_queued_event() {
-            self.pending.push_back(ev);
+    /// The next event of the connection. Cancel-safe: an event is removed
+    /// from the queue only at the point it is returned.
+    ///
+    /// Every X round trip drains the socket and parses whatever events it
+    /// finds into userspace, so the socket can look idle while events sit
+    /// unhandled. Each call therefore asks the connection before it waits on
+    /// the socket, and asks again after every wake.
+    pub(crate) async fn next(&mut self) -> Result<C::Event, C::Error> {
+        loop {
+            while let Some(ev) = self.conn.next_event()? {
+                self.pending.push_back(ev);
+            }
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(ev);
+            }
+            // Cleared before the connection is asked again, so traffic that
+            // lands between the two raises readiness anew.
+            self.ready
+                .readable()
+                .await
+                .map_err(C::readiness_error)?
+                .clear_ready();
         }
-        if self.pending.is_empty() {
-            return Ok(None);
-        }
-        let Some(token) = self.token else {
-            return Ok(None);
-        };
-        Ok(Some((
-            Readiness {
-                readable: true,
-                writable: false,
-                error: false,
-            },
-            token,
-        )))
     }
 }
 
@@ -144,8 +116,8 @@ impl PollConn for RustConnection {
         }
     }
 
-    fn next_queued_event(&self) -> Option<Event> {
-        self.poll_for_event().ok().flatten()
+    fn readiness_error(error: std::io::Error) -> X11SourceError {
+        X11SourceError::Io(error)
     }
 }
 
@@ -167,7 +139,8 @@ impl PollConn for xcb::Connection {
         self.poll_for_event().map_err(XcbSourceError)
     }
 
-    fn next_queued_event(&self) -> Option<xcb::Event> {
-        self.poll_for_queued_event().ok().flatten()
+    fn readiness_error(error: std::io::Error) -> XcbSourceError {
+        tracing::error!(target: "x11", "xcb socket readiness: {error}");
+        XcbSourceError(xcb::Error::Connection(xcb::ConnError::Connection))
     }
 }

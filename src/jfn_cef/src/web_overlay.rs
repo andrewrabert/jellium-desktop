@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use cef::rc::Rc;
 use cef::{ImplTask, Task, ThreadId, WrapTask, wrap_task};
-use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 
 use jfn_gpu_paint::RefreshRate;
@@ -39,7 +38,7 @@ struct Overlay {
     /// The rate the next-created `Inner` is seeded with; `None` leaves CEF's
     /// default. Written and read on TID_UI only (`ensure_browser`,
     /// `SetRefreshTask`).
-    frame_rate: AtomicCell<Option<FrameRate>>,
+    frame_rate: Mutex<Option<FrameRate>>,
 }
 
 #[derive(Clone)]
@@ -105,7 +104,7 @@ impl WebOverlay {
                 client: OnceLock::new(),
                 deferred_navigation: DeferredNavigation::new(),
                 paint_mode: PaintMode::new(config.shared_textures),
-                frame_rate: AtomicCell::new(config.frame_rate.map(FrameRate::from)),
+                frame_rate: Mutex::new(config.frame_rate.map(FrameRate::from)),
             }),
         };
 
@@ -174,12 +173,13 @@ impl WebOverlay {
             return Ok(());
         };
         let surface = WebOverlaySurface::allocate(platform)?;
+        let frame_rate = *self.inner.frame_rate.lock();
         let client = Inner::new(
             Arc::clone(&self.inner.session),
             surface,
             Arc::clone(&self.inner.deferred_navigation),
             self.inner.paint_mode,
-            self.inner.frame_rate.load(),
+            frame_rate,
         );
         client.set_name("web");
         client.apply_view_size(size)?;
@@ -338,22 +338,17 @@ impl WebOverlay {
             self.inner.window_subscription.lock().take();
             // This barrier runs after every accepted UI task, including browser
             // creation. Looking up the client before it would miss queued creation.
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
             if crate::ui_task::post_ui(&mut task).is_err() {
                 return Err(CloseDeliveryError::PostRejected);
             }
             drop(task);
-            let client = rx
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .map_err(|error| match error {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        CloseDeliveryError::Timeout("drain barrier")
-                    }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        CloseDeliveryError::TaskCanceled
-                    }
-                })?;
+            let client = match self.inner.session.wait_until(deadline, rx) {
+                None => return Err(CloseDeliveryError::Timeout("drain barrier")),
+                Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
+                Some(Ok(client)) => client,
+            };
             if let Some(client) = client {
                 post_close_and_wait(client, deadline)?;
             }
@@ -549,7 +544,7 @@ fn probe(overlay: &WebOverlay, cycle: u64, url: &str) {
 /// The in-flight probe, kept alive for the length of the request it made.
 static PROBE: Mutex<Option<crate::server_probe::Probe>> = Mutex::new(None);
 
-type DrainSender = Arc<Mutex<Option<std::sync::mpsc::Sender<Option<Arc<Inner>>>>>>;
+type DrainSender = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Option<Arc<Inner>>>>>>;
 
 wrap_task! {
     struct DrainBarrierTask {
@@ -595,7 +590,7 @@ wrap_task! {
                 return;
             };
             if !overlay.session.is_active() { return; }
-            overlay.frame_rate.store(Some(self.frame_rate));
+            *overlay.frame_rate.lock() = Some(self.frame_rate);
             if let Some(client) = overlay.client.get().and_then(Weak::upgrade)
                 && let Err(e) = client.set_refresh_rate(self.frame_rate)
             {
@@ -615,7 +610,7 @@ mod tests {
 
     #[test]
     fn retained_closed_handle_releases_its_platform_dependency() {
-        let session = crate::runtime::Session::new();
+        let session = crate::runtime::Session::new().unwrap();
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);
@@ -636,7 +631,7 @@ mod tests {
 
     #[test]
     fn failed_drain_keeps_the_platform_dependency_for_retry() {
-        let session = crate::runtime::Session::new();
+        let session = crate::runtime::Session::new().unwrap();
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);

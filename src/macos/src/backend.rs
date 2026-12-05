@@ -500,6 +500,7 @@ impl Platform for MacosPlatform {
     fn init(
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
+        _rt: &tokio::runtime::Handle,
         mpv: *mut c_void,
     ) -> Result<(), jfn_platform_abi::PlatformInitError> {
         macos_init(mpv)
@@ -684,7 +685,8 @@ impl Platform for MacosPlatform {
         macos_pump();
     }
 
-    fn run_main_loop(&self) {
+    // main blocks in `[NSApp run]`, the AppKit loop, not on the runtime
+    fn run_main_loop(&self, _rt: &tokio::runtime::Handle) {
         macos_run_main_loop();
     }
 

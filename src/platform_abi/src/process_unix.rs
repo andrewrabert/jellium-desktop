@@ -1,25 +1,34 @@
-use std::ffi::c_int;
-use std::sync::OnceLock;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::SignalGuard;
-
-// Slot stays until process exit; the guard's Drop restores the original
-// dispositions.
-static GUARD: OnceLock<SignalGuard> = OnceLock::new();
-static SHUTDOWN_CB: OnceLock<fn()> = OnceLock::new();
-
-pub fn install_shutdown(on_shutdown: fn()) {
-    // Set before arming: the handler dereferences this, so it must be live by
-    // the time a signal can fire.
-    let _ = SHUTDOWN_CB.set(on_shutdown);
-    let g = unsafe { SignalGuard::install(on_shutdown_signal) };
-    let _ = GUARD.set(g);
+/// Receives SIGINT/SIGTERM on `rt` and calls `on_shutdown` for every delivery.
+/// Both streams exist before this returns, so no later signal takes the
+/// default disposition.
+pub fn install_shutdown(rt: &tokio::runtime::Handle, on_shutdown: fn()) {
+    let _entered = rt.enter();
+    let mut interrupt = stream(SignalKind::interrupt());
+    let mut terminate = stream(SignalKind::terminate());
+    rt.spawn(async move {
+        loop {
+            tokio::select! {
+                Some(()) = delivery(&mut interrupt) => {}
+                Some(()) = delivery(&mut terminate) => {}
+                else => break,
+            }
+            on_shutdown();
+        }
+    });
 }
 
-// Runs in signal context: must stay async-signal-safe — no allocation, no
-// locking, no logging.
-extern "C" fn on_shutdown_signal(_sig: c_int) {
-    if let Some(cb) = SHUTDOWN_CB.get() {
-        cb();
+fn stream(kind: SignalKind) -> Option<Signal> {
+    match signal(kind) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::error!("shutdown signal {}: {error}", kind.as_raw_value());
+            None
+        }
     }
+}
+
+async fn delivery(stream: &mut Option<Signal>) -> Option<()> {
+    stream.as_mut()?.recv().await
 }

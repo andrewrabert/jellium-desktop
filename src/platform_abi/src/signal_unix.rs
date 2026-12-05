@@ -1,5 +1,3 @@
-use std::ffi::c_int;
-
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 pub struct SignalGuard {
@@ -19,22 +17,6 @@ impl SignalGuard {
         Self {
             prev_int: snapshot(Signal::SIGINT),
             prev_term: snapshot(Signal::SIGTERM),
-        }
-    }
-
-    /// # Safety
-    /// `handler` must be async-signal-safe: it runs from inside a `sigaction`
-    /// handler installed on SIGINT/SIGTERM.
-    #[must_use]
-    pub unsafe fn install(handler: extern "C" fn(c_int)) -> Self {
-        let sa = SigAction::new(
-            SigHandler::Handler(handler),
-            SaFlags::empty(),
-            SigSet::empty(),
-        );
-        Self {
-            prev_int: unsafe { sigaction(Signal::SIGINT, &sa) }.ok(),
-            prev_term: unsafe { sigaction(Signal::SIGTERM, &sa) }.ok(),
         }
     }
 }

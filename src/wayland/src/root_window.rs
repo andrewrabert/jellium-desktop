@@ -1,15 +1,17 @@
 use std::ffi::c_void;
 use std::num::NonZeroI32;
+use std::os::fd::AsFd;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use calloop::{EventLoop, LoopSignal, ping::PingSource};
-use calloop_wayland_source::WaylandSource;
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -22,6 +24,7 @@ use smithay_client_toolkit::shell::xdg::window::{
 use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface as _};
 use smithay_client_toolkit::shm::slot::{Buffer as SlotBuffer, SlotPool};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
     wl_output::{Transform, WlOutput},
@@ -29,7 +32,7 @@ use wayland_client::protocol::{
     wl_shm::WlShm,
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -87,8 +90,13 @@ pub(crate) struct RootShared {
     effective: EffectiveState,
     boot: Mutex<BootGeometry>,
     started: AtomicBool,
-    commands_tx: Sender<WindowCommand>,
-    commands_rx: Receiver<WindowCommand>,
+    commands_tx: UnboundedSender<WindowCommand>,
+    /// Drained only by the root thread; the lock is what lets the receiver
+    /// live beside its sender in this shared struct.
+    commands_rx: Mutex<UnboundedReceiver<WindowCommand>>,
+    /// Wakes the root thread out of its wait. A wake with nobody waiting is
+    /// kept as a permit, so one raised before the thread waits is not lost.
+    wake: Notify,
     /// Coalesced request for one root commit; every producer that needs to
     /// present latches it and the root thread drains it once per pass.
     pending_present: AtomicBool,
@@ -110,7 +118,7 @@ struct BootGeometry {
 
 impl RootShared {
     pub(crate) fn new() -> Self {
-        let (commands_tx, commands_rx) = unbounded();
+        let (commands_tx, commands_rx) = unbounded_channel();
         Self {
             decoration_request: Mutex::new(DecorationRequest::Auto),
             effective: EffectiveState(Mutex::new(EffectiveDecorations::ClientSide)),
@@ -121,7 +129,8 @@ impl RootShared {
             }),
             started: AtomicBool::new(false),
             commands_tx,
-            commands_rx,
+            commands_rx: Mutex::new(commands_rx),
+            wake: Notify::new(),
             pending_present: AtomicBool::new(false),
             root_surface: OnceLock::new(),
             window: OnceLock::new(),
@@ -168,9 +177,7 @@ impl RootShared {
     }
 
     fn wake(&self) {
-        if let Some(t) = self.thread.get() {
-            t.ping.ping();
-        }
+        self.wake.notify_one();
     }
 
     /// Queue a request for the root thread and wake it. Sending and waking are
@@ -647,12 +654,11 @@ fn apply_fullscreen(state: &mut RootState, on: bool) {
 // uninterruptible root commit; no other thread can commit the root between a
 // geometry change and its children.
 // Teardown handle for the dispatch thread. Without it the thread sleeps in
-// calloop holding a `wl_display` read barrier; when no video ever played the
+// its wait holding a `wl_display` read barrier; when no video ever played the
 // display is quiet, so the barrier is never released and mpv's VO-teardown
 // roundtrip hangs forever. `cleanup` signals + joins before that roundtrip.
 struct RootThread {
     stop: Arc<AtomicBool>,
-    ping: calloop::ping::Ping,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 /// Stop and join the dispatch thread, releasing its `wl_display` read barrier.
@@ -790,13 +796,6 @@ pub(crate) fn ensure_started(rt: &'static WlRuntime) {
 
     let _ = rt.root().window.set(window.clone());
 
-    let (ping, stop_source) = match calloop::ping::make_ping() {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: ping: {e}");
-            return;
-        }
-    };
     let stop = Arc::new(AtomicBool::new(false));
 
     let state = RootState {
@@ -831,7 +830,7 @@ pub(crate) fn ensure_started(rt: &'static WlRuntime) {
         stop: stop.clone(),
     };
 
-    spawn_root_thread(rt, conn, queue, state, stop, ping, stop_source);
+    spawn_root_thread(rt, conn, queue, state, stop);
 }
 
 /// The fractional-scale objects for the root surface, when the compositor
@@ -906,17 +905,14 @@ fn spawn_root_thread(
     queue: EventQueue<RootState>,
     state: RootState,
     stop: Arc<AtomicBool>,
-    ping: calloop::ping::Ping,
-    stop_source: PingSource,
 ) {
     match thread::Builder::new()
         .name("wl-root".into())
-        .spawn(move || root_loop(conn, queue, state, stop_source))
+        .spawn(move || root_loop(&conn, queue, state))
     {
         Ok(handle) => {
             let _ = rt.root().thread.set(RootThread {
                 stop,
-                ping,
                 handle: Mutex::new(Some(handle)),
             });
         }
@@ -927,14 +923,18 @@ fn spawn_root_thread(
 }
 
 // Apply queued window-control requests. Runs on the root thread each
-// iteration before it blocks, so a request enqueued before the wake fd could
-// ring is still serviced without waiting for another event.
+// iteration before it waits, so a request enqueued while it was busy is
+// serviced without waiting for another event.
 fn service_root_requests(state: &mut RootState) -> bool {
     let mut applied = false;
-    // Drained without a lock, so a command queued by an applied command's own
-    // effects is serviced in this same pass.
+    // The receiver lock is released before each command is applied, so a
+    // command queued by an applied command's own effects is serviced in this
+    // same pass.
     let root: &'static RootShared = state.rt.root();
-    for cmd in root.commands_rx.try_iter() {
+    loop {
+        let Ok(cmd) = root.commands_rx.lock().try_recv() else {
+            break;
+        };
         applied = true;
         apply_command(state, cmd);
     }
@@ -942,21 +942,20 @@ fn service_root_requests(state: &mut RootState) -> bool {
 }
 
 impl RootState {
-    /// Everything that must happen before the loop sleeps, repeated until it
+    /// Everything that must happen before the loop waits, repeated until it
     /// stops making progress: a step's effects (a fed scale raising the present
     /// latch, a command queued by a popup callback) are themselves work for the
     /// steps around it, so one pass can leave the state unsettled.
     fn settle(&mut self) {
         loop {
             let mut progressed = false;
-            // Service queued control work before the sleep, not only after a
-            // wake: the ping is a no-op until RootThread is published, so a
-            // request stored during that startup window rings no fd and would
-            // otherwise sleep here until an unrelated compositor event arrives.
+            // Service queued control work before the wait, not only after a
+            // wake: a command queued by an event handler during dispatch raises
+            // a wake only for the next pass, and must not sit until then.
             progressed |= service_root_requests(self);
-            // Drain the latch before the sleep: an event handler (configure,
+            // Drain the latch before the wait: an event handler (configure,
             // scale) that raised it during dispatch must commit now, or the loop
-            // sleeps with the compositor still awaiting our commit. Gate on the
+            // waits with the compositor still awaiting our commit. Gate on the
             // present capability so a pre-configure request stays latched, not
             // lost — swapping the latch only once we can present.
             if let Some(present) = self.present
@@ -977,57 +976,89 @@ impl RootState {
     }
 }
 
-// The root queue is driven by calloop: `WaylandSource` owns the prepare_read /
-// poll / read dance, which must coordinate with the other readers on the shared
-// fd (a blocking dispatch here would deadlock them). A stop ping ends the loop
-// so the `wl_display` read barrier is released at shutdown.
-fn root_loop(
-    conn: Connection,
-    queue: EventQueue<RootState>,
-    mut state: RootState,
-    stop_source: PingSource,
-) {
-    let mut event_loop = match EventLoop::<RootState>::try_new() {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: event loop: {e}");
-            state.rt.callbacks().close();
-            return;
+/// Dispatch everything already queued for the root queue.
+fn dispatch_queued(
+    queue: &mut EventQueue<RootState>,
+    state: &mut RootState,
+) -> Result<(), DispatchError> {
+    loop {
+        let dispatched = queue.dispatch_pending(state)?;
+        // This thread is the sole reader of the shared display; the read that
+        // woke us distributed events to every queue on it. Pump the CEF
+        // overlay queue so its `wl_buffer.release` events are processed and
+        // retired buffers get destroyed.
+        crate::wl_state::pump_events(state.rt);
+        if dispatched == 0 {
+            return Ok(());
         }
-    };
-    let handle = event_loop.handle();
-    let signal: LoopSignal = event_loop.get_signal();
-    if let Err(e) = handle.insert_source(stop_source, move |(), (), state: &mut RootState| {
+    }
+}
+
+// The root queue is driven on this thread's private runtime, which owns the
+// prepare_read / wait / read dance: it must coordinate with the other readers
+// on the shared fd (a blocking dispatch here would deadlock them). The
+// prepared read is held only across the wait and dropped when a wake wins it,
+// so a stop wake releases the `wl_display` read barrier at shutdown.
+async fn drive(
+    conn: &Connection,
+    queue: &mut EventQueue<RootState>,
+    state: &mut RootState,
+) -> Result<(), DispatchError> {
+    let root: &'static RootShared = state.rt.root();
+    // A dup of the display fd: the registration is this loop's own, and
+    // closing it leaves the connection's fd alone.
+    let fd = conn
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| {
+            // SAFETY: the registration owns the dup, so the fd stays open, and
+            // the same one, until the registration drops.
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+                .map_err(std::io::Error::from)
+        })
+        .map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
+    loop {
+        state.settle();
         if state.stop.load(Ordering::Relaxed) {
-            signal.stop();
+            return Ok(());
         }
-    }) {
-        tracing::error!(target: "Main", "root window: stop source: {e}");
-        state.rt.callbacks().close();
-        return;
+        // No guard means events are already queued: handle them instead of
+        // waiting on the socket.
+        let Some(guard) = queue.prepare_read() else {
+            dispatch_queued(queue, state)?;
+            continue;
+        };
+        tokio::select! {
+            () = root.wake.notified() => drop(guard),
+            ready = fd.readable() => {
+                let mut ready = ready.map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
+                match guard.read() {
+                    Ok(_) => {}
+                    // Another reader on the shared display got there first.
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(DispatchError::Backend(e)),
+                }
+                // tokio reports readiness once per arrival, and the read above
+                // may leave bytes behind or find them taken by another reader.
+                // Readiness is cleared only once the socket is seen empty.
+                let _ = ready.try_io(|fd| crate::input::socket_pending(fd.get_ref()));
+                dispatch_queued(queue, state)?;
+            }
+        }
     }
-    let inserted = handle.insert_source(
-        WaylandSource::new(conn, queue),
-        |_, queue, state: &mut RootState| {
-            let dispatched = queue.dispatch_pending(state)?;
-            // This thread is the sole reader of the shared display; the read
-            // that woke us distributed events to every queue on it. Pump the CEF
-            // overlay queue so its `wl_buffer.release` events are processed and
-            // retired buffers get destroyed.
-            crate::wl_state::pump_events(state.rt);
-            Ok(dispatched)
-        },
-    );
-    if let Err(e) = inserted {
-        tracing::error!(target: "Main", "root window: wayland source: {e}");
-        state.rt.callbacks().close();
-        return;
-    }
-    // `run` calls its callback only after a dispatch, so settle once here or
-    // work queued before the loop started would wait for the first event.
-    state.settle();
-    if let Err(e) = event_loop.run(None, &mut state, RootState::settle) {
-        tracing::error!(target: "Main", "root window: event loop: {e}");
+}
+
+fn root_loop(conn: &Connection, mut queue: EventQueue<RootState>, mut state: RootState) {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(runtime) => {
+            if let Err(e) = runtime.block_on(drive(conn, &mut queue, &mut state)) {
+                tracing::error!(target: "Main", "root window: event loop: {e}");
+            }
+        }
+        Err(e) => tracing::error!(target: "Main", "root window: event loop: {e}"),
     }
     // This loop is the only dispatcher of compositor acknowledgements; once it
     // is gone none can ever resolve, so every waiter is released here.

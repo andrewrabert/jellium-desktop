@@ -9,9 +9,8 @@
 //! lives in [`IngestState`] so multiple
 //! ingest calls observe the same change-suppression behavior.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use crossbeam_utils::atomic::AtomicCell;
 use jfn_mpv::{Event, ObserveId, PropertyValue};
 use jfn_platform_abi::{
     ExtentError, LogicalSize, PhysicalSize, Scale, WindowExtent, WindowStateError,
@@ -90,8 +89,9 @@ pub struct IngestState {
     window_maximized: AtomicBool,
     /// Last known window extent, written whole by the osd-dimensions
     /// digest.
-    extent: AtomicCell<Option<WindowExtent>>,
-    display_hz: AtomicCell<f64>,
+    extent: parking_lot::Mutex<Option<WindowExtent>>,
+    /// Last observed display refresh rate, stored as its `f64` bit pattern.
+    display_hz: AtomicU64,
     /// mpv's native window handle; `0` until the VO has a window.
     window_id: AtomicI64,
 }
@@ -108,16 +108,16 @@ impl IngestState {
         self.window_maximized.load(Ordering::Relaxed)
     }
     pub fn window_extent(&self) -> Option<WindowExtent> {
-        self.extent.load()
+        *self.extent.lock()
     }
     pub(crate) fn set_window_extent(&self, extent: WindowExtent) {
-        self.extent.store(Some(extent));
+        *self.extent.lock() = Some(extent);
     }
     pub fn display_hz(&self) -> f64 {
-        self.display_hz.load()
+        f64::from_bits(self.display_hz.load(Ordering::Relaxed))
     }
     pub fn set_display_hz(&self, hz: f64) {
-        self.display_hz.store(hz);
+        self.display_hz.store(hz.to_bits(), Ordering::Relaxed);
     }
     /// mpv's native window handle as last reported by `window-id`; `None`
     /// until mpv's VO has a window.
@@ -253,7 +253,7 @@ fn digest_property<C: IngestCtx>(
             if fps == state.display_hz() {
                 return Ok(Vec::new());
             }
-            state.display_hz.store(fps);
+            state.set_display_hz(fps);
             vec![IngestOut::Input(Input::DisplayHz(fps))]
         }
         CACHE_STATE => digest_cache_state(value),

@@ -1,22 +1,16 @@
 //! Public Rust API for the playback module.
 //!
-//! Sinks register typed closures (`Box<dyn Fn(&PlaybackEvent) + Send +
-//! Sync>`); the coordinator worker fans events out by invoking them
-//! directly. Producers call [`post`] with a typed [`Input`].
+//! Consumers subscribe: each gets its own unbounded queue of
+//! [`PlaybackEvent`]s or [`PlaybackAction`]s, filled by the coordinator.
+//! Producers call [`post`] with a typed [`Input`].
 
 use parking_lot::Mutex;
 use std::sync::OnceLock;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use crate::coordinator::Input;
 use crate::coordinator::{CoordinatorHandle, PlaybackCoordinator};
 use crate::types::*;
-
-// =====================================================================
-// Sink closure types
-// =====================================================================
-
-pub type EventSink = Box<dyn Fn(&PlaybackEvent) + Send + Sync>;
-pub type ActionSink = Box<dyn Fn(&PlaybackAction) + Send + Sync>;
 
 // =====================================================================
 // Singleton coordinator
@@ -28,13 +22,6 @@ pub(crate) fn coord_slot() -> &'static Mutex<Option<PlaybackCoordinator>> {
     COORD.get_or_init(|| Mutex::new(None))
 }
 
-fn with_coord<F: FnOnce(&PlaybackCoordinator)>(f: F) {
-    let guard = coord_slot().lock();
-    if let Some(c) = guard.as_ref() {
-        f(c);
-    }
-}
-
 fn coord_handle() -> Option<CoordinatorHandle> {
     coord_slot()
         .lock()
@@ -42,14 +29,16 @@ fn coord_handle() -> Option<CoordinatorHandle> {
         .map(PlaybackCoordinator::handle)
 }
 
-pub fn jfn_playback_init() {
+/// Create the coordinator and spawn its worker as a task on `rt`, the shared
+/// runtime. No-op if it already exists.
+pub fn jfn_playback_init(rt: &tokio::runtime::Handle) {
     let mut guard = coord_slot().lock();
     if guard.is_some() {
         return;
     }
     let mut c = PlaybackCoordinator::new();
     register_builtin_sinks(&c);
-    c.start();
+    c.start(rt);
     c.window_subscription = Some(jfn_platform_abi::subscribe_window_changed(
         reconcile_window_mode,
     ));
@@ -62,41 +51,47 @@ fn reconcile_window_mode() {
     }
 }
 
+/// The coordinator's own post-transition work: direct calls its delivery
+/// thread makes after it has published a batch to the external subscribers.
 fn register_builtin_sinks(c: &PlaybackCoordinator) {
-    c.add_builtin_action_sink(Box::new(|a: &PlaybackAction| match a.kind {
+    c.add_builtin_action_sink(|a: &PlaybackAction| match a.kind {
         PlaybackActionKind::ApplyPendingTrackSelectionAndPlay => {
             jfn_mpv::api::jfn_mpv_apply_pending_track_selection_and_play();
         }
-    }));
+    });
 
-    c.add_builtin_event_sink(Box::new(|ev: &PlaybackEvent| {
-        crate::idle_inhibit_sink::deliver(ev);
-    }));
-
-    c.add_builtin_event_sink(Box::new(|ev: &PlaybackEvent| {
-        crate::browser_sink::deliver(ev);
-    }));
-
-    c.add_builtin_event_sink(Box::new(|ev: &PlaybackEvent| {
-        crate::theme_color_sink::deliver(ev);
-    }));
+    c.add_builtin_event_sink(crate::idle_inhibit_sink::deliver);
+    c.add_builtin_event_sink(crate::browser_sink::deliver);
+    c.add_builtin_event_sink(crate::theme_color_sink::deliver);
 }
 
+/// Must be called from a thread that is not a runtime worker: it waits for
+/// the worker task and the delivery thread to finish.
 pub fn jfn_playback_shutdown() {
-    // stop() joins the worker, whose sinks call post() → coord_slot;
-    // holding the guard across stop() deadlocks.
+    // stop() waits for the delivery thread, whose built-in deliveries call post() →
+    // coord_slot; holding the guard across stop() deadlocks.
     let coord = coord_slot().lock().take();
     if let Some(mut c) = coord {
         c.stop();
     }
 }
 
-pub fn register_event_sink(sink: EventSink) {
-    with_coord(|c| c.add_event_sink(sink));
+/// A queue of every event the coordinator dispatches from now on. `None`
+/// when no coordinator exists.
+pub fn subscribe_events() -> Option<UnboundedReceiver<PlaybackEvent>> {
+    coord_slot()
+        .lock()
+        .as_ref()
+        .map(PlaybackCoordinator::subscribe_events)
 }
 
-pub fn register_action_sink(sink: ActionSink) {
-    with_coord(|c| c.add_action_sink(sink));
+/// A queue of every action the coordinator dispatches from now on. `None`
+/// when no coordinator exists.
+pub fn subscribe_actions() -> Option<UnboundedReceiver<PlaybackAction>> {
+    coord_slot()
+        .lock()
+        .as_ref()
+        .map(PlaybackCoordinator::subscribe_actions)
 }
 
 pub fn jfn_playback_snapshot() -> PlaybackSnapshot {

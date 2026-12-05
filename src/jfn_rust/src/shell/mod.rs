@@ -31,7 +31,8 @@ pub mod theme;
 
 use std::sync::OnceLock;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+use tokio::sync::{oneshot, watch};
 
 use actor::{Actor, Channel, Work};
 use jfn_platform_abi::{
@@ -55,6 +56,8 @@ pub struct Shell {
     actor: Option<Actor>,
     surface: SurfaceHandle,
     platform: Option<jfn_platform_abi::PlatformLease>,
+    /// The shared runtime; the bounded shutdown wait runs on it.
+    rt: tokio::runtime::Handle,
     subscriptions: Option<Subscriptions>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -67,28 +70,33 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 /// One-shot evidence that the renderer can present. Waiting is bounded because
 /// native target acquisition can require an event loop that has not started yet.
 #[must_use = "the application must choose how to handle renderer readiness"]
-pub struct Readiness(std::sync::mpsc::Receiver<Result<(), LoopStartError>>);
+pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
+    /// Called on the main thread; the wait itself runs wherever the platform
+    /// runs blocking work, never on a worker of `rt`.
     pub fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
+        rt: &tokio::runtime::Handle,
         timeout: std::time::Duration,
     ) -> Result<(), ReadinessError> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        use tokio::sync::oneshot::error::TryRecvError;
+        let (sender, mut receiver) = oneshot::channel();
+        let rt = rt.clone();
+        let ready = self.0;
         platform
             .platform()
             .run_blocking(Box::new(move || {
-                let result = self
-                    .0
-                    .recv_timeout(timeout)
-                    .map_err(ReadinessError::Receive)
-                    .and_then(|result| result.map_err(ReadinessError::Renderer));
+                let waited = rt.block_on(async { tokio::time::timeout(timeout, ready).await });
+                let result = match waited {
+                    Ok(Ok(result)) => result.map_err(ReadinessError::Renderer),
+                    Ok(Err(_closed)) => Err(ReadinessError::Receive(TryRecvError::Closed)),
+                    Err(_elapsed) => Err(ReadinessError::Receive(TryRecvError::Empty)),
+                };
                 drop(sender.send(result));
             }))
             .map_err(ReadinessError::Worker)?;
-        receiver
-            .recv_timeout(std::time::Duration::ZERO)
-            .map_err(ReadinessError::Receive)?
+        receiver.try_recv().map_err(ReadinessError::Receive)?
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -97,8 +105,9 @@ pub enum ReadinessError {
     Worker(jfn_platform_abi::BlockingError),
     #[error("shell renderer: {0}")]
     Renderer(LoopStartError),
+    /// `Empty`: no reply before the timeout. `Closed`: the replier is gone.
     #[error("shell readiness: {0}")]
-    Receive(std::sync::mpsc::RecvTimeoutError),
+    Receive(oneshot::error::TryRecvError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,9 +138,12 @@ pub enum ShellShutdownError {
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
 static SURFACE: Mutex<Option<SurfaceHandle>> = Mutex::new(None);
 /// Set once the bundled font is in the global font database; [`wait_fonts_ready`]
-/// blocks on it.
-static FONTS_READY: (Mutex<Option<Result<(), FontWarmupError>>>, Condvar) =
-    (Mutex::new(None), Condvar::new());
+/// waits on it.
+static FONTS_READY: OnceLock<watch::Sender<Option<Result<(), FontWarmupError>>>> = OnceLock::new();
+
+fn fonts_ready() -> &'static watch::Sender<Option<Result<(), FontWarmupError>>> {
+    FONTS_READY.get_or_init(|| watch::channel(None).0)
+}
 
 pub(crate) fn publish_no_overlay() {
     let Some(lease) = jfn_platform_abi::try_lease() else {
@@ -154,6 +166,7 @@ pub(crate) fn publish_no_overlay() {
 /// Must run after `Platform::init` and before `CefInitialize`.
 pub fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
+    rt: &tokio::runtime::Handle,
     metadata: metadata::ApplicationMetadata,
     actions: ApplicationActions,
 ) -> Result<(Shell, Readiness), StartError> {
@@ -176,6 +189,7 @@ pub fn shell_start(
         actor: None,
         surface,
         platform: Some(platform.lease()),
+        rt: rt.clone(),
         subscriptions: None,
         _thread: std::marker::PhantomData,
     };
@@ -188,7 +202,7 @@ pub fn shell_start(
 
     plat.set_titlebar_present(true);
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (ready_tx, ready_rx) = oneshot::channel();
     shell.actor = Some(Actor::spawn(
         surface,
         CHANNEL.get_or_init(Channel::new),
@@ -230,9 +244,10 @@ impl Shell {
         // Serialize with any window callback that already obtained the surface.
         *SURFACE.lock() = None;
         let result = if let Some(actor) = self.actor.take() {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let (sender, mut receiver) = oneshot::channel();
+            let rt = self.rt.clone();
             if let Err(error) = platform.platform().run_blocking(Box::new(move || {
-                let _delivery = sender.send(actor.join());
+                let _delivery = sender.send(actor.join(&rt));
             })) {
                 tracing::error!("shell shutdown: {error}");
                 error.abandon();
@@ -355,18 +370,16 @@ pub fn shell_warm_fonts() -> FontWarmup {
     }
 }
 
-pub fn wait_fonts_ready() -> Result<(), FontWarmupError> {
-    let (lock, ready) = &FONTS_READY;
-    let mut result = lock.lock();
-    while result.is_none() {
-        ready.wait(&mut result);
-    }
+pub async fn wait_fonts_ready() -> Result<(), FontWarmupError> {
+    let mut ready = fonts_ready().subscribe();
+    let result = match ready.wait_for(Option::is_some).await {
+        Ok(result) => *result,
+        Err(_closed) => None,
+    };
     result.unwrap_or(Err(FontWarmupError::Panicked))
 }
 fn signal_fonts_ready(result: Result<(), FontWarmupError>) {
-    let (lock, ready) = &FONTS_READY;
-    *lock.lock() = Some(result);
-    ready.notify_all();
+    fonts_ready().send_replace(Some(result));
 }
 
 /// Opens the combined overlay on its About tab. Installed as
@@ -437,15 +450,15 @@ mod font_tests {
     use super::*;
     #[test]
     fn warmup_unwind_releases_waiter_with_failure() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let result = std::panic::catch_unwind(|| {
+        let (sender, mut receiver) = oneshot::channel();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             warm_fonts_with(
                 || std::panic::resume_unwind(Box::new("injected font failure")),
                 |result| {
                     assert!(sender.send(result).is_ok());
                 },
             )
-        });
+        }));
         assert!(result.is_err());
         assert!(matches!(
             receiver.try_recv(),
@@ -454,7 +467,7 @@ mod font_tests {
     }
     #[test]
     fn warmup_success_publishes_readiness_once() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, mut receiver) = oneshot::channel();
         warm_fonts_with(
             || {},
             |result| {

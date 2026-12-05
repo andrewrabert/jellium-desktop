@@ -17,6 +17,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::IntoRawFd;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::thread;
@@ -24,6 +25,7 @@ use std::thread;
 use error_reporter::Report;
 use parking_lot::Mutex;
 use tempfile::TempDir;
+use tokio::sync::{Notify, oneshot};
 use wl_proxy::client::ClientHandler;
 use wl_proxy::protocols::fractional_scale_v1::wp_fractional_scale_manager_v1::{
     WpFractionalScaleManagerV1, WpFractionalScaleManagerV1Handler,
@@ -82,7 +84,7 @@ pub(crate) struct ProxyShared {
     /// is honored by the splice itself.
     pin_video_pending: AtomicBool,
     app_client_fd: AtomicI32,
-    mpv_wake: Mutex<Option<calloop::ping::Ping>>,
+    mpv_wake: Mutex<Option<Arc<Notify>>>,
     proxy: OnceLock<Proxy>,
 }
 
@@ -141,8 +143,10 @@ impl ProxyShared {
     }
 
     fn wake_mpv_thread(&self) {
-        if let Some(ping) = self.mpv_wake.lock().as_ref() {
-            ping.ping();
+        // `notify_one` keeps a permit when the thread is mid-turn, so a wake
+        // raised then still ends its next wait.
+        if let Some(wake) = self.mpv_wake.lock().as_ref() {
+            wake.notify_one();
         }
     }
 
@@ -189,13 +193,13 @@ pub fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
     let upstream = std::env::var("WAYLAND_DISPLAY").ok();
     let upstream_for_thread = upstream.clone();
 
-    let (tx_app, rx_app) = crossbeam_channel::bounded::<Result<AppStartup, String>>(1);
+    let (tx_app, rx_app) = oneshot::channel::<Result<AppStartup, String>>();
     let app_thread = thread::Builder::new()
         .name("proxy-app".into())
         .spawn(move || run_app_state(rt, tx_app, upstream_for_thread))
         .map_err(ProxyStartError::Spawn)?;
     let startup = rx_app
-        .recv()
+        .blocking_recv()
         .map_err(|_| ProxyStartError::Exited)?
         .map_err(ProxyStartError::Startup)?;
     rt.proxy()

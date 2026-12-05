@@ -6,14 +6,15 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
-use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction};
-use crossbeam_channel::{Sender, bounded};
 use error_reporter::Report;
 use tempfile::TempDir;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Notify, oneshot};
 use wl_proxy::baseline::Baseline;
 use wl_proxy::object::{ConcreteObject, Object, ObjectCoreApi, ObjectRcUtils};
 use wl_proxy::protocols::fractional_scale_v1::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -59,15 +60,13 @@ pub(super) enum MpvWorkerError {
     Socket(#[source] io::Error),
     #[error("display name has NUL")]
     DisplayName(#[source] NulError),
-    #[error("S_mpv ping")]
-    Ping(#[source] io::Error),
     #[error("S_mpv event loop")]
-    EventLoop(#[source] calloop::Error),
+    EventLoop(#[source] io::Error),
     #[error("S_mpv {name} source")]
     Source {
         name: &'static str,
         #[source]
-        source: calloop::Error,
+        source: io::Error,
     },
     #[error("S_mpv accept")]
     Accept(#[source] io::Error),
@@ -93,16 +92,16 @@ impl MpvWorker {
         rt: &'static WlRuntime,
         bridge: OwnedFd,
     ) -> Result<(Self, MpvStartup), MpvWorkerError> {
-        let (tx, rx) = bounded::<MpvStartup>(1);
+        let (tx, rx) = oneshot::channel::<MpvStartup>();
         let thread = thread::Builder::new()
             .name("proxy-mpv".into())
-            .spawn(move || run_mpv_state(rt, &tx, bridge))
+            .spawn(move || run_mpv_state(rt, tx, bridge))
             .map_err(MpvWorkerError::Spawn)?;
         let mut worker = Self {
             thread: Some(thread),
         };
         // A closed channel means the worker returned early; its result says why.
-        match rx.recv() {
+        match rx.blocking_recv() {
             Ok(startup) => Ok((worker, startup)),
             Err(_) => Err(worker
                 .join()
@@ -180,7 +179,7 @@ impl MpvCtx {
 
 fn run_mpv_state(
     rt: &'static WlRuntime,
-    tx: &Sender<MpvStartup>,
+    tx: oneshot::Sender<MpvStartup>,
     bridge: OwnedFd,
 ) -> Result<(), MpvWorkerError> {
     let state = State::builder(Baseline::ALL_OF_THEM)
@@ -197,39 +196,35 @@ fn run_mpv_state(
     } = socket;
     let ctx = MpvCtx::new(rt);
 
-    let (wake, wake_source) = calloop::ping::make_ping().map_err(MpvWorkerError::Ping)?;
-    let mut event_loop = EventLoop::<MpvLoop>::try_new().map_err(MpvWorkerError::EventLoop)?;
-    let handle = event_loop.handle();
-    handle
-        .insert_source(wake_source, |(), (), _: &mut MpvLoop| {})
-        .map_err(|e| MpvWorkerError::Source {
-            name: "wake",
-            source: e.error,
-        })?;
-    let poll_source = Generic::new(state.poll_fd().clone(), Interest::READ, Mode::Level);
-    handle
-        .insert_source(poll_source, |_, _, mpv: &mut MpvLoop| {
-            let dispatched = mpv.dispatch_available();
-            mpv.stop_on_failure(dispatched);
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| MpvWorkerError::Source {
-            name: "poll",
-            source: e.error,
-        })?;
-    let listener_source = Generic::new(listener, Interest::READ, Mode::Level);
-    handle
-        .insert_source(listener_source, |_, listener, mpv: &mut MpvLoop| {
-            let accepted = mpv.accept_clients(listener);
-            mpv.stop_on_failure(accepted);
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| MpvWorkerError::Source {
-            name: "listener",
-            source: e.error,
-        })?;
+    // The loop is this thread's alone: a private current-thread runtime whose
+    // only driver is fd readiness.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(MpvWorkerError::EventLoop)?;
+    // Declared after the runtime, so both registrations drop before it.
+    let (poll, listener) = {
+        let _context = runtime.enter();
+        // SAFETY: the registration holds a share of the epoll fd's `Rc`, so
+        // the fd stays open, and the same one, until the registration drops.
+        let poll =
+            unsafe { AsyncFd::register_with_interest(state.poll_fd().clone(), Interest::READABLE) }
+                .map_err(|e| MpvWorkerError::Source {
+                    name: "poll",
+                    source: e.into(),
+                })?;
+        // SAFETY: the registration owns the listener, so its fd stays open,
+        // and the same one, until the registration drops.
+        let listener = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }
+            .map_err(|e| MpvWorkerError::Source {
+                name: "listener",
+                source: e.into(),
+            })?;
+        (poll, listener)
+    };
 
-    *rt.proxy().mpv_wake.lock() = Some(wake);
+    let wake = Arc::new(Notify::new());
+    *rt.proxy().mpv_wake.lock() = Some(Arc::clone(&wake));
     struct WakeGuard(&'static WlRuntime);
     impl Drop for WakeGuard {
         fn drop(&mut self) {
@@ -249,15 +244,10 @@ fn run_mpv_state(
         state,
         ctx,
         seen_gen: 0,
-        signal: event_loop.get_signal(),
+        stopped: false,
         failure: None,
     };
-    // `run` calls its callback only after a dispatch, so settle once here or a
-    // size published before the loop started would wait for the first event.
-    mpv.settle();
-    event_loop
-        .run(None, &mut mpv, MpvLoop::settle)
-        .map_err(MpvWorkerError::EventLoop)?;
+    runtime.block_on(mpv.run(&wake, &poll, &listener))?;
     mpv.failure.map_or(Ok(()), Err)
 }
 
@@ -265,25 +255,65 @@ struct MpvLoop {
     state: Rc<State>,
     ctx: MpvCtx,
     seen_gen: u32,
-    signal: LoopSignal,
-    /// calloop logs and drops what a source callback returns, so the failure
-    /// that stopped the loop is carried out of `run` here.
+    /// Set once the loop must end; it ends after the settle that follows.
+    stopped: bool,
+    /// The first failure that stopped the loop. The turn it happened in still
+    /// settles, so it is carried out of `run` here instead of returned in place.
     failure: Option<MpvWorkerError>,
 }
 
 impl MpvLoop {
+    /// Runs until the state is destroyed or a turn fails. `Err` is a failed
+    /// wait; a failed turn is left in [`Self::failure`].
+    async fn run(
+        &mut self,
+        wake: &Notify,
+        poll: &AsyncFd<Rc<OwnedFd>>,
+        listener: &AsyncFd<UnixListener>,
+    ) -> Result<(), MpvWorkerError> {
+        // Settle before the first wait too, or a size published before the
+        // loop started would wait for the first event.
+        self.settle();
+        while !self.stopped {
+            tokio::select! {
+                () = wake.notified() => {}
+                ready = poll.readable() => {
+                    let mut ready = ready.map_err(MpvWorkerError::EventLoop)?;
+                    let dispatched = self.dispatch_available();
+                    // Readiness stays set until a dispatch finds nothing to
+                    // do, so work left behind is dispatched on the next turn.
+                    if matches!(dispatched, Ok(false)) {
+                        ready.clear_ready();
+                    }
+                    self.stop_on_failure(dispatched.map(drop));
+                }
+                ready = listener.readable() => {
+                    let mut ready = ready.map_err(MpvWorkerError::EventLoop)?;
+                    let accepted = self.accept_clients(listener.get_ref());
+                    // `Ok` means `accept` reported `WouldBlock`.
+                    if accepted.is_ok() {
+                        ready.clear_ready();
+                    }
+                    self.stop_on_failure(accepted);
+                }
+            }
+            self.settle();
+        }
+        Ok(())
+    }
+
     fn stop_on_failure(&mut self, result: Result<(), MpvWorkerError>) {
         if let Err(e) = result {
             self.failure.get_or_insert(e);
-            self.signal.stop();
+            self.stopped = true;
         }
     }
 
     fn settle(&mut self) {
-        // Reconcile before every sleep, not only after dispatch: a size raised
-        // before the wake was published delivers no ping, so servicing it here is
-        // the only thing that keeps it from sleeping out an otherwise-idle
-        // connection's infinite timeout.
+        // Reconcile before every wait, not only after dispatch: a size raised
+        // before the wake was published delivers no notification, so servicing
+        // it here is the only thing that keeps it from waiting out an
+        // otherwise-idle connection.
         apply_window_size_mpv(&self.ctx, &mut self.seen_gen);
         let prepared = self
             .state
@@ -291,7 +321,7 @@ impl MpvLoop {
             .map_err(|e| MpvWorkerError::BeforePoll(render(e)));
         self.stop_on_failure(prepared);
         if !self.state.is_not_destroyed() {
-            self.signal.stop();
+            self.stopped = true;
         }
     }
 
@@ -315,10 +345,10 @@ impl MpvLoop {
         }
     }
 
-    fn dispatch_available(&self) -> Result<(), MpvWorkerError> {
+    /// Whether the dispatch did any work.
+    fn dispatch_available(&self) -> Result<bool, MpvWorkerError> {
         self.state
             .dispatch_available()
-            .map(drop)
             .map_err(|e| MpvWorkerError::Dispatch(render(e)))
     }
 }
