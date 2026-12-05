@@ -90,9 +90,9 @@ impl PositionThrottle {
 // =====================================================================
 
 mod harness {
-    use crossbeam_channel::{Receiver, Sender, bounded};
     use parking_lot::Mutex;
-    use std::sync::Once;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::oneshot;
 
     use crate::types::{PlaybackEvent, PlaybackEventKind};
 
@@ -129,17 +129,13 @@ mod harness {
         fn init(&mut self);
         /// Called for every queued event, in order.
         fn deliver(&mut self, ev: &PlaybackEvent);
-        /// Called once on the consumer thread after the queue disconnects.
+        /// Called once on the consumer thread after `stop` and the final drain.
         fn teardown(&mut self);
     }
 
-    /// Pending-event ceiling. Producers drop events past it rather than
-    /// block the coordinator worker.
-    const EVENT_QUEUE_CAP: usize = 256;
-
-    /// Producer end, live only while a sink runs. `stop` clears it, which
-    /// disconnects the consumer once the queue drains.
-    static EVENT_TX: Mutex<Option<Sender<PlaybackEvent>>> = Mutex::new(None);
+    /// Stop signal for the consumer, present only while a sink runs. `stop`
+    /// takes and fires it; the consumer then drains what is queued and exits.
+    static STOP_TX: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
 
     /// Consumer-thread join handle for the currently running sink, if any.
     /// `stop()` joins this before returning so a caller that immediately
@@ -148,70 +144,98 @@ mod harness {
     /// consumer threads' native transport teardown/init overlap.
     static CONSUMER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-    /// The coordinator sink registration is process-wide and survives
-    /// stop/run cycles, so it happens at most once.
-    static REGISTER_SINK: Once = Once::new();
-
-    // Coordinator-side hook: jfn-playback invokes this for every event.
-    // Cloning is cheap relative to the OS transport round-trips that follow.
-    fn on_event(ev: &PlaybackEvent) {
-        if let Some(tx) = EVENT_TX.lock().as_ref() {
-            let _ = tx.try_send(ev.clone());
-        }
-    }
-
     /// Start the process-wide media sink. `build` constructs the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
-    /// created there). No-op if already running.
+    /// created there). The sink's events come from its own coordinator
+    /// subscription, taken here so nothing dispatched after this call is
+    /// missed. No-op if already running.
     pub fn run_sink<S, F>(thread_name: &str, build: F)
     where
         S: QueuedSink,
         F: FnOnce() -> S + Send + 'static,
     {
-        let (tx, rx) = bounded(EVENT_QUEUE_CAP);
+        let (stop_tx, stop_rx) = oneshot::channel();
         {
-            let mut slot = EVENT_TX.lock();
+            let mut slot = STOP_TX.lock();
             if slot.is_some() {
                 return;
             }
-            *slot = Some(tx);
+            *slot = Some(stop_tx);
         }
 
-        REGISTER_SINK.call_once(|| crate::ffi::register_event_sink(Box::new(on_event)));
+        let events = crate::ffi::subscribe_events();
 
         match std::thread::Builder::new()
             .name(thread_name.to_owned())
-            .spawn(move || consumer_thread(rx, build))
+            .spawn(move || consumer_thread(events, stop_rx, build))
         {
             Ok(handle) => *CONSUMER_HANDLE.lock() = Some(handle),
             Err(e) => {
-                drop(EVENT_TX.lock().take());
+                drop(STOP_TX.lock().take());
                 eprintln!("[playback] failed to spawn media-sink thread: {e}");
             }
         }
     }
 
-    /// Drop the producer end and block until the consumer thread has
-    /// actually drained, torn down and exited. No-op if not running.
+    /// Signal the consumer to stop and block until its thread has actually
+    /// drained, torn down and exited. No-op if not running.
     pub fn stop() {
-        drop(EVENT_TX.lock().take());
+        if let Some(stop_tx) = STOP_TX.lock().take() {
+            let _ = stop_tx.send(());
+        }
         if let Some(handle) = CONSUMER_HANDLE.lock().take() {
             let _ = handle.join();
         }
     }
 
-    fn consumer_thread<S: QueuedSink>(rx: Receiver<PlaybackEvent>, build: impl FnOnce() -> S) {
+    /// Body of the consumer thread. The sink is thread-affine, so it keeps
+    /// its own thread; the waiting runs on a private current-thread runtime.
+    fn consumer_thread<S: QueuedSink>(
+        events: Option<UnboundedReceiver<PlaybackEvent>>,
+        stop: oneshot::Receiver<()>,
+        build: impl FnOnce() -> S,
+    ) {
+        let rt = match tokio::runtime::Builder::new_current_thread().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("[playback] failed to build media-sink runtime: {e}");
+                return;
+            }
+        };
         let mut sink = build();
         sink.init();
+        rt.block_on(consume(&mut sink, events, stop));
+        sink.teardown();
+    }
 
-        while let Ok(ev) = rx.recv() {
-            sink.deliver(&ev);
-            for ev in rx.try_iter() {
-                sink.deliver(&ev);
+    /// Deliver events in order until `stop` fires, then deliver what is
+    /// still queued. With no coordinator, or once it is gone, there is
+    /// nothing to deliver and this only waits for `stop`.
+    async fn consume<S: QueuedSink>(
+        sink: &mut S,
+        events: Option<UnboundedReceiver<PlaybackEvent>>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let Some(mut events) = events else {
+            let _ = stop.await;
+            return;
+        };
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                ev = events.recv() => match ev {
+                    Some(ev) => sink.deliver(&ev),
+                    None => {
+                        let _ = (&mut stop).await;
+                        return;
+                    }
+                },
             }
         }
-
-        sink.teardown();
+        while let Ok(ev) = events.try_recv() {
+            sink.deliver(&ev);
+        }
     }
 }
 

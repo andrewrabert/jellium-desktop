@@ -226,7 +226,10 @@ const HWND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// requires it before anything else, so the whole boot hangs permanently,
 /// not merely falls back to a default background color. A short sleep-poll
 /// is the one safe option against a shared, destructively-read queue.
-fn wait_for_hwnd() -> Option<HWND> {
+///
+/// The caller is the boot thread, outside the runtime; only the pause between
+/// polls enters it, as a timer on the shared runtime through `rt`.
+fn wait_for_hwnd(rt: &tokio::runtime::Handle) -> Option<HWND> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let Ok(window_id_prop) = std::ffi::CString::new("window-id") else {
         return None;
@@ -245,12 +248,15 @@ fn wait_for_hwnd() -> Option<HWND> {
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(HWND_POLL_INTERVAL);
+        rt.block_on(async { tokio::time::sleep(HWND_POLL_INTERVAL).await });
     }
 }
 
-pub(crate) fn win_init(_mpv: *mut c_void) -> Result<(), jfn_platform_abi::PlatformInitError> {
-    let hwnd = match win_ensure_hwnd().or_else(wait_for_hwnd) {
+pub(crate) fn win_init(
+    rt: &tokio::runtime::Handle,
+    _mpv: *mut c_void,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
+    let hwnd = match win_ensure_hwnd().or_else(|| wait_for_hwnd(rt)) {
         Some(hwnd) => hwnd,
         None => {
             return Err(jfn_platform_abi::PlatformInitError::backend(
@@ -265,7 +271,8 @@ pub(crate) fn win_init(_mpv: *mut c_void) -> Result<(), jfn_platform_abi::Platfo
 
     crate::render::init(hwnd_from_raw(hwnd_raw))?;
 
-    crate::window::start_notifier();
+    crate::window::start_notifier()
+        .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window notifier", e))?;
     let mpv_tid = unsafe { GetWindowThreadProcessId(hwnd_from_raw(hwnd_raw), None) };
     let hook =
         unsafe { SetWindowsHookExW(WH_CALLWNDPROCRET, Some(mpv_wndproc_hook), None, mpv_tid) };

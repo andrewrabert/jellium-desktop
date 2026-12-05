@@ -4,9 +4,9 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-use crossbeam_channel::Sender;
 use error_reporter::Report;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 use wl_proxy::baseline::Baseline;
 use wl_proxy::client::Client;
 use wl_proxy::object::{ConcreteObject, Object, ObjectCoreApi, ObjectError, ObjectRcUtils};
@@ -162,7 +162,7 @@ impl Drop for AppMpv {
 
 pub(super) fn run_app_state(
     rt: &'static WlRuntime,
-    tx: Sender<Result<AppStartup, String>>,
+    tx: oneshot::Sender<Result<AppStartup, String>>,
     upstream: Option<String>,
 ) {
     let mut builder = State::builder(Baseline::ALL_OF_THEM).with_log_prefix("jfn-app");
@@ -227,7 +227,6 @@ pub(super) fn run_app_state(
     {
         return;
     }
-    drop(tx);
 
     while state.is_not_destroyed() {
         match state.dispatch(None) {

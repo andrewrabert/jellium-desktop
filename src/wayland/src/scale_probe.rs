@@ -224,15 +224,23 @@ pub(crate) fn probe_scale_bounded(
     target: ProbeTarget,
     timeout: std::time::Duration,
 ) -> Result<Scale120, ScaleProbeError> {
-    let (tx, rx) = crossbeam_channel::bounded::<Result<Scale120, ScaleProbeError>>(1);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Scale120, ScaleProbeError>>();
     std::thread::Builder::new()
         .name("wl-scale-probe".into())
         .spawn(move || {
             let _ = tx.send(probe_scale(target));
         })
         .map_err(|_| ScaleProbeError::Connection)?;
-    rx.recv_timeout(timeout)
-        .map_err(|_| ScaleProbeError::Timeout)?
+    // The caller is a plain thread, so the bounded wait runs on a runtime of
+    // its own; one that cannot be built reads as a probe that never answered.
+    let waiter = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|_| ScaleProbeError::Timeout)?;
+    match waiter.block_on(async { tokio::time::timeout(timeout, rx).await }) {
+        Ok(Ok(probed)) => probed,
+        Ok(Err(_)) | Err(_) => Err(ScaleProbeError::Timeout),
+    }
 }
 
 #[cfg(test)]

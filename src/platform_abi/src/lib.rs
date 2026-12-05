@@ -11,7 +11,7 @@
 
 #![allow(non_snake_case)]
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -85,35 +85,26 @@ pub use signal::SignalGuard;
 // Non-macOS backends have no native run loop to block the process main
 // thread on. The default `Platform::run_main_loop` parks here until the
 // shutdown manager calls `wake_main_loop`, at which point main runs the
-// teardown tail. A latching `bool` + `Condvar` is enough — it's a single
-// dedicated blocking wait (not a `poll()` multiplexer), so no fd is needed
-// and there's no `playback`-crate dependency. macOS overrides both methods
+// teardown tail. A latching `tokio::sync::Notify` permit is enough — it's a
+// single dedicated wait with one waiter, so no fd is needed and there's no
+// `playback`-crate dependency. macOS overrides both methods
 // (`[NSApp run]` / stop-NSApp) and never touches this.
 
-struct MainPark {
-    woken: Mutex<bool>,
-    cv: Condvar,
-}
-
-static MAIN_PARK: MainPark = MainPark {
-    woken: Mutex::new(false),
-    cv: Condvar::new(),
-};
+static MAIN_PARK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Block until [`main_park_signal`] is called. Returns immediately if the
 /// signal already fired (latched), so a wake racing ahead of the wait is
-/// not lost.
-pub fn main_park_wait() {
-    let mut woken = MAIN_PARK.woken.lock();
-    while !*woken {
-        MAIN_PARK.cv.wait(&mut woken);
-    }
+/// not lost. Must not be called from a runtime worker thread.
+pub fn main_park_wait(rt: &tokio::runtime::Handle) {
+    rt.block_on(MAIN_PARK.notified());
+    // Put the permit back: the signal stays latched for any later wait.
+    MAIN_PARK.notify_one();
 }
 
 /// Release [`main_park_wait`]. Idempotent and safe from any thread.
 pub fn main_park_signal() {
-    *MAIN_PARK.woken.lock() = true;
-    MAIN_PARK.cv.notify_all();
+    // With no waiter this stores the single permit; a second call is a no-op.
+    MAIN_PARK.notify_one();
 }
 
 /// Fixed `cef_cursor_type_t` shapes. `CT_CUSTOM` (a bitmap) and the `CT_DND_*`
@@ -470,7 +461,13 @@ pub trait Platform: Send + Sync {
 
     fn early_init(&self);
     /// `mpv` is the opaque libmpv `mpv_handle` — a raw C handle, stays raw.
-    fn init(&self, access: &LifecycleAccess, mpv: *mut c_void) -> Result<(), PlatformInitError>;
+    /// `rt` is the shared runtime; backends spawn their tasks on it.
+    fn init(
+        &self,
+        access: &LifecycleAccess,
+        rt: &tokio::runtime::Handle,
+        mpv: *mut c_void,
+    ) -> Result<(), PlatformInitError>;
     fn cleanup(&self, access: &LifecycleAccess) -> Result<(), DetachError>;
     fn post_window_cleanup(&self, access: &LifecycleAccess) -> Result<(), HostReleaseError>;
 
@@ -570,8 +567,8 @@ pub trait Platform: Send + Sync {
     /// Block the process main thread until [`wake_main_loop`] is called.
     /// Default parks on the process-wide [`main_park_wait`]; macOS overrides
     /// with `[NSApp run]`.
-    fn run_main_loop(&self) {
-        main_park_wait();
+    fn run_main_loop(&self, rt: &tokio::runtime::Handle) {
+        main_park_wait(rt);
     }
     /// Release [`run_main_loop`] so main can run the teardown tail. Safe from
     /// any thread. Default signals [`main_park_signal`]; macOS overrides to
@@ -635,9 +632,10 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
-    /// `on_shutdown` must be async-signal-safe.
-    fn install_shutdown_handler(&self, on_shutdown: fn()) {
-        process::install_shutdown(on_shutdown);
+    /// `on_shutdown` runs once per delivered shutdown request. On unix it
+    /// runs on `rt`, outside signal context.
+    fn install_shutdown_handler(&self, rt: &tokio::runtime::Handle, on_shutdown: fn()) {
+        process::install_shutdown(rt, on_shutdown);
     }
 }
 
@@ -701,7 +699,7 @@ pub fn try_lease() -> Option<PlatformLease> {
     let published = LIVE_PLATFORM.lock();
     let published = published.as_ref()?;
     let live = published.live.upgrade()?;
-    *live.count.lock() += 1;
+    live.count.send_modify(|count| *count += 1);
     Some(PlatformLease {
         platform: published.platform,
         live,
@@ -818,20 +816,37 @@ impl std::error::Error for PlatformInitError {
 
 struct LeaseState {
     // Includes the runtime's own lease. Unlike Arc::strong_count, this count
-    // can be decremented before notifying waiters in PlatformLease::drop.
-    count: Mutex<usize>,
-    changed: Condvar,
+    // is decremented and published to waiters in one step by
+    // PlatformLease::drop.
+    count: tokio::sync::watch::Sender<usize>,
 }
 impl LeaseState {
-    fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut count = self.count.lock();
-        while *count != 1 {
-            if self.changed.wait_until(&mut count, deadline).timed_out() {
-                return *count == 1;
-            }
+    fn new() -> Self {
+        Self {
+            count: tokio::sync::watch::channel(1).0,
         }
-        true
+    }
+
+    /// Blocks the calling thread, which must be a blocking thread and not a
+    /// runtime worker: the bounded wait runs on a private runtime.
+    fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
+        let mut count = self.count.subscribe();
+        let waiter = match tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                tracing::error!("platform quiescence wait: {error}");
+                return *count.borrow() == 1;
+            }
+        };
+        let released = waiter.block_on(async {
+            tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
+                .await
+                .is_ok_and(|seen| seen.is_ok())
+        });
+        released || *count.borrow() == 1
     }
 }
 
@@ -842,7 +857,7 @@ pub struct PlatformLease {
 }
 impl Clone for PlatformLease {
     fn clone(&self) -> Self {
-        *self.live.count.lock() += 1;
+        self.live.count.send_modify(|count| *count += 1);
         Self {
             platform: self.platform,
             live: std::sync::Arc::clone(&self.live),
@@ -851,8 +866,7 @@ impl Clone for PlatformLease {
 }
 impl Drop for PlatformLease {
     fn drop(&mut self) {
-        *self.live.count.lock() -= 1;
-        self.live.changed.notify_all();
+        self.live.count.send_modify(|count| *count -= 1);
     }
 }
 impl PlatformLease {
@@ -926,6 +940,7 @@ impl PreparedPlatform {
     }
     pub fn initialize(
         self,
+        rt: &tokio::runtime::Handle,
         mpv: *mut c_void,
     ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
         let access = LifecycleAccess { _private: () };
@@ -933,7 +948,7 @@ impl PreparedPlatform {
         // resources. The application still owns mpv and must terminate it
         // between backend detachment and post-window cleanup.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.platform.init(&access, mpv)
+            self.platform.init(&access, rt, mpv)
         }));
         match result {
             Ok(Ok(())) => {}
@@ -942,10 +957,7 @@ impl PreparedPlatform {
         }
         let lease = PlatformLease {
             platform: self.platform,
-            live: std::sync::Arc::new(LeaseState {
-                count: Mutex::new(1),
-                changed: Condvar::new(),
-            }),
+            live: std::sync::Arc::new(LeaseState::new()),
         };
         *LIVE_PLATFORM.lock() = Some(PlatformLeaseWeak {
             platform: self.platform,
@@ -1011,9 +1023,9 @@ impl PlatformRuntime {
         // Retire admission before waiting: native input threads may still be
         // running until backend cleanup, but may no longer start new work.
         *LIVE_PLATFORM.lock() = None;
-        if *self.lease.live.count.lock() != 1 {
+        if *self.lease.live.count.borrow() != 1 {
             let live = std::sync::Arc::clone(&self.lease.live);
-            let (done, result) = std::sync::mpsc::sync_channel(1);
+            let (done, mut result) = tokio::sync::oneshot::channel();
             if let Err(error) = self.platform().run_blocking(Box::new(move || {
                 let _ = done.send(live.wait_for_dependents(timeout));
             })) {

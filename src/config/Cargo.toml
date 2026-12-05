@@ -9,13 +9,13 @@ name = "jfn_config"
 crate-type = ["rlib"]
 
 [dependencies]
-jfn-mailbox = { path = "../mailbox" }
 jfn-paths = { path = "../paths" }
 jfn-platform-abi = { path = "../platform_abi" }
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 gethostname.workspace = true

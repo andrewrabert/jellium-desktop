@@ -7,14 +7,15 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-use calloop::generic::Generic;
-use calloop::ping::{Ping, PingSource};
-use calloop::{Interest, Mode, PostAction, Readiness};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
@@ -76,8 +77,9 @@ enum Job {
 /// manager, its `zwp_primary_selection_device_v1`.
 pub(crate) struct Selections {
     jobs: Mutex<VecDeque<Job>>,
-    ping: Mutex<Option<Ping>>,
-    source: Mutex<Option<PingSource>>,
+    /// Holds one permit while jobs wait, so a wake sent before the input
+    /// thread's loop is listening is not lost.
+    wake: Notify,
     primary_available: AtomicBool,
     data_control: AtomicBool,
     /// Set by [`Selections::cleanup`]; a read queued afterwards resolves with
@@ -87,26 +89,19 @@ pub(crate) struct Selections {
 
 impl Selections {
     pub(crate) fn new() -> Selections {
-        let (ping, source) = match calloop::ping::make_ping() {
-            Ok(pair) => (Some(pair.0), Some(pair.1)),
-            Err(e) => {
-                tracing::error!(target: "Main", "selection: ping: {e}");
-                (None, None)
-            }
-        };
         Selections {
             jobs: Mutex::new(VecDeque::new()),
-            ping: Mutex::new(ping),
-            source: Mutex::new(source),
+            wake: Notify::new(),
             primary_available: AtomicBool::new(false),
             data_control: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
     }
 
-    /// Taken once by the input thread, which serves the queue from its loop.
-    pub(crate) fn take_source(&self) -> Option<PingSource> {
-        self.source.lock().take()
+    /// Resolves once jobs have been queued. Awaited by the input thread,
+    /// which serves the queue from its loop.
+    pub(crate) async fn woken(&self) {
+        self.wake.notified().await;
     }
 
     /// Queued to the input thread; `on_done` fires there, with `None` for a
@@ -157,12 +152,8 @@ impl Selections {
         if self.closed.load(Ordering::Acquire) {
             return Some(job);
         }
-        let ping = self.ping.lock().clone();
-        let Some(ping) = ping else {
-            return Some(job);
-        };
         self.jobs.lock().push_back(job);
-        ping.ping();
+        self.wake.notify_one();
         None
     }
 
@@ -198,6 +189,7 @@ pub(crate) struct SelectionState {
 
 struct Read_ {
     token: u64,
+    pipe: AsyncFd<OwnedFd>,
     on_done: Option<OnText>,
     buffer: Vec<u8>,
 }
@@ -205,8 +197,15 @@ struct Read_ {
 /// One selection value still draining into a requestor's pipe.
 struct Write_ {
     token: u64,
+    pipe: AsyncFd<OwnedFd>,
     data: Vec<u8>,
     written: usize,
+}
+
+/// The pipe the input thread's loop found ready, by its token.
+pub(crate) enum PipeReady {
+    Read(u64),
+    Write(u64),
 }
 
 impl SelectionState {
@@ -259,9 +258,38 @@ impl SelectionState {
         let owned = self.primary_source.as_ref()?;
         (owned.inner() == source).then_some(self.primary_text.as_str())
     }
+
+    /// Resolves with the first pipe that can be read or written; never while
+    /// no pipe is open. A pipe whose readiness cannot be polled is reported
+    /// ready, and the I/O it then attempts ends it.
+    pub(crate) async fn pipe_ready(&self) -> PipeReady {
+        std::future::poll_fn(|cx| {
+            for read in &self.reads {
+                if read.pipe.poll_read_ready(cx).is_ready() {
+                    return Poll::Ready(PipeReady::Read(read.token));
+                }
+            }
+            for write in &self.writes {
+                if write.pipe.poll_write_ready(cx).is_ready() {
+                    return Poll::Ready(PipeReady::Write(write.token));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 impl State {
+    /// Serves the pipe [`SelectionState::pipe_ready`] reported. Runs on the
+    /// input thread.
+    pub(crate) fn serve_pipe(&mut self, ready: PipeReady) {
+        match ready {
+            PipeReady::Read(token) => self.read_ready(token),
+            PipeReady::Write(token) => self.write_ready(token),
+        }
+    }
+
     /// Serves every job the other threads queued. Runs on the input thread.
     pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<State>) {
         for job in self.rt.selections().take_jobs() {
@@ -329,71 +357,60 @@ impl State {
             on_done(None);
             return;
         }
-        let Some(handle) = self.loop_handle.clone() else {
-            on_done(None);
-            return;
+        // SAFETY: the registration owns the pipe's read end, so the fd stays
+        // open, and the same one, until the registration drops.
+        let pipe = match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                tracing::warn!(target: "Main", "selection: read source: {e}");
+                on_done(None);
+                return;
+            }
         };
         let token = self.selection.next_read;
         self.selection.next_read += 1;
-        let inserted = handle.insert_source(
-            Generic::new(fd, Interest::READ, Mode::Level),
-            move |readiness, fd, state: &mut State| {
-                Ok(state.read_ready(token, readiness, fd.as_fd()))
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::warn!(target: "Main", "selection: read source: {e}");
-            on_done(None);
-            return;
-        }
         self.selection.reads.push(Read_ {
             token,
+            pipe,
             on_done: Some(on_done),
             buffer: Vec::new(),
         });
     }
 
-    fn read_ready(&mut self, token: u64, readiness: Readiness, fd: BorrowedFd<'_>) -> PostAction {
+    /// Reads what the pipe holds. The read resolves once the offering client
+    /// closed its end or the read failed; a pipe merely drained stays open,
+    /// its readiness cleared until more arrives.
+    fn read_ready(&mut self, token: u64) {
         let Some(index) = self
             .selection
             .reads
             .iter()
             .position(|read| read.token == token)
         else {
-            return PostAction::Remove;
+            return;
         };
-        let mut done = readiness.error;
-        if readiness.readable {
-            let mut chunk = [0u8; 4096];
-            let mut file = std::mem::ManuallyDrop::new(unsafe {
-                <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                )
-            });
-            loop {
-                match file.read(&mut chunk) {
-                    Ok(0) => {
-                        done = true;
-                        break;
-                    }
-                    Ok(n) => self.selection.reads[index]
-                        .buffer
-                        .extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        done = true;
-                        break;
-                    }
-                }
+        let read = &mut self.selection.reads[index];
+        let mut chunk = [0u8; 4096];
+        let mut file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_fd(read.pipe.get_ref().as_raw_fd())
+        });
+        let done = loop {
+            match read
+                .pipe
+                .try_io(Interest::READABLE, |_| file.read(&mut chunk))
+            {
+                Ok(0) => break true,
+                Ok(n) => read.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break true,
             }
-        }
+        };
         if !done {
-            return PostAction::Continue;
+            return;
         }
         let read = self.selection.reads.remove(index);
         resolve(read);
-        PostAction::Remove
     }
 
     /// Queues `text` for the requestor's pipe and serves it from the event
@@ -404,73 +421,57 @@ impl State {
         if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
             return;
         }
-        let Some(handle) = self.loop_handle.clone() else {
-            return;
+        // SAFETY: the registration owns the pipe's write end, so the fd stays
+        // open, and the same one, until the registration drops.
+        let pipe = match unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) } {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                tracing::warn!(target: "Main", "selection: write source: {e}");
+                return;
+            }
         };
         let token = self.selection.next_write;
         self.selection.next_write += 1;
-        let inserted = handle.insert_source(
-            Generic::new(fd, Interest::WRITE, Mode::Level),
-            move |readiness, fd, state: &mut State| {
-                Ok(state.write_ready(token, readiness, fd.as_fd()))
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::warn!(target: "Main", "selection: write source: {e}");
-            return;
-        }
         self.selection.writes.push(Write_ {
             token,
+            pipe,
             data: text.as_bytes().to_vec(),
             written: 0,
         });
     }
 
-    /// Writes what the pipe will take. The source goes away once the value is
+    /// Writes what the pipe will take. The pipe goes away once the value is
     /// delivered, the requestor is gone, or the write failed, and closing it is
     /// the end-of-value the requestor reads.
-    fn write_ready(&mut self, token: u64, readiness: Readiness, fd: BorrowedFd<'_>) -> PostAction {
+    fn write_ready(&mut self, token: u64) {
         let Some(index) = self
             .selection
             .writes
             .iter()
             .position(|write| write.token == token)
         else {
-            return PostAction::Remove;
+            return;
         };
-        let mut done = readiness.error;
-        if readiness.writable {
-            let mut file = std::mem::ManuallyDrop::new(unsafe {
-                <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                )
-            });
-            loop {
-                let write = &mut self.selection.writes[index];
-                let Some(rest) = write.data.get(write.written..).filter(|r| !r.is_empty()) else {
-                    done = true;
-                    break;
-                };
-                match file.write(rest) {
-                    Ok(0) => {
-                        done = true;
-                        break;
-                    }
-                    Ok(n) => write.written += n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        done = true;
-                        break;
-                    }
-                }
+        let write = &mut self.selection.writes[index];
+        let mut file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_fd(write.pipe.get_ref().as_raw_fd())
+        });
+        let done = loop {
+            let Some(rest) = write.data.get(write.written..).filter(|r| !r.is_empty()) else {
+                break true;
+            };
+            match write.pipe.try_io(Interest::WRITABLE, |_| file.write(rest)) {
+                Ok(0) => break true,
+                Ok(n) => write.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break true,
             }
-        }
+        };
         if !done {
-            return PostAction::Continue;
+            return;
         }
         drop(self.selection.writes.remove(index));
-        PostAction::Remove
     }
 
     /// Resolves every read still draining a pipe, for a thread that is

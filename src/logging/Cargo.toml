@@ -26,8 +26,8 @@ time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-jfn-wake-event = { path = "../wake_event" }
 nix.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "net", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

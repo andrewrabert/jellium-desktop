@@ -2,13 +2,15 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
+use parking_lot::{Mutex, MutexGuard};
 use smithay_client_toolkit::shm::slot::SlotPool;
+use tokio::sync::Notify;
 use wayland_client::QueueHandle;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
 use jfn_gpu_paint::{FrameSize as PhysicalSize, Pixels, PresentFailed, SharedTexture, Surfaces};
-use jfn_mailbox::Mailbox;
 use jfn_platform_abi::{Ack, FrameRetry, FrameSource, JfnRect, Visibility, VisibilityCommit};
 
 use crate::layer::{Committed, FrameCommit, LayerSurface, PresentError, ViewportState};
@@ -215,9 +217,79 @@ fn route_software(kind: Kind, gpu_failed: bool) -> Route {
     }
 }
 
+/// The actor's single coalescing slot: the state both sides mutate in place,
+/// and the wake every waiter on it listens to.
+struct LayerMailbox {
+    state: Mutex<LayerState>,
+    changed: Notify,
+}
+
+impl LayerMailbox {
+    fn new(state: LayerState) -> LayerMailbox {
+        LayerMailbox {
+            state: Mutex::new(state),
+            changed: Notify::new(),
+        }
+    }
+
+    /// Run `f` under the lock, then wake every waiter. The wake is a
+    /// broadcast: the worker and the acknowledgement waiters wait on distinct
+    /// predicates, and waking only one would let it swallow another's wakeup.
+    fn update<R>(&self, f: impl FnOnce(&mut LayerState) -> R) -> R {
+        let mut state = self.state.lock();
+        let out = f(&mut state);
+        drop(state);
+        self.changed.notify_waiters();
+        out
+    }
+
+    /// Run `f` under the lock and wake nobody.
+    fn peek<R>(&self, f: impl FnOnce(&LayerState) -> R) -> R {
+        f(&self.state.lock())
+    }
+
+    /// Waits until `ready` holds of the state and returns the lock it held
+    /// under, so the caller takes from the state it was asked about.
+    async fn wait(&self, ready: impl Fn(&LayerState) -> bool) -> MutexGuard<'_, LayerState> {
+        let changed = self.changed.notified();
+        tokio::pin!(changed);
+        loop {
+            // Listening starts before the predicate is asked, so an update
+            // that lands between the check and the await still ends the await.
+            changed.as_mut().enable();
+            {
+                let state = self.state.lock();
+                if ready(&state) {
+                    return state;
+                }
+            }
+            changed.as_mut().await;
+            changed.set(self.changed.notified());
+        }
+    }
+
+    /// [`Self::wait`] bounded by `deadline`. `None` when the deadline passed
+    /// with `ready` still false.
+    async fn wait_until(
+        &self,
+        deadline: Instant,
+        ready: impl Fn(&LayerState) -> bool,
+    ) -> Option<MutexGuard<'_, LayerState>> {
+        match tokio::time::timeout_at(deadline.into(), self.wait(&ready)).await {
+            Ok(state) => Some(state),
+            // The timeout is only decisive once the predicate has been asked
+            // again under the lock: a wake and the deadline can land together.
+            Err(_) => {
+                let state = self.state.lock();
+                ready(&state).then_some(state)
+            }
+        }
+    }
+}
+
 pub(crate) struct LayerActor {
     kind: Kind,
-    mailbox: Mailbox<LayerState>,
+    mailbox: Arc<LayerMailbox>,
     gpu_failed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -234,9 +306,9 @@ impl LayerActor {
             LayerBackend::Gpu(_) => Kind::Gpu,
             LayerBackend::Shm => Kind::Shm,
         };
-        let mailbox = Mailbox::new(LayerState::new(viewport_state));
+        let mailbox = Arc::new(LayerMailbox::new(LayerState::new(viewport_state)));
         let gpu_failed = Arc::new(AtomicBool::new(false));
-        let worker_mailbox = mailbox.clone();
+        let worker_mailbox = Arc::clone(&mailbox);
         let worker_failed = Arc::clone(&gpu_failed);
         let thread = thread::spawn(move || {
             run(
@@ -268,14 +340,26 @@ impl LayerActor {
     /// compositor fires the callback armed with the commit that carried it.
     pub(crate) fn apply_visibility(&self, visibility: Visibility) -> VisibilityCommit {
         let seq = self.mailbox.update(|s| s.request_visibility(visibility));
-        let mailbox = self.mailbox.clone();
+        let mailbox = Arc::clone(&self.mailbox);
         VisibilityCommit::issued(
             visibility,
             Ack::deferred(Box::new(move || {
-                let acked = mailbox.wait(
-                    |s| s.acked.as_ref().is_some_and(|(n, _)| *n >= seq) || s.shutdown,
-                    |s| s.acked.take().map(|(_, acked)| acked),
-                );
+                // The requester is a thread outside any runtime, so its wait
+                // runs on a runtime of its own for as long as it blocks.
+                let waiter = match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(waiter) => waiter,
+                    Err(err) => {
+                        tracing::error!(error = %err, "wayland layer actor: ack runtime failed");
+                        return;
+                    }
+                };
+                let acked = {
+                    let mut state =
+                        waiter.block_on(mailbox.wait(|s| {
+                            s.acked.as_ref().is_some_and(|(n, _)| *n >= seq) || s.shutdown
+                        }));
+                    state.acked.take().map(|(_, acked)| acked)
+                };
                 if let Some(acked) = acked {
                     acked.wait();
                 }
@@ -451,10 +535,22 @@ fn run(
     backend: LayerBackend,
     deps: LayerDeps,
     layer: LayerSurface,
-    mailbox: Mailbox<LayerState>,
+    mailbox: Arc<LayerMailbox>,
     gpu_failed: Arc<AtomicBool>,
     initial: Visibility,
 ) {
+    // The worker blocks in presents, so it keeps this thread; its waits run on
+    // a runtime of its own, with the timer a held frame's deadline needs.
+    let waiter = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(waiter) => waiter,
+        Err(err) => {
+            tracing::error!(error = %err, "wayland layer actor: worker runtime failed");
+            return;
+        }
+    };
     let LayerDeps {
         rt,
         qh,
@@ -499,10 +595,13 @@ fn run(
                 s.shutdown,
             )
         };
-        let taken = match retry.due() {
-            Some(at) => mailbox.wait_until(at, ready, take),
-            None => Some(mailbox.wait(ready, take)),
-        };
+        let taken = waiter.block_on(async {
+            let state = match retry.due() {
+                Some(at) => mailbox.wait_until(at, ready).await,
+                None => Some(mailbox.wait(ready).await),
+            };
+            state.map(|mut state| take(&mut state))
+        });
         // Nothing arrived before the held frame came due: present it against
         // the viewport it would have used.
         let (pending, viewport, requested, viewport_dirty, shutdown) =

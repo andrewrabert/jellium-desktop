@@ -362,15 +362,24 @@ static ENUMERATED: std::sync::OnceLock<Enumerated> = std::sync::OnceLock::new();
 fn enumerated() -> &'static Enumerated {
     ENUMERATED.get_or_init(|| {
         let instance = build_instance();
-        let adapters = pollster::block_on(instance.enumerate_adapters(native_backends()))
-            .into_iter()
-            .filter(|a| {
-                !matches!(
-                    a.get_info().device_type,
-                    wgpu::DeviceType::Cpu | wgpu::DeviceType::Other
-                )
-            })
-            .collect();
+        // Callers are init threads that may block, never a runtime worker.
+        // Without a runtime to wait on there is nothing to enumerate with:
+        // that reads as no adapters.
+        let adapters = match tokio::runtime::Builder::new_current_thread().build() {
+            Ok(rt) => rt.block_on(instance.enumerate_adapters(native_backends())),
+            Err(e) => {
+                tracing::error!("gpu_paint: adapter enumeration runtime failed: {e}");
+                Vec::new()
+            }
+        }
+        .into_iter()
+        .filter(|a| {
+            !matches!(
+                a.get_info().device_type,
+                wgpu::DeviceType::Cpu | wgpu::DeviceType::Other
+            )
+        })
+        .collect();
         Enumerated { instance, adapters }
     })
 }

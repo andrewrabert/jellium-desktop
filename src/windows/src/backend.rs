@@ -220,9 +220,10 @@ impl Platform for WindowsPlatform {
     fn init(
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
+        rt: &tokio::runtime::Handle,
         mpv: *mut c_void,
     ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        win_init(mpv)
+        win_init(rt, mpv)
     }
 
     fn cleanup(
@@ -428,8 +429,8 @@ impl Platform for WindowsPlatform {
         let _ = std::process::Command::new("explorer").arg(native).spawn();
     }
 
-    fn install_shutdown_handler(&self, on_shutdown: fn()) {
-        crate::process::install_shutdown(on_shutdown);
+    fn install_shutdown_handler(&self, rt: &tokio::runtime::Handle, on_shutdown: fn()) {
+        crate::process::install_shutdown(rt, on_shutdown);
     }
 }
 

@@ -54,8 +54,6 @@ struct ReadyBoot {
 
 #[derive(Debug, thiserror::Error)]
 enum BootError {
-    #[error("startup shutdown-wake thread: {0}")]
-    Wake(#[from] std::io::Error),
     #[error("startup canceled by a shutdown request")]
     Canceled,
     #[error("mpv terminated before its window became ready")]
@@ -295,9 +293,12 @@ fn init_mpv_handle(opts: MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
 }
 
 /// Returns the completed boot state or the reason startup stopped.
-fn wait_for_vo_window(mut boot: BackgroundCapture) -> Result<ReadyBoot, BootError> {
+fn wait_for_vo_window(
+    rt: &tokio::runtime::Handle,
+    mut boot: BackgroundCapture,
+) -> Result<ReadyBoot, BootError> {
     use std::ops::ControlFlow::{Break, Continue};
-    let _shutdown_wake = crate::manager::BootShutdownWake::start()?;
+    let _shutdown_wake = crate::manager::BootShutdownWake::start(rt);
     tracing::info!(target: "Main", "Waiting for mpv window...");
     let started = std::time::Instant::now();
     let mut outcome = Err(BootError::MpvTerminated);
@@ -441,7 +442,7 @@ impl Drop for StoppedPlayback {
     }
 }
 
-fn initialize_playback_coordination() -> PlaybackCoordination {
+fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoordination {
     jfn_playback::idle_inhibit_sink::jfn_playback_set_idle_inhibit_handler(Some(h_idle_inhibit));
     jfn_playback::theme_color_sink::jfn_playback_set_theme_video_mode_handler(Some(
         h_theme_video_mode,
@@ -460,7 +461,7 @@ fn initialize_playback_coordination() -> PlaybackCoordination {
     });
 
     // The coordinator reconciles immediately, so install every sink first.
-    jfn_playback::ffi::jfn_playback_init();
+    jfn_playback::ffi::jfn_playback_init(rt);
     PlaybackCoordination { stopped: false }
 }
 
@@ -681,9 +682,10 @@ impl StartupResources<PreparedNative> {
 impl StartupResources<MpvNative> {
     fn initialize(
         mut self,
+        rt: &tokio::runtime::Handle,
     ) -> Result<StartupResources<InitializedNative>, jfn_platform_abi::PlatformInitError> {
         let MpvNative { prepared, mpv } = self.native.take();
-        match prepared.initialize(mpv.raw().cast()) {
+        match prepared.initialize(rt, mpv.raw().cast()) {
             Ok(platform) => Ok(StartupResources {
                 services: self.services,
                 native: NativeOwner(Some(InitializedNative { platform, mpv })),
@@ -792,7 +794,7 @@ impl RunningRuntime {
         Ok(())
     }
 
-    fn run(mut self, instance: &Instance) -> c_int {
+    fn run(mut self, rt: &tokio::runtime::Handle, instance: &Instance) -> c_int {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
@@ -804,7 +806,7 @@ impl RunningRuntime {
             // through the normal main-loop path instead of abandoning them.
             jfn_playback::jfn_shutdown_initiate();
         }
-        plat().run_main_loop();
+        plat().run_main_loop(rt);
         if let Err(e) = crate::window_geometry::controller().persist() {
             tracing::error!(target: "Main", "window geometry not persisted: {e}; the saved geometry stands");
         }
@@ -1006,20 +1008,23 @@ pub fn jfn_app_main() -> c_int {
 
     let _ = crate::window_geometry::controller();
 
+    // The process's one shared runtime: its handle reaches every component
+    // through signatures. The main thread is never one of its workers.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::error!(target: "Main", "tokio runtime: {e}");
+            return EXIT_FAILURE;
+        }
+    };
+
     crate::manager::prepare_shutdown();
-    plat().install_shutdown_handler(jfn_playback::jfn_shutdown_initiate);
+    plat().install_shutdown_handler(runtime.handle(), jfn_playback::jfn_shutdown_initiate);
 
     let instance = match Instance::for_config_dir(&jfn_paths::config_dir()) {
         Ok(instance) => instance,
         Err(e) => {
             tracing::error!(target: "Main", "establishing instance identity: {e}");
-            return EXIT_FAILURE;
-        }
-    };
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            tracing::error!(target: "Main", "tokio runtime: {e}");
             return EXIT_FAILURE;
         }
     };
@@ -1029,7 +1034,9 @@ pub fn jfn_app_main() -> c_int {
         &instance,
         jfn_instance_ipc::jfn::handle,
     )) {
-        Start::Started(_listener) => run_app(&instance, opts, cef_runtime, metadata),
+        Start::Started(_listener) => {
+            run_app(runtime.handle(), &instance, opts, cef_runtime, metadata)
+        }
         Start::AlreadyRunning => runtime.block_on(notify_running(&instance)),
         Start::Failed(e) => {
             tracing::error!(target: "Main", "could not start instance IPC: {e}");
@@ -1054,6 +1061,7 @@ async fn notify_running(instance: &Instance) -> c_int {
 }
 
 fn run_app(
+    rt: &tokio::runtime::Handle,
     instance: &Instance,
     opts: StartupOptions,
     runtime: BrowserCef,
@@ -1153,7 +1161,7 @@ fn run_app(
     // Platform init precedes both the shell overlay and `CefInitialize`: the
     // overlay's surface needs the backend's compositor devices, and the
     // connect screen must be on screen while CEF is still starting.
-    let mut resources = match resources.initialize() {
+    let mut resources = match resources.initialize(rt) {
         Ok(resources) => resources,
         Err(error) => {
             tracing::error!(target: "Main", "{error}");
@@ -1165,7 +1173,7 @@ fn run_app(
     jfn_platform_abi::set_about_handler(crate::shell::shell_open_about);
     jfn_platform_abi::set_client_settings_handler(crate::shell::shell_open_client_settings);
     let shell_readiness =
-        match crate::shell::shell_start(platform, metadata, crate::app_menu::shell_actions()) {
+        match crate::shell::shell_start(platform, rt, metadata, crate::app_menu::shell_actions()) {
             Ok((shell, readiness)) => {
                 resources.services.shell = Some(shell);
                 Some(readiness)
@@ -1201,7 +1209,7 @@ fn run_app(
     } else {
         Some(runtime)
     };
-    let boot = match wait_for_vo_window(boot) {
+    let boot = match wait_for_vo_window(rt, boot) {
         Ok(boot) => boot,
         Err(error) => {
             let code = error.exit_code();
@@ -1214,7 +1222,7 @@ fn run_app(
         }
     };
     if let Some(readiness) = shell_readiness {
-        match readiness.wait(platform, std::time::Duration::from_secs(5)) {
+        match readiness.wait(platform, rt, std::time::Duration::from_secs(5)) {
             Ok(()) => tracing::debug!(target: "Main", "shell renderer ready"),
             Err(error) => {
                 // Product policy: failure of the connect/settings UI is fatal.
@@ -1224,7 +1232,7 @@ fn run_app(
         }
     }
     log_mpv_versions();
-    run_with_cef(boot, deferred, resources, &opts, instance)
+    run_with_cef(rt, boot, deferred, resources, &opts, instance)
 }
 
 // =====================================================================
@@ -1394,6 +1402,7 @@ extern "C" fn h_theme_set_mpv_bg(hex: *const c_char) {
 
 /// Owns the run_with_cef body — invoked once by `jfn_app_main`.
 fn run_with_cef(
+    rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
     deferred: Option<BrowserCef>,
     mut resources: StartupResources<InitializedNative>,
@@ -1420,7 +1429,7 @@ fn run_with_cef(
         tracing::error!(target: "Main", "[FLOW] mpv size reconcile: {e}");
         return EXIT_FAILURE;
     }
-    resources.services.playback = Some(initialize_playback_coordination());
+    resources.services.playback = Some(initialize_playback_coordination(rt));
     // Mode posts made before the coordinator existed were dropped, and no
     // wakeup replays them.
     if let Err(e) = jfn_playback::ingest_driver::jfn_playback_reconcile_window_mode() {
@@ -1447,7 +1456,7 @@ fn run_with_cef(
         manager_thread,
         _overlay: overlay,
     }
-    .run(instance)
+    .run(rt, instance)
 }
 
 #[cfg(test)]
@@ -1465,10 +1474,6 @@ mod lifecycle_tests {
         ));
         assert_eq!(BootError::MpvTerminated.exit_code(), EXIT_FAILURE);
         assert_eq!(BootError::Canceled.exit_code(), EXIT_SUCCESS);
-        assert_eq!(
-            BootError::Wake(std::io::Error::other("injected wake failure")).exit_code(),
-            EXIT_FAILURE
-        );
     }
     #[test]
     fn native_owner_cleanup_runs_exactly_once_after_explicit_teardown() {

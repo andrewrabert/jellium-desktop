@@ -33,7 +33,7 @@ impl Inner {
         let logical = size.extent.logical();
         self.width.store(logical.w, Ordering::Release);
         self.height.store(logical.h, Ordering::Release);
-        self.scale.store(Some(size.extent.scale()));
+        *self.scale.lock() = Some(size.extent.scale());
 
         // Wayland viewport must update on every configure (not debounced) or
         // src/dst go stale.
@@ -80,7 +80,7 @@ impl Inner {
     }
 
     pub(super) fn apply_set_refresh(&self, target: FrameRate) {
-        self.frame_rate.store(Some(target));
+        *self.frame_rate.lock() = Some(target);
         if !self.paint_scheduler.refresh_rate_changed(target) {
             self.set_frame_rate(target);
         }

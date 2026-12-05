@@ -9,16 +9,17 @@ name = "jfn_playback"
 crate-type = ["rlib"]
 
 [dependencies]
-crossbeam-channel.workspace = true
-crossbeam-utils.workspace = true
 parking_lot.workspace = true
 jfn-mpv = { path = "../mpv" }
 jfn-platform-abi = { path = "../platform_abi" }
-jfn-wake-event = { path = "../wake_event" }
 jfn-js-json = { path = "../js_json" }
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

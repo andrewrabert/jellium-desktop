@@ -18,11 +18,12 @@
 //! enqueue a [`GeometryCommand`]; the geometry thread is the sole consumer.
 
 use std::ffi::c_int;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use slotmap::{Key, KeyData, SlotMap, new_key_type};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, Gcontext, StackMode, Window,
 };
@@ -217,36 +218,31 @@ pub(crate) enum GeometryCommand {
     SetExternal { id: SurfaceId },
 }
 
-static QUEUE: OnceLock<Sender<GeometryCommand>> = OnceLock::new();
-static QUEUE_RX: OnceLock<Receiver<GeometryCommand>> = OnceLock::new();
+static QUEUE: OnceLock<UnboundedSender<GeometryCommand>> = OnceLock::new();
+/// Held here, not by the geometry loop, so a command sent after that loop has
+/// ended is still accepted; only the geometry thread locks it.
+static QUEUE_RX: OnceLock<Mutex<UnboundedReceiver<GeometryCommand>>> = OnceLock::new();
 
-/// Serializes ticket minting against the geometry thread's drain so that every
-/// command counted by a drain's mark was already sent when the drain ran.
 struct Fence {
-    seq: Mutex<Seq>,
-    applied: Condvar,
+    /// Tickets minted so far. The lock serializes ticket minting against the
+    /// geometry thread's drain so that every command counted by a drain's mark
+    /// was already sent when the drain ran.
+    next: Mutex<u64>,
+    /// Highest ticket the geometry thread has applied and round-tripped; it
+    /// only ever grows.
+    applied: watch::Sender<u64>,
 }
 
-struct Seq {
-    /// Tickets minted so far.
-    next: u64,
-    /// Highest ticket the geometry thread has applied and round-tripped.
-    applied: u64,
-}
-
-static FENCE: Fence = Fence {
-    seq: Mutex::new(Seq {
-        next: 0,
-        applied: 0,
-    }),
-    applied: Condvar::new(),
-};
+static FENCE: LazyLock<Fence> = LazyLock::new(|| Fence {
+    next: Mutex::new(0),
+    applied: watch::channel(0).0,
+});
 
 /// Install the command channel. Called once as the geometry thread starts.
 pub(crate) fn install_command_channel() {
-    let (tx, rx) = unbounded();
+    let (tx, rx) = unbounded_channel();
     let _ = QUEUE.set(tx);
-    let _ = QUEUE_RX.set(rx);
+    let _ = QUEUE_RX.set(Mutex::new(rx));
 }
 
 /// Enqueue a command and wake the geometry thread, returning the ticket
@@ -255,12 +251,12 @@ pub(crate) fn install_command_channel() {
 pub(crate) fn enqueue(cmd: GeometryCommand) -> Option<u64> {
     let tx = QUEUE.get()?;
     let ticket = {
-        let mut seq = FENCE.seq.lock();
-        seq.next += 1;
+        let mut next = FENCE.next.lock();
+        *next += 1;
         if tx.send(cmd).is_err() {
             return None;
         }
-        seq.next
+        *next
     };
     crate::geometry::request_resync();
     Some(ticket)
@@ -272,29 +268,45 @@ pub(crate) fn drain_commands() -> (Vec<GeometryCommand>, u64) {
     let Some(rx) = QUEUE_RX.get() else {
         return (Vec::new(), 0);
     };
-    let seq = FENCE.seq.lock();
-    let mark = seq.next;
-    let cmds: Vec<GeometryCommand> = rx.try_iter().collect();
-    drop(seq);
+    let next = FENCE.next.lock();
+    let mark = *next;
+    let mut rx = rx.lock();
+    let cmds: Vec<GeometryCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    drop(rx);
+    drop(next);
     (cmds, mark)
 }
 
 /// Announce that every ticket up to `mark` has been applied and round-tripped.
 /// Called only by the geometry thread.
 pub(crate) fn publish_applied(mark: u64) {
-    let mut seq = FENCE.seq.lock();
-    if mark > seq.applied {
-        seq.applied = mark;
-        FENCE.applied.notify_all();
-    }
+    FENCE.applied.send_if_modified(|applied| {
+        if mark > *applied {
+            *applied = mark;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Block until the geometry thread has applied `ticket`.
+///
+/// The caller is a thread outside every runtime, so the wait runs on a
+/// runtime of its own. The receiver reads the mark current at the time it
+/// asks, so a mark published before or during the subscription is never
+/// missed.
 pub(crate) fn wait_applied(ticket: u64) {
-    let mut seq = FENCE.seq.lock();
-    while seq.applied < ticket {
-        FENCE.applied.wait(&mut seq);
-    }
+    let mut applied = FENCE.applied.subscribe();
+    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(target: "x11", "geometry fence: no runtime to wait on: {e}");
+            return;
+        }
+    };
+    // An error means the sender is gone, which the static rules out.
+    let _ = runtime.block_on(applied.wait_for(|mark| *mark >= ticket));
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@
 //!
 //! libmpv's event queue must be drained from somewhere; the standard pattern
 //! is a dedicated thread blocked in `mpv_wait_event`. This module wraps that
-//! loop so callers see a typed [`Receiver<Event>`] instead of raw FFI.
+//! loop so callers see a typed [`UnboundedReceiver<Event>`] instead of raw FFI.
+//! The thread is the interop layer between mpv's event queue and tokio: it
+//! owns the blocking wait, and everything downstream sees a tokio channel.
 //!
 //! The loop exits when:
 //! - libmpv delivers `MPV_EVENT_SHUTDOWN` (forwarded to the consumer first), or
@@ -12,10 +14,10 @@
 
 use crate::event::Event;
 use crate::handle::Handle;
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 pub struct EventLoop {
     handle: Arc<Handle>,
@@ -24,11 +26,12 @@ pub struct EventLoop {
 }
 
 impl EventLoop {
-    /// Spawn the drain thread. Returns the loop owner and a [`Receiver`]
-    /// for typed events. The wakeup callback on `handle` is left untouched —
-    /// `mpv_wait_event(-1)` blocks until libmpv has something to deliver.
-    pub fn spawn(handle: Arc<Handle>) -> std::io::Result<(Self, Receiver<Event>)> {
-        let (tx, rx) = unbounded();
+    /// Spawn the drain thread. Returns the loop owner and an
+    /// [`UnboundedReceiver`] for typed events. The wakeup callback on
+    /// `handle` is left untouched — `mpv_wait_event(-1)` blocks until libmpv
+    /// has something to deliver.
+    pub fn spawn(handle: Arc<Handle>) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
+        let (tx, rx) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let handle = Arc::clone(&handle);
@@ -67,7 +70,7 @@ impl Drop for EventLoop {
     }
 }
 
-fn drain(handle: Arc<Handle>, stop: Arc<AtomicBool>, tx: Sender<Event>) {
+fn drain(handle: Arc<Handle>, stop: Arc<AtomicBool>, tx: UnboundedSender<Event>) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;

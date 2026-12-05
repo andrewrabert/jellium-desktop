@@ -1,7 +1,9 @@
 use cef::rc::Rc;
 use cef::{ImplTask, Task, WrapTask, wrap_task};
-use crossbeam_channel::Sender;
+use parking_lot::Mutex;
+use std::convert::Infallible;
 use std::sync::Arc;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::Inner;
 use crate::frame_rate::FrameRate;
@@ -72,61 +74,60 @@ pub(super) fn post_paste_js(inner: Arc<Inner>, text: String) -> Result<(), UiTas
         .unwrap_or(Ok(()))
 }
 
+/// The reply slot of the one close task: sent from TID_UI, never blocking.
+type CloseDelivered = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
 wrap_task! {
     struct CloseTask {
         inner: Arc<Inner>,
-        delivered: Sender<()>,
+        delivered: CloseDelivered,
     }
     impl Task {
         fn execute(&self) {
             let _ = self.inner.surface().set_visibility(jfn_platform_abi::Visibility::Hidden);
             self.inner.menu_reset();
             self.inner.close_browser_force();
-            let _ = self.delivered.send(());
+            if let Some(delivered) = self.delivered.lock().take() {
+                let _ = delivered.send(());
+            }
         }
     }
 }
 
 /// Posts the one browser-close task onto TID_UI. A rejected post returns before
-/// ownership transfer, a canceled accepted task is reported by channel
-/// disconnection, and a delivered task waits for the client's RAII owner
-/// channel to disconnect after `OnBeforeClose`.
+/// ownership transfer, a canceled accepted task is reported by its dropped
+/// reply sender, and a delivered task waits for the client's RAII owner
+/// channel to close after `OnBeforeClose`.
 pub(crate) fn post_close_and_wait(
     inner: Arc<Inner>,
     deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
     let owner_disconnected = inner.owner_disconnection();
-    let (delivered, delivery) = crossbeam_channel::bounded(1);
-    let mut task = CloseTask::new(inner, delivered);
+    let session = Arc::clone(&inner.session);
+    let (delivered, delivery) = oneshot::channel();
+    let mut task = CloseTask::new(inner, Arc::new(Mutex::new(Some(delivered))));
     let accepted = crate::ui_task::post_ui(&mut task).is_ok();
     drop(task);
     if !accepted {
         return Err(CloseDeliveryError::PostRejected);
     }
-    wait_for_close(delivery, owner_disconnected, deadline)
+    wait_for_close(&session, delivery, owner_disconnected, deadline)
 }
 
 fn wait_for_close(
-    delivery: crossbeam_channel::Receiver<()>,
-    owner_disconnected: crossbeam_channel::Receiver<std::convert::Infallible>,
+    session: &crate::runtime::Session,
+    delivery: oneshot::Receiver<()>,
+    owner_disconnected: UnboundedSender<Infallible>,
     deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
-    delivery
-        .recv_deadline(deadline)
-        .map_err(|error| match error {
-            crossbeam_channel::RecvTimeoutError::Timeout => {
-                CloseDeliveryError::Timeout("close delivery")
-            }
-            crossbeam_channel::RecvTimeoutError::Disconnected => CloseDeliveryError::TaskCanceled,
-        })?;
-    match owner_disconnected.recv_deadline(deadline) {
-        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
-        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-            return Err(CloseDeliveryError::Timeout("browser owner release"));
-        }
-        Ok(never) => match never {},
+    match session.wait_until(deadline, delivery) {
+        None => return Err(CloseDeliveryError::Timeout("close delivery")),
+        Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
+        Some(Ok(())) => {}
     }
-    Ok(())
+    session
+        .wait_until(deadline, owner_disconnected.closed())
+        .ok_or(CloseDeliveryError::Timeout("browser owner release"))
 }
 
 wrap_task! {
@@ -153,46 +154,58 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    fn session() -> crate::runtime::Session {
+        crate::runtime::Session::new().unwrap()
+    }
+
+    fn owner() -> (
+        UnboundedSender<Infallible>,
+        tokio::sync::mpsc::UnboundedReceiver<Infallible>,
+    ) {
+        tokio::sync::mpsc::unbounded_channel()
+    }
+
     #[test]
     fn accepted_close_reports_delivery_timeout() {
-        let (_sender, delivery) = crossbeam_channel::bounded(1);
-        let (_owner, disconnected) = crossbeam_channel::unbounded();
+        let (_sender, delivery) = oneshot::channel();
+        let (disconnected, _owner) = owner();
         assert_eq!(
-            wait_for_close(delivery, disconnected, Instant::now()),
+            wait_for_close(&session(), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::Timeout("close delivery"))
         );
     }
 
     #[test]
     fn canceled_close_does_not_confirm_drain() {
-        let (sender, delivery) = crossbeam_channel::bounded(1);
+        let (sender, delivery) = oneshot::channel();
         drop(sender);
-        let (_owner, disconnected) = crossbeam_channel::unbounded();
+        let (disconnected, _owner) = owner();
         assert_eq!(
-            wait_for_close(delivery, disconnected, Instant::now()),
+            wait_for_close(&session(), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::TaskCanceled)
         );
     }
 
     #[test]
     fn delivered_close_reports_owner_timeout() {
-        let (sender, delivery) = crossbeam_channel::bounded(1);
+        let (sender, delivery) = oneshot::channel();
         assert!(sender.send(()).is_ok());
-        let (_owner, disconnected) = crossbeam_channel::unbounded();
+        let (disconnected, _owner) = owner();
         assert_eq!(
-            wait_for_close(delivery, disconnected, Instant::now()),
+            wait_for_close(&session(), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::Timeout("browser owner release"))
         );
     }
 
     #[test]
     fn delivered_close_requires_owner_release() {
-        let (sender, delivery) = crossbeam_channel::bounded(1);
+        let (sender, delivery) = oneshot::channel();
         assert!(sender.send(()).is_ok());
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let (disconnected, owner) = owner();
         drop(owner);
         assert_eq!(
             wait_for_close(
+                &session(),
                 delivery,
                 disconnected,
                 Instant::now() + Duration::from_secs(1)

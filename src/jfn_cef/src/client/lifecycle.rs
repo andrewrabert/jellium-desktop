@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn session_rollback_revokes_browser_creation_without_global_shutdown() {
-        let session = crate::runtime::Session::new();
+        let session = crate::runtime::Session::new().unwrap();
         assert!(session.register_overlay());
         assert_eq!(session.dispatch(|| "create"), Some("create"));
         session.revoke();

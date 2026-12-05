@@ -51,7 +51,7 @@ fn probe() -> DecorationGlobals {
 /// blocks indefinitely if the compositor stalls, and this runs inline during
 /// startup.
 pub(crate) fn probe_bounded(timeout: Duration) -> DecorationGlobals {
-    let (tx, rx) = crossbeam_channel::bounded::<DecorationGlobals>(1);
+    let (tx, rx) = tokio::sync::oneshot::channel::<DecorationGlobals>();
     let spawned = std::thread::Builder::new()
         .name("wl-deco-probe".into())
         .spawn(move || {
@@ -61,5 +61,16 @@ pub(crate) fn probe_bounded(timeout: Duration) -> DecorationGlobals {
     if !spawned {
         return DecorationGlobals::default();
     }
-    rx.recv_timeout(timeout).unwrap_or_default()
+    // The caller is a plain thread, so the bounded wait runs on a runtime of
+    // its own; one that cannot be built reads as a probe that never answered.
+    let Ok(waiter) = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    else {
+        return DecorationGlobals::default();
+    };
+    match waiter.block_on(async { tokio::time::timeout(timeout, rx).await }) {
+        Ok(Ok(globals)) => globals,
+        Ok(Err(_)) | Err(_) => DecorationGlobals::default(),
+    }
 }

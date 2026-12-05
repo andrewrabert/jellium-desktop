@@ -16,7 +16,12 @@ struct Backend {
 }
 
 impl Platform for Backend {
-    fn init(&self, _access: &LifecycleAccess, _mpv: *mut c_void) -> Result<(), PlatformInitError> {
+    fn init(
+        &self,
+        _access: &LifecycleAccess,
+        _rt: &tokio::runtime::Handle,
+        _mpv: *mut c_void,
+    ) -> Result<(), PlatformInitError> {
         self.events.lock().push("acquired host");
         match self.outcome {
             Outcome::Success | Outcome::DetachFailure => Ok(()),
@@ -182,12 +187,23 @@ fn prepared(outcome: Outcome) -> (&'static Backend, PreparedPlatform) {
     )
 }
 
+fn shared_runtime() -> tokio::runtime::Runtime {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => panic!("test runtime: {error}"),
+    }
+}
+
 #[test]
 fn partial_acquisition_failure_and_panic_preserve_ordered_rollback() {
     let _serial = TEST_PLATFORM.lock();
+    let rt = shared_runtime();
     for outcome in [Outcome::Failure, Outcome::Panic] {
         let (backend, prepared) = prepared(outcome);
-        let (error, prepared) = match prepared.initialize(std::ptr::null_mut()) {
+        let (error, prepared) = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
             Ok(_) => panic!("fault injection unexpectedly succeeded"),
             Err(failure) => failure,
         };
@@ -220,7 +236,8 @@ fn partial_acquisition_failure_and_panic_preserve_ordered_rollback() {
 fn busy_cleanup_returns_backend_and_window_owner_for_retry() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
-    let runtime = match prepared.initialize(std::ptr::null_mut()) {
+    let rt = shared_runtime();
+    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
@@ -280,12 +297,13 @@ fn busy_cleanup_returns_backend_and_window_owner_for_retry() {
 fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
-    let runtime = match prepared.initialize(std::ptr::null_mut()) {
+    let rt = shared_runtime();
+    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
-    let (entered, started) = std::sync::mpsc::sync_channel(1);
-    let callback = std::thread::spawn(move || {
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let callback = rt.spawn_blocking(move || {
         let lease = match try_lease() {
             Some(lease) => lease,
             None => panic!("callback cannot acquire initialized platform"),
@@ -304,11 +322,13 @@ fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
         backend.events.lock().push("callback finished");
         drop(lease);
     });
-    assert!(
-        started
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .is_ok()
-    );
+    assert!(matches!(
+        // The timer is created inside the runtime context, which `timeout` needs.
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(1), started).await
+        }),
+        Ok(Ok(()))
+    ));
     assert!(
         runtime
             .cleanup(|| {
@@ -317,7 +337,7 @@ fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
             })
             .is_ok()
     );
-    assert!(callback.join().is_ok());
+    assert!(rt.block_on(callback).is_ok());
     assert_eq!(
         *backend.events.lock(),
         [
@@ -334,7 +354,8 @@ fn cleanup_retires_admission_and_waits_for_an_inflight_callback() {
 fn failed_window_termination_retains_host_and_retry_skips_backend_detachment() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::Success);
-    let runtime = match prepared.initialize(std::ptr::null_mut()) {
+    let rt = shared_runtime();
+    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };
@@ -377,7 +398,8 @@ fn failed_window_termination_retains_host_and_retry_skips_backend_detachment() {
 fn failed_backend_detachment_still_terminates_and_releases_the_host() {
     let _serial = TEST_PLATFORM.lock();
     let (backend, prepared) = prepared(Outcome::DetachFailure);
-    let runtime = match prepared.initialize(std::ptr::null_mut()) {
+    let rt = shared_runtime();
+    let runtime = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
         Ok(runtime) => runtime,
         Err(_) => panic!("successful backend initialization failed"),
     };

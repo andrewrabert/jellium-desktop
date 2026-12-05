@@ -33,6 +33,7 @@ objc2-quartz-core.workspace = true
 jfn-platform-abi = { path = "../platform_abi" }
 parking_lot.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 
 [lints]

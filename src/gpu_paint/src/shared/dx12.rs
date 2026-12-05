@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::SharedTexture;
-use crate::error::SurfaceLost;
+use crate::error::{Kind, SurfaceLost};
 use crate::shared::{ImportFailed, Imported, Opened};
 
 /// An adapter LUID, packed into one integer so it compares by value.
@@ -40,12 +40,23 @@ const fn pack_luid(luid: LUID) -> ProducerId {
 /// D3D12 can always open a shared handle; whether the *frame* opens is a
 /// per-import question and whether this is CEF's adapter is the caller's.
 pub(crate) fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
-    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor(adapter)))?;
+    let rt = device_request_runtime()?;
+    let (device, queue) = rt.block_on(adapter.request_device(&device_descriptor(adapter)))?;
     Ok(Opened {
         device,
         queue,
         import_capable: true,
     })
+}
+
+/// The caller is an init thread that may block, never a runtime worker.
+fn device_request_runtime() -> Result<tokio::runtime::Runtime, SurfaceLost> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| {
+            tracing::error!("gpu_paint: device request runtime failed: {e}");
+            Kind::NoAdapter.into()
+        })
 }
 
 fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {

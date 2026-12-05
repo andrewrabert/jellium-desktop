@@ -26,7 +26,6 @@ iced_runtime.workspace = true
 iced_widget.workspace = true
 iced_wgpu.workspace = true
 jfn-input = { path = "../input" }
-jfn-mailbox = { path = "../mailbox" }
 wgpu.workspace = true
 keycode = "1"
 tracing.workspace = true
@@ -45,8 +44,7 @@ jfn-mpv = { path = "../mpv" }
 jfn-paths = { path = "../paths" }
 jfn-playback = { path = "../playback" }
 jfn-instance-ipc = { path = "../instance_ipc" }
-jfn-wake-event = { path = "../wake_event" }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 thiserror.workspace = true
 
 

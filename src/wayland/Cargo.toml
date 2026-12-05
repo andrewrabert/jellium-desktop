@@ -21,14 +21,9 @@ parking_lot.workspace = true
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-linux-util = { path = "../linux_util" }
-jfn-mailbox = { path = "../mailbox" }
 jfn-platform-abi = { path = "../platform_abi" }
 jfn-playback = { path = "../playback" }
-jfn-wake-event = { path = "../wake_event" }
-calloop.workspace = true
-calloop-wayland-source.workspace = true
 cef.workspace = true
-crossbeam-channel.workspace = true
 error_reporter = "1.0.0"
 libloading = "0.9"
 nix.workspace = true
@@ -37,6 +32,7 @@ tracing.workspace = true
 tempfile.workspace = true
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["xkbcommon"] }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

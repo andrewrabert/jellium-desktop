@@ -4,7 +4,6 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use jfn_mailbox::Mailbox;
 use jfn_platform_abi::{
     ExtentError, Generation, LogicalSize, MENU_DISMISSED, MenuClose, MenuHandle, MenuHost,
     MenuItem, MenuMetrics, MenuOpenError, MenuPaint, MenuPlacement, MenuRequest, MenuSelection,
@@ -12,6 +11,7 @@ use jfn_platform_abi::{
     WindowPoint, menu_has_selectable, menu_initial_row,
 };
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::menu::interaction_fsm::{self, MenuEffect, MenuEvent, MenuState as FsmState};
 use crate::menu::render::{self, Fonts, Layout, blit_bgra};
@@ -54,11 +54,19 @@ pub struct SoftwareMenu {
 impl SoftwareMenu {
     pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
         let emitter = Emitter::new(surface);
+        // Shaping and painting block, so they keep their own thread; its one
+        // wait, for the next job, runs on a runtime private to that thread.
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|source| MenuSpawnError::Thread {
+                thread: "menu render",
+                source,
+            })?;
         let thread = {
             let emitter = Arc::clone(&emitter);
             std::thread::Builder::new()
                 .name("jfn-menu".into())
-                .spawn(move || run(&emitter))
+                .spawn(move || run(&emitter, &waiter))
                 .map_err(|source| MenuSpawnError::Thread {
                     thread: "menu render",
                     source,
@@ -238,9 +246,7 @@ impl SoftwareMenu {
 
     #[cfg(test)]
     fn is_engaged(&self) -> bool {
-        self.emitter
-            .mailbox
-            .peek(|s| !matches!(s.session, Session::Idle))
+        !matches!(self.emitter.state.lock().session, Session::Idle)
     }
 }
 
@@ -278,36 +284,64 @@ impl MenuHost for SoftwareMenu {
 /// under the state lock and drained in FIFO order by one leader at a time.
 struct Emitter {
     surface: Arc<dyn PopupSurface>,
-    mailbox: Mailbox<MenuState>,
+    state: Mutex<MenuState>,
+    /// Wakes the render thread after every [`Emitter::update`].
+    wake: Notify,
 }
 
 impl Emitter {
     fn new(surface: Arc<dyn PopupSurface>) -> Arc<Emitter> {
         Arc::new(Emitter {
             surface,
-            mailbox: Mailbox::new(MenuState::default()),
+            state: Mutex::new(MenuState::default()),
+            wake: Notify::new(),
         })
     }
 
-    /// Runs `f` under the state lock, then flushes what it queued.
+    /// Runs `f` under the state lock, wakes the render thread, then flushes
+    /// what `f` queued.
     fn update(&self, f: impl FnOnce(&mut MenuState) -> Option<Resolve>) {
-        let resolve = self.mailbox.update(f);
+        let resolve = {
+            let mut state = self.state.lock();
+            f(&mut state)
+        };
+        self.wake.notify_waiters();
         self.flush(resolve);
+    }
+
+    /// Waits until a render job is queued or shutdown is asked for, then takes
+    /// the job under the same lock that saw it.
+    async fn next_job(&self) -> (Option<Job>, bool) {
+        loop {
+            // Registered before the state is read, so an update landing
+            // between the read and the await still wakes this wait.
+            let mut notified = std::pin::pin!(self.wake.notified());
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if state.job.is_some() || state.shutdown {
+                    return (take_job(&mut state), state.shutdown);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// The next queued op; an empty queue ends the drain under the same lock.
+    fn next_op(&self) -> Option<SurfaceOp> {
+        let mut state = self.state.lock();
+        let op = state.pending.pop_front();
+        state.draining = op.is_some();
+        op
     }
 
     /// Drains [`MenuState::pending`] to the surface in issue order, then fires
     /// `resolve` with no lock held. A surface call that re-enters here queues
     /// and returns; the leader emits what it queued.
     fn flush(&self, resolve: Option<Resolve>) {
-        let leader = self
-            .mailbox
-            .update(|s| !std::mem::replace(&mut s.draining, true));
+        let leader = !std::mem::replace(&mut self.state.lock().draining, true);
         if leader {
-            while let Some(op) = self.mailbox.update(|s| {
-                let op = s.pending.pop_front();
-                s.draining = op.is_some();
-                op
-            }) {
+            while let Some(op) = self.next_op() {
                 op.emit(&*self.surface);
             }
         }
@@ -690,13 +724,10 @@ fn scroll_step(dy: i32, row_h: i32) -> i32 {
     (dy as f32 / WHEEL_DETENT * row_h as f32).round() as i32
 }
 
-fn run(emitter: &Emitter) {
+fn run(emitter: &Emitter, waiter: &tokio::runtime::Runtime) {
     let mut fonts = Fonts::new();
     loop {
-        let (job, shutdown) = emitter.mailbox.wait(
-            |s| s.job.is_some() || s.shutdown,
-            |s| (take_job(s), s.shutdown),
-        );
+        let (job, shutdown) = waiter.block_on(emitter.next_job());
         if shutdown {
             return;
         }
@@ -733,7 +764,7 @@ fn run(emitter: &Emitter) {
 #[cfg(test)]
 mod tests {
     use std::sync::OnceLock;
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use jfn_platform_abi::Scale;
 
@@ -819,8 +850,11 @@ mod tests {
         (surface, menu)
     }
 
-    fn request_row(items: Vec<MenuItem>, initial: c_int) -> (MenuRequest, Receiver<c_int>) {
-        let (tx, rx): (Sender<c_int>, Receiver<c_int>) = channel();
+    fn request_row(
+        items: Vec<MenuItem>,
+        initial: c_int,
+    ) -> (MenuRequest, UnboundedReceiver<c_int>) {
+        let (tx, rx) = unbounded_channel::<c_int>();
         let req = MenuRequest {
             items,
             anchor: WindowPoint::from_window(0.0, 0.0),
@@ -834,7 +868,7 @@ mod tests {
         (req, rx)
     }
 
-    fn request(items: Vec<MenuItem>) -> (MenuRequest, Receiver<c_int>) {
+    fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<c_int>) {
         request_row(items, MENU_DISMISSED)
     }
 
@@ -886,16 +920,17 @@ mod tests {
     }
 
     fn deliver_ready(menu: &SoftwareMenu, configured: LogicalSize) {
-        if let Some(generation) = menu.emitter.mailbox.peek(|s| s.session.generation()) {
+        let generation = menu.emitter.state.lock().session.generation();
+        if let Some(generation) = generation {
             menu.on_ready(generation, configured);
         }
     }
 
     fn view_ph_of(menu: &SoftwareMenu) -> Option<c_int> {
-        menu.emitter.mailbox.peek(|s| match &s.session {
+        match &menu.emitter.state.lock().session {
             Session::Created(live) | Session::Shown(live) => Some(live.laid.view_ph),
             Session::Idle | Session::Laying(_) => None,
-        })
+        }
     }
 
     #[test]
@@ -914,7 +949,7 @@ mod tests {
     #[test]
     fn a_menu_whose_size_names_no_extent_closes_without_a_surface() {
         let (surface, menu) = recorded(true);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         deliver_layout_sized(&menu, 1, 1);
         assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
@@ -955,7 +990,7 @@ mod tests {
     #[test]
     fn hide_resolves_the_pending_selection_as_dismissed() {
         let (_surface, menu) = recorded(true);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         let handle = menu.open(req);
         assert!(rx.try_recv().is_err());
         if let Ok(handle) = handle {
@@ -967,9 +1002,9 @@ mod tests {
     #[test]
     fn a_hide_for_a_replaced_menu_leaves_its_successor_open() {
         let (_surface, menu) = recorded(true);
-        let (first, first_rx) = request(vec![selectable_item()]);
+        let (first, mut first_rx) = request(vec![selectable_item()]);
         let stale = menu.open(first);
-        let (second, second_rx) = request(vec![selectable_item()]);
+        let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
         assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
         if let Ok(stale) = stale {
@@ -982,9 +1017,9 @@ mod tests {
     #[test]
     fn a_refused_request_resolves_itself_and_leaves_the_live_menu_open() {
         let (_surface, menu) = recorded(true);
-        let (live, live_rx) = request(vec![selectable_item()]);
+        let (live, mut live_rx) = request(vec![selectable_item()]);
         assert!(menu.open(live).is_ok());
-        let (req, rx) = request(vec![MenuItem {
+        let (req, mut rx) = request(vec![MenuItem {
             id: 0,
             label: String::new(),
             enabled: false,
@@ -999,7 +1034,7 @@ mod tests {
     #[test]
     fn open_without_a_render_thread_resolves_and_leaves_the_state_idle() {
         let (_surface, menu) = recorded(false);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::EngineUnavailable));
         assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
         assert!(!menu.is_engaged());
@@ -1009,7 +1044,7 @@ mod tests {
     fn a_request_under_a_replaced_window_state_is_refused() {
         let (surface, menu) = recorded(true);
         *surface.basis.lock() = WindowBasis::FIXED.next();
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::StaleBasis));
         assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
         assert!(!menu.is_engaged());
@@ -1018,7 +1053,7 @@ mod tests {
     #[test]
     fn a_window_change_before_the_layout_arrives_closes_the_menu() {
         let (surface, menu) = recorded(true);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         *surface.basis.lock() = WindowBasis::FIXED.next();
         deliver_layout(&menu);
@@ -1029,7 +1064,7 @@ mod tests {
     #[test]
     fn a_layout_error_for_the_current_session_dismisses_the_request() {
         let (surface, menu) = recorded(true);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         deliver_layout_result(
             &menu,
@@ -1046,7 +1081,7 @@ mod tests {
     #[test]
     fn a_window_change_closes_a_menu_that_is_sitting_open() {
         let (surface, menu) = recorded(true);
-        let (req, rx) = request(vec![selectable_item()]);
+        let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         deliver_layout(&menu);
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
@@ -1072,11 +1107,11 @@ mod tests {
     #[test]
     fn reopening_a_shown_menu_replaces_its_surface() {
         let (surface, menu) = recorded(true);
-        let (first, first_rx) = request(vec![selectable_item()]);
+        let (first, mut first_rx) = request(vec![selectable_item()]);
         assert!(menu.open(first).is_ok());
         deliver_layout(&menu);
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
-        let (second, second_rx) = request(vec![selectable_item()]);
+        let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
         assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
         assert!(second_rx.try_recv().is_err());
@@ -1090,8 +1125,8 @@ mod tests {
         let (first, _first_rx) = request(vec![selectable_item()]);
         assert!(menu.open(first).is_ok());
         deliver_layout(&menu);
-        let retired = menu.emitter.mailbox.peek(|s| s.session.generation());
-        let (second, second_rx) = request(vec![selectable_item()]);
+        let retired = menu.emitter.state.lock().session.generation();
+        let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
         deliver_layout(&menu);
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
@@ -1107,12 +1142,14 @@ mod tests {
         let (_surface, menu) = recorded(true);
         let (req, _rx) = request_row(vec![selectable_item()], 5);
         assert!(menu.open(req).is_ok());
-        assert_eq!(
-            menu.emitter
-                .mailbox
-                .peek(|s| s.session.menu().map(|m| m.fsm.active)),
-            Some(MENU_DISMISSED)
-        );
+        let active = menu
+            .emitter
+            .state
+            .lock()
+            .session
+            .menu()
+            .map(|m| m.fsm.active);
+        assert_eq!(active, Some(MENU_DISMISSED));
     }
 
     #[test]

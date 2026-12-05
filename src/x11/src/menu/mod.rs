@@ -1,11 +1,11 @@
 use std::ffi::c_int;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use calloop::channel::{Channel, Sender};
-use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use parking_lot::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Sleep;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::Event;
@@ -112,7 +112,7 @@ impl MenuHost for X11MenuHost {
 }
 
 struct X11PopupSurface {
-    tx: Mutex<Option<Sender<Op>>>,
+    tx: Mutex<Option<UnboundedSender<Op>>>,
 }
 
 impl X11PopupSurface {
@@ -123,13 +123,13 @@ impl X11PopupSurface {
     }
 
     /// Stops accepting ops, then dismisses every menu left in the queue. `rx` is
-    /// `None` once the event loop owns the channel and it cannot be reclaimed.
-    fn close(&self, rx: Option<Channel<Op>>) {
+    /// `None` once the popup loop has run: it consumed the queue itself.
+    fn close(&self, rx: Option<UnboundedReceiver<Op>>) {
         let doomed: Vec<Generation> = {
             let mut slot = self.tx.lock();
             *slot = None;
             rx.into_iter()
-                .flat_map(|rx| {
+                .flat_map(|mut rx| {
                     std::iter::from_fn(move || rx.try_recv().ok()).filter_map(|op| match op {
                         Op::Create { generation, .. } => Some(generation),
                         _ => None,
@@ -187,7 +187,7 @@ enum Op {
 }
 
 fn spawn_popup(surface: &Arc<X11PopupSurface>) -> std::io::Result<()> {
-    let (tx, rx) = calloop::channel::channel::<Op>();
+    let (tx, rx) = unbounded_channel::<Op>();
     let thread_surface = Arc::clone(surface);
     std::thread::Builder::new()
         .name("jfn-x11-menu".into())
@@ -196,7 +196,9 @@ fn spawn_popup(surface: &Arc<X11PopupSurface>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn popup_thread(surface: &Arc<X11PopupSurface>, rx: Channel<Op>) {
+/// Runs on the popup thread: a private current-thread runtime waits on the X
+/// connection, the op queue and the grab deadline.
+fn popup_thread(surface: &Arc<X11PopupSurface>, mut rx: UnboundedReceiver<Op>) {
     let (conn, screen) = match x11rb::connect(None) {
         Ok(connected) => connected,
         Err(e) => {
@@ -206,25 +208,26 @@ fn popup_thread(surface: &Arc<X11PopupSurface>, rx: Channel<Op>) {
         }
     };
     let conn = Arc::new(conn);
-    let Ok(mut event_loop) = EventLoop::<'static, PopupLoop>::try_new() else {
-        tracing::error!(target: "x11::menu", "popup: calloop init failed; menus disabled");
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    else {
+        tracing::error!(target: "x11::menu", "popup: runtime init failed; menus disabled");
         surface.close(Some(rx));
         return;
     };
-    let handle = event_loop.handle();
-    if handle
-        .insert_source(X11Source::new(conn.clone()), |ev, (), st| st.on_event(ev))
-        .is_err()
-    {
+    // The socket registers with the runtime entered here, the one that awaits
+    // it below.
+    let source = {
+        let _entered = runtime.enter();
+        X11Source::new(conn.clone())
+    };
+    let Ok(mut source) = source else {
         tracing::error!(target: "x11::menu", "popup: event source setup failed; menus disabled");
         surface.close(Some(rx));
         return;
-    }
-    if let Err(e) = handle.insert_source(rx, |event, _, st| st.on_channel(event)) {
-        tracing::error!(target: "x11::menu", "popup: event source setup failed; menus disabled");
-        surface.close(Some(e.inserted));
-        return;
-    }
+    };
     // XI 2.1 delivers raw releases even while another client owns the grab.
     // Select before the first attempt, so a release cannot be lost between a
     // failed grab and arming its wakeup. Selection lasts only while waiting.
@@ -246,13 +249,31 @@ fn popup_thread(surface: &Arc<X11PopupSurface>, rx: Channel<Op>) {
         phase: Phase::Idle,
         raw_root,
         grab_timeout: None,
-        handle,
-        signal: event_loop.get_signal(),
     };
     tracing::debug!(target: "x11::menu", "popup: started");
-    if let Err(e) = event_loop.run(None, &mut state, |_| {}) {
-        tracing::error!(target: "x11::menu", "popup: loop error: {e}");
-    }
+    runtime.block_on(async {
+        loop {
+            tokio::select! {
+                event = source.next() => match event {
+                    Ok(event) => state.on_event(event),
+                    Err(e) => {
+                        tracing::error!(target: "x11::menu", "popup: loop error: {e}");
+                        break;
+                    }
+                },
+                op = rx.recv() => match op {
+                    Some(op) => state.on_op(op),
+                    None => {
+                        state.tear_down_reporting("channel closed");
+                        break;
+                    }
+                },
+                generation = grab_deadline(&mut state.grab_timeout) => {
+                    state.on_grab_deadline(generation);
+                }
+            }
+        }
+    });
     state.tear_down_reporting("popup exit");
     surface.close(None);
 }
@@ -284,23 +305,24 @@ struct PopupLoop {
     conn: Arc<RustConnection>,
     keymap: Keymap,
     phase: Phase,
-    handle: LoopHandle<'static, PopupLoop>,
     raw_root: Option<u32>,
-    grab_timeout: Option<RegistrationToken>,
-    signal: LoopSignal,
+    /// The armed grab deadline and the menu it was armed for.
+    grab_timeout: Option<(Generation, Pin<Box<Sleep>>)>,
+}
+
+/// Resolves when the armed grab deadline passes, with the menu it was armed
+/// for; never while none is armed.
+async fn grab_deadline(timeout: &mut Option<(Generation, Pin<Box<Sleep>>)>) -> Generation {
+    match timeout {
+        Some((generation, deadline)) => {
+            deadline.as_mut().await;
+            *generation
+        }
+        None => std::future::pending().await,
+    }
 }
 
 impl PopupLoop {
-    fn on_channel(&mut self, event: calloop::channel::Event<Op>) {
-        match event {
-            calloop::channel::Event::Msg(op) => self.on_op(op),
-            calloop::channel::Event::Closed => {
-                self.tear_down_reporting("channel closed");
-                self.signal.stop();
-            }
-        }
-    }
-
     fn on_op(&mut self, op: Op) {
         match op {
             Op::Create { generation, place } => self.create(generation, place),
@@ -342,27 +364,21 @@ impl PopupLoop {
         if !matches!(self.phase, Phase::Grabbing(_)) {
             return;
         }
-        match self
-            .handle
-            .insert_source(Timer::from_duration(GRAB_WAIT), move |_, _, st| {
-                if st.owns(generation) && matches!(st.phase, Phase::Grabbing(_)) {
-                    st.grab_timeout = None;
-                    // One final attempt covers owners releasing an explicit grab
-                    // without a button/key event. This is a failure deadline, not
-                    // a recurring poll.
-                    st.report_grab();
-                    if matches!(st.phase, Phase::Grabbing(_)) {
-                        tracing::error!(target: "x11::menu", "grab: deadline expired; dismissing");
-                        st.tear_down_reporting("grab deadline");
-                        dismiss(generation);
-                    }
-                }
-                TimeoutAction::Drop
-            }) {
-            Ok(token) => self.grab_timeout = Some(token),
-            Err(_) => {
-                tracing::error!(target: "x11::menu", "create: grab deadline setup failed; dismissing");
-                self.tear_down_reporting("grab deadline setup");
+        self.grab_timeout = Some((generation, Box::pin(tokio::time::sleep(GRAB_WAIT))));
+    }
+
+    /// The grab deadline armed for `generation` passed. It fires once: the
+    /// deadline is disarmed before anything else.
+    fn on_grab_deadline(&mut self, generation: Generation) {
+        self.grab_timeout = None;
+        if self.owns(generation) && matches!(self.phase, Phase::Grabbing(_)) {
+            // One final attempt covers owners releasing an explicit grab
+            // without a button/key event. This is a failure deadline, not
+            // a recurring poll.
+            self.report_grab();
+            if matches!(self.phase, Phase::Grabbing(_)) {
+                tracing::error!(target: "x11::menu", "grab: deadline expired; dismissing");
+                self.tear_down_reporting("grab deadline");
                 dismiss(generation);
             }
         }
@@ -385,9 +401,7 @@ impl PopupLoop {
     }
 
     fn finish_grab_wait(&mut self) -> Result<(), ReplyError> {
-        if let Some(token) = self.grab_timeout.take() {
-            self.handle.remove(token);
-        }
+        self.grab_timeout = None;
         self.watch_releases(false)
     }
 
@@ -764,6 +778,7 @@ mod grab_tests {
     fn contention_release_wakeup_and_partial_grab_cleanup() {
         let (owner, screen) = x11rb::connect(None).unwrap();
         let (popup, _) = x11rb::connect(None).unwrap();
+        let popup = Arc::new(popup);
         let root = owner.setup().roots[screen].root;
         let win = popup.generate_id().unwrap();
         popup
@@ -832,18 +847,18 @@ mod grab_tests {
             .unwrap()
             .check()
             .unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            loop {
-                let event = popup.wait_for_event().unwrap();
-                if grab_wakeup(&event) {
-                    break;
-                }
-            }
-            tx.send(popup).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut source = X11Source::new(Arc::clone(&popup)).unwrap();
+            let woken = async { while !grab_wakeup(&source.next().await.unwrap()) {} };
+            tokio::time::timeout(Duration::from_secs(5), woken)
+                .await
+                .unwrap();
         });
-        let popup = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        waiter.join().unwrap();
 
         owner
             .ungrab_pointer(x11rb::CURRENT_TIME)

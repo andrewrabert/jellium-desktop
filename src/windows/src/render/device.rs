@@ -57,8 +57,15 @@ impl Devices {
     /// another target's root. Dropping the old target first, then retrying
     /// the whole create+attach+commit sequence as one unit, covers both that
     /// and the plain `CreateTargetForHwnd`-not-ready-yet race.
+    ///
+    /// Blocks the calling thread (the mpv ingest thread, never a runtime
+    /// worker) for the whole retry; only the pause between attempts enters a
+    /// private current-thread runtime, which lives for this call only.
     pub(crate) fn rebind(&mut self, hwnd: HWND) -> windows_core::Result<()> {
         self._target = None;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let attempt = unsafe {
@@ -77,7 +84,9 @@ impl Devices {
                 }
                 Err(e) if std::time::Instant::now() < deadline => {
                     tracing::warn!(target: "platform", "composition target rebind retrying after: {e:?}");
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    rt.block_on(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    });
                 }
                 Err(e) => return Err(e),
             }

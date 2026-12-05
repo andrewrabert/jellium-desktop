@@ -13,7 +13,7 @@ parking_lot.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
-pollster = "1.0"
+tokio = { workspace = true, features = ["rt"] }
 
 # wgpu-hal is pinned to wgpu's exact build so the hal types are identical to
 # the ones wgpu links; every shared-texture import reaches the backend device

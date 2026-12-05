@@ -208,6 +208,8 @@ pub enum InitError {
     Readiness,
     #[error("CEF paths: {0}")]
     Paths(#[from] std::io::Error),
+    #[error("CEF session wait runtime: {0}")]
+    WaitRuntime(#[source] std::io::Error),
 }
 
 /// One state machine governs native producer admission, overlay registration,
@@ -224,8 +226,15 @@ struct DispatchState {
 }
 pub(crate) struct Session {
     dispatch_state: parking_lot::Mutex<DispatchState>,
-    idle: parking_lot::Condvar,
-    producers: parking_lot::Mutex<Vec<crossbeam_channel::Receiver<std::convert::Infallible>>>,
+    /// Notified when the last issued permit is returned.
+    idle: tokio::sync::Notify,
+    /// Each producer owns the receiving half; dropping it closes the sender
+    /// kept here.
+    producers:
+        parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>>>,
+    /// The bounded waits of the non-runtime threads that close this session
+    /// run on this private current-thread runtime. `None` only during drop.
+    waiter: Option<tokio::runtime::Runtime>,
 }
 /// Native work holds a count, never the lifecycle mutex. Synchronous callbacks
 /// and work on other threads can enter independently until revocation.
@@ -235,45 +244,65 @@ impl Drop for DispatchPermit<'_> {
         let mut state = self.0.dispatch_state.lock();
         state.in_flight -= 1;
         if state.in_flight == 0 {
-            self.0.idle.notify_all();
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The last owner may be dropped where blocking is not allowed; nothing
+        // is ever spawned on the waiter, so there is nothing to wait for.
+        if let Some(waiter) = self.waiter.take() {
+            waiter.shutdown_background();
         }
     }
 }
 impl Session {
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        Ok(Self {
             producers: parking_lot::Mutex::new(Vec::new()),
             dispatch_state: parking_lot::Mutex::new(DispatchState {
                 phase: SessionState::Active { overlay: false },
                 in_flight: 0,
             }),
-            idle: parking_lot::Condvar::new(),
-        }
+            idle: tokio::sync::Notify::new(),
+            waiter: Some(waiter),
+        })
+    }
+    /// Blocks the calling non-runtime thread on `wait` until `deadline`;
+    /// `None` when the deadline passes first. A `wait` that is already
+    /// complete is reported even when the deadline has passed.
+    pub(crate) fn wait_until<F: Future>(
+        &self,
+        deadline: std::time::Instant,
+        wait: F,
+    ) -> Option<F::Output> {
+        let waiter = self.waiter.as_ref()?;
+        let deadline = tokio::time::Instant::from_std(deadline);
+        // The timer must be created inside the runtime that drives it.
+        waiter
+            .block_on(async { tokio::time::timeout_at(deadline, wait).await })
+            .ok()
     }
     pub(crate) fn track_producer(
         &self,
-        owner: crossbeam_channel::Receiver<std::convert::Infallible>,
+        owner: tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>,
     ) {
         let mut producers = self.producers.lock();
-        producers.retain(|owner| {
-            !matches!(
-                owner.try_recv(),
-                Err(crossbeam_channel::TryRecvError::Disconnected)
-            )
-        });
+        producers.retain(|owner| !owner.is_closed());
         producers.push(owner);
     }
     pub(crate) fn wait_for_producers(
         &self,
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
-        for owner in self.producers.lock().iter() {
-            match owner.recv_deadline(deadline) {
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
-                }
-                Ok(never) => match never {},
+        let producers = self.producers.lock().clone();
+        for owner in &producers {
+            if self.wait_until(deadline, owner.closed()).is_none() {
+                return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
             }
         }
         Ok(())
@@ -320,13 +349,21 @@ impl Session {
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
         self.revoke();
-        let mut state = self.dispatch_state.lock();
-        while state.in_flight != 0 {
-            if self.idle.wait_until(&mut state, deadline).timed_out() && state.in_flight != 0 {
-                return Err(crate::CloseDeliveryError::Timeout("producer dispatch"));
+        let idle = async {
+            loop {
+                // Registered before the count is read, so a permit returned
+                // in between still wakes this wait.
+                let mut notified = std::pin::pin!(self.idle.notified());
+                notified.as_mut().enable();
+                let in_flight = self.dispatch_state.lock().in_flight;
+                if in_flight == 0 {
+                    return;
+                }
+                notified.await;
             }
-        }
-        Ok(())
+        };
+        self.wait_until(deadline, idle)
+            .ok_or(crate::CloseDeliveryError::Timeout("producer dispatch"))
     }
     pub(crate) fn is_active(&self) -> bool {
         matches!(
@@ -391,6 +428,8 @@ impl BrowserCef {
         platform: &jfn_platform_abi::PlatformRuntime,
         options: InitOptions,
     ) -> Result<InitializedCef, InitError> {
+        // Built before the first native mutation, so its failure needs no rollback.
+        let session = Session::new().map_err(InitError::WaitRuntime)?;
         // The guard pins platform dependencies if native startup unwinds before
         // it can report whether initialization or rollback completed.
         let mut pin = InitializationPin(Some(platform.lease()));
@@ -401,7 +440,7 @@ impl BrowserCef {
             _loaded: self.loaded,
             platform: lease,
             shutdown_complete: false,
-            session: std::sync::Arc::new(Session::new()),
+            session: std::sync::Arc::new(session),
         })
     }
 }
@@ -452,7 +491,8 @@ impl Drop for InitializedCef {
 #[allow(clippy::unwrap_used)] // Test assertions and bounded synchronization.
 mod tests {
     use super::Session;
-    use std::sync::{Arc, mpsc::channel};
+    use std::sync::Arc;
+    use tokio::sync::oneshot::channel;
 
     #[test]
     fn debugging_port_obeys_cef_settings_range() {
@@ -467,7 +507,7 @@ mod tests {
 
     #[test]
     fn failed_close_revokes_dispatch_without_confirming_drain() {
-        let session = Session::new();
+        let session = Session::new().unwrap();
         assert!(session.register_overlay());
         assert_eq!(
             session.drain(|| Err::<(), _>("close rejected")),
@@ -503,7 +543,7 @@ mod tests {
 
     #[test]
     fn native_dispatch_allows_reentry_and_other_threads_without_holding_a_lock() {
-        let session = Arc::new(Session::new());
+        let session = Arc::new(Session::new().unwrap());
         session.dispatch(|| {
             assert_eq!(session.dispatch(|| 7), Some(7));
             let other = Arc::clone(&session);
@@ -519,7 +559,7 @@ mod tests {
 
     #[test]
     fn unwinding_native_dispatch_releases_its_permit() {
-        let session = Session::new();
+        let session = Session::new().unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.dispatch(|| std::panic::resume_unwind(Box::new("injected")));
         }));
@@ -530,7 +570,7 @@ mod tests {
 
     #[test]
     fn blocked_native_dispatch_has_a_bounded_revocation_wait() {
-        let session = Arc::new(Session::new());
+        let session = Arc::new(Session::new().unwrap());
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
         let worker = Arc::clone(&session);
@@ -548,8 +588,9 @@ mod tests {
 
     #[test]
     fn producer_ownership_must_be_released_before_drain_confirmation() {
-        let session = Session::new();
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let session = Session::new().unwrap();
+        let (disconnected, owner) =
+            tokio::sync::mpsc::unbounded_channel::<std::convert::Infallible>();
         session.track_producer(disconnected);
         session.revoke();
         assert_eq!(
@@ -566,7 +607,7 @@ mod tests {
 
     #[test]
     fn registration_is_exclusive_and_cannot_restart_a_closed_session() {
-        let session = Session::new();
+        let session = Session::new().unwrap();
         assert!(session.register_overlay());
         assert!(!session.register_overlay());
         session.revoke();
@@ -578,7 +619,7 @@ mod tests {
 
     #[test]
     fn rollback_without_an_overlay_requires_no_browser_drain() {
-        let session = Session::new();
+        let session = Session::new().unwrap();
         session.revoke();
         assert!(session.is_drained());
         let mut called = false;
@@ -588,11 +629,11 @@ mod tests {
 
     #[test]
     fn revocation_serializes_with_an_inflight_producer() {
-        let session = Arc::new(Session::new());
+        let session = Arc::new(Session::new().unwrap());
         let dispatch = session.acquire().unwrap();
         let worker_session = Arc::clone(&session);
         let (started_tx, started_rx) = channel();
-        let (done_tx, done_rx) = channel();
+        let (done_tx, mut done_rx) = channel();
         let worker = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             worker_session
@@ -600,10 +641,10 @@ mod tests {
                 .unwrap();
             done_tx.send(()).unwrap();
         });
-        started_rx.recv().unwrap();
+        started_rx.blocking_recv().unwrap();
         assert!(done_rx.try_recv().is_err());
         drop(dispatch);
-        done_rx.recv().unwrap();
+        done_rx.blocking_recv().unwrap();
         worker.join().unwrap();
         assert!(session.dispatch(|| ()).is_none());
     }
