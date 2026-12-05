@@ -828,20 +828,14 @@ impl LeaseState {
     }
 
     /// Blocks the calling thread, which must be a blocking thread and not a
-    /// runtime worker: the bounded wait runs on a private runtime.
-    fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
+    /// runtime worker: the bounded wait runs on `rt`, the shared runtime.
+    fn wait_for_dependents(
+        &self,
+        rt: &tokio::runtime::Handle,
+        timeout: std::time::Duration,
+    ) -> bool {
         let mut count = self.count.subscribe();
-        let waiter = match tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
-            Ok(waiter) => waiter,
-            Err(error) => {
-                tracing::error!("platform quiescence wait: {error}");
-                return *count.borrow() == 1;
-            }
-        };
-        let released = waiter.block_on(async {
+        let released = rt.block_on(async {
             tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
                 .await
                 .is_ok_and(|seen| seen.is_ok())
@@ -906,6 +900,9 @@ impl std::error::Error for PlatformBusy {}
 #[must_use = "the initialized platform requires ordered cleanup"]
 pub struct PlatformRuntime {
     lease: PlatformLease,
+    /// The shared runtime the backend was initialized with; cleanup's bounded
+    /// wait for dependents runs on it.
+    rt: tokio::runtime::Handle,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 /// Owns early backend setup, including a host window created before mpv.
@@ -965,6 +962,7 @@ impl PreparedPlatform {
         });
         Ok(PlatformRuntime {
             lease,
+            rt: rt.clone(),
             _thread: std::marker::PhantomData,
         })
     }
@@ -1025,9 +1023,10 @@ impl PlatformRuntime {
         *LIVE_PLATFORM.lock() = None;
         if *self.lease.live.count.borrow() != 1 {
             let live = std::sync::Arc::clone(&self.lease.live);
+            let rt = self.rt.clone();
             let (done, mut result) = tokio::sync::oneshot::channel();
             if let Err(error) = self.platform().run_blocking(Box::new(move || {
-                let _ = done.send(live.wait_for_dependents(timeout));
+                let _ = done.send(live.wait_for_dependents(&rt, timeout));
             })) {
                 tracing::error!("platform quiescence: {error}");
                 // This pending job owns only the wait state/channel, never a

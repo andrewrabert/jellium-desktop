@@ -136,12 +136,12 @@ impl jfn_platform_abi::ResizeGate for MacosResizeGate {
 }
 
 // =====================================================================
-// The process's GPU device. Lazy-init on first alloc_surface, on the calling
-// thread, before the main-thread bounce.
+// The process's GPU device, opened at boot by the shell overlay's start,
+// before any surface exists.
 // =====================================================================
 
 fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init(None)
+    jfn_gpu_paint::surfaces()
 }
 
 // =====================================================================

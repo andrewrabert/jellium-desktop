@@ -39,7 +39,7 @@ impl PaintTier {
     /// this is the last point before the mpv proxy repoints `DISPLAY` — see the
     /// module docs — and the shell overlay needs a device whatever CEF's frames
     /// travel over.
-    fn resolve() -> Self {
+    fn resolve(rt: &tokio::runtime::Handle) -> Self {
         use X11PaintOverride as Req;
         let requested = crate::paint_override::paint_override();
         let want_gpu = !matches!(requested, Some(Req::Shm));
@@ -48,7 +48,7 @@ impl PaintTier {
         let producer = unsafe {
             jfn_linux_util::dmabuf_probe::cef_render_node(c"x11".as_ptr(), std::ptr::null_mut())
         };
-        let gpu = Surfaces::init(producer);
+        let gpu = Surfaces::init(rt, producer);
 
         let (tier, resolved) = match gpu {
             _ if !want_gpu => {
@@ -88,9 +88,10 @@ impl PaintTier {
 }
 
 /// Resolve the paint tier and store it. Must run before the mpv proxy repoints
-/// `DISPLAY` and before mpv init — see module docs. Idempotent.
-pub(crate) fn resolve_and_store() {
-    let _ = RESOLVED.set(PaintTier::resolve());
+/// `DISPLAY` and before mpv init — see module docs. Idempotent. The device
+/// opens on `rt`, the shared runtime.
+pub(crate) fn resolve_and_store(rt: &tokio::runtime::Handle) {
+    let _ = RESOLVED.set(PaintTier::resolve(rt));
 }
 
 /// The resolved paint tier. `'static` because it is set once and never

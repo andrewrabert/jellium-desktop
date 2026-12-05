@@ -219,8 +219,10 @@ pub(crate) fn probe_scale(target: ProbeTarget) -> Result<Scale120, ScaleProbeErr
 /// the compositor stops responding; the caller must never do that inline (it
 /// would stall the root event loop), so the blocking part is isolated here and
 /// abandoned on timeout — the orphaned thread holds only its own private
-/// connection and exits with the process.
+/// connection and exits with the process. The caller is a plain thread; its
+/// bounded wait blocks on `rt`, the shared runtime.
 pub(crate) fn probe_scale_bounded(
+    rt: &tokio::runtime::Handle,
     target: ProbeTarget,
     timeout: std::time::Duration,
 ) -> Result<Scale120, ScaleProbeError> {
@@ -231,13 +233,7 @@ pub(crate) fn probe_scale_bounded(
             let _ = tx.send(probe_scale(target));
         })
         .map_err(|_| ScaleProbeError::Connection)?;
-    // The caller is a plain thread, so the bounded wait runs on a runtime of
-    // its own; one that cannot be built reads as a probe that never answered.
-    let waiter = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|_| ScaleProbeError::Timeout)?;
-    match waiter.block_on(async { tokio::time::timeout(timeout, rx).await }) {
+    match rt.block_on(async { tokio::time::timeout(timeout, rx).await }) {
         Ok(Ok(probed)) => probed,
         Ok(Err(_)) | Err(_) => Err(ScaleProbeError::Timeout),
     }

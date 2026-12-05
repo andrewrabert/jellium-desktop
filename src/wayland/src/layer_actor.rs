@@ -343,27 +343,18 @@ impl LayerActor {
         let mailbox = Arc::clone(&self.mailbox);
         VisibilityCommit::issued(
             visibility,
-            Ack::deferred(Box::new(move || {
-                // The requester is a thread outside any runtime, so its wait
-                // runs on a runtime of its own for as long as it blocks.
-                let waiter = match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(waiter) => waiter,
-                    Err(err) => {
-                        tracing::error!(error = %err, "wayland layer actor: ack runtime failed");
-                        return;
-                    }
-                };
+            // Awaited by the requester on the runtime it already runs on.
+            Ack::deferred(async move {
                 let acked = {
-                    let mut state =
-                        waiter.block_on(mailbox.wait(|s| {
-                            s.acked.as_ref().is_some_and(|(n, _)| *n >= seq) || s.shutdown
-                        }));
+                    let mut state = mailbox
+                        .wait(|s| s.acked.as_ref().is_some_and(|(n, _)| *n >= seq) || s.shutdown)
+                        .await;
                     state.acked.take().map(|(_, acked)| acked)
                 };
                 if let Some(acked) = acked {
-                    acked.wait();
+                    acked.wait().await;
                 }
-            })),
+            }),
         )
     }
 
@@ -539,18 +530,32 @@ fn run(
     gpu_failed: Arc<AtomicBool>,
     initial: Visibility,
 ) {
-    // The worker blocks in presents, so it keeps this thread; its waits run on
-    // a runtime of its own, with the timer a held frame's deadline needs.
-    let waiter = match tokio::runtime::Builder::new_current_thread()
+    // The worker blocks in presents, so it keeps this thread; its body is one
+    // async loop on a runtime of its own, with the timer a held frame's
+    // deadline needs.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
     {
-        Ok(waiter) => waiter,
+        Ok(runtime) => runtime,
         Err(err) => {
             tracing::error!(error = %err, "wayland layer actor: worker runtime failed");
             return;
         }
     };
+    runtime.block_on(serve(backend, deps, layer, mailbox, gpu_failed, initial));
+}
+
+/// The worker's loop: wait for the mailbox or a held frame's deadline, then
+/// service what was taken.
+async fn serve(
+    backend: LayerBackend,
+    deps: LayerDeps,
+    layer: LayerSurface,
+    mailbox: Arc<LayerMailbox>,
+    gpu_failed: Arc<AtomicBool>,
+    initial: Visibility,
+) {
     let LayerDeps {
         rt,
         qh,
@@ -595,13 +600,13 @@ fn run(
                 s.shutdown,
             )
         };
-        let taken = waiter.block_on(async {
+        let taken = {
             let state = match retry.due() {
                 Some(at) => mailbox.wait_until(at, ready).await,
                 None => Some(mailbox.wait(ready).await),
             };
             state.map(|mut state| take(&mut state))
-        });
+        };
         // Nothing arrived before the held frame came due: present it against
         // the viewport it would have used.
         let (pending, viewport, requested, viewport_dirty, shutdown) =

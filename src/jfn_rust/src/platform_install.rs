@@ -30,8 +30,9 @@ pub fn install_early() {
 /// Install the backend on Linux, where Wayland vs X11 is chosen at
 /// runtime from `--platform` / session env. Runs after logging init so
 /// the backend choice is logged. No-op on OSes whose backend
-/// [`install_early`] already installed.
-pub fn install_from_cli(cli: &crate::cli::Cli) {
+/// [`install_early`] already installed. `rt` is the shared runtime, which the
+/// Linux backends are constructed with.
+pub fn install_from_cli(cli: &crate::cli::Cli, rt: &tokio::runtime::Handle) {
     #[cfg(target_os = "linux")]
     {
         let backend = match cli.linux.platform {
@@ -64,8 +65,9 @@ pub fn install_from_cli(cli: &crate::cli::Cli) {
                     jfn_linux_util::cli::Paint::Gpu => jfn_wayland::WlPaintOverride::Gpu,
                     jfn_linux_util::cli::Paint::Shm => jfn_wayland::WlPaintOverride::Shm,
                 }),
+                rt,
             ),
-            DisplayBackend::X11 => jfn_x11::make_platform::make_x11_platform(),
+            DisplayBackend::X11 => jfn_x11::make_platform::make_x11_platform(rt),
             _ => unreachable!(),
         };
         jfn_platform_abi::install(p);
@@ -75,5 +77,5 @@ pub fn install_from_cli(cli: &crate::cli::Cli) {
             if backend == DisplayBackend::Wayland { "wayland" } else { "x11" });
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = cli;
+    let _ = (cli, rt);
 }

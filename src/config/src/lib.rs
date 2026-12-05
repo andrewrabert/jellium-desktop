@@ -388,9 +388,9 @@ fn save_worker() -> &'static SaveWorker {
     })
 }
 
-/// Runs on the worker's own thread (the writes block); `rt` is that thread's
-/// private runtime and only ever waits on `wake`.
-fn save_worker_loop(w: &'static SaveWorker, rt: &tokio::runtime::Runtime) {
+/// The body of the worker's own thread (the writes block), run as one async
+/// loop on that thread's private runtime; its only wait is on `wake`.
+async fn save_worker_loop(w: &'static SaveWorker) {
     loop {
         // A stop with a snapshot still queued writes it, then exits on the
         // next pass with an empty slot.
@@ -406,7 +406,7 @@ fn save_worker_loop(w: &'static SaveWorker, rt: &tokio::runtime::Runtime) {
             Some((data, path)) => {
                 save_data(&path, &data);
             }
-            None => rt.block_on(w.wake.notified()),
+            None => w.wake.notified().await,
         }
     }
 }
@@ -482,7 +482,7 @@ pub fn settings_save_async() {
     w.wake.notify_one();
     if handle.is_none() {
         match tokio::runtime::Builder::new_current_thread().build() {
-            Ok(rt) => *handle = Some(thread::spawn(move || save_worker_loop(w, &rt))),
+            Ok(rt) => *handle = Some(thread::spawn(move || rt.block_on(save_worker_loop(w)))),
             Err(e) => eprintln!("[config] save worker runtime failed: {e}"),
         }
     }

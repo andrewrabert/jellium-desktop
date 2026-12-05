@@ -14,7 +14,9 @@ pub use jfn_platform_abi::{
     WindowGeometry, WindowOwner, WindowPos,
 };
 
-pub struct X11Platform;
+pub struct X11Platform {
+    mpv_host: crate::mpv_host::X11MpvHost,
+}
 
 impl Platform for X11Platform {
     fn display(&self) -> DisplayBackend {
@@ -125,7 +127,7 @@ impl Platform for X11Platform {
     }
 
     fn mpv_host(&self) -> &dyn jfn_platform_abi::MpvHost {
-        &crate::mpv_host::X11MpvHost
+        &self.mpv_host
     }
 
     fn cef_paths(&self) -> std::io::Result<jfn_platform_abi::CefPaths> {
@@ -260,6 +262,9 @@ impl Platform for X11Platform {
     }
 }
 
-pub fn make_x11_platform() -> Box<dyn Platform> {
-    Box::new(X11Platform)
+/// `rt` is the process's shared tokio runtime.
+pub fn make_x11_platform(rt: &tokio::runtime::Handle) -> Box<dyn Platform> {
+    Box::new(X11Platform {
+        mpv_host: crate::mpv_host::X11MpvHost::new(rt),
+    })
 }

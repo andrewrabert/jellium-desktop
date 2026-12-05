@@ -54,9 +54,9 @@ pub struct SoftwareMenu {
 impl SoftwareMenu {
     pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
         let emitter = Emitter::new(surface);
-        // Shaping and painting block, so they keep their own thread; its one
-        // wait, for the next job, runs on a runtime private to that thread.
-        let waiter = tokio::runtime::Builder::new_current_thread()
+        // Shaping and painting block, so they keep their own thread; its body
+        // is one async loop on a runtime private to that thread.
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .map_err(|source| MenuSpawnError::Thread {
                 thread: "menu render",
@@ -66,7 +66,7 @@ impl SoftwareMenu {
             let emitter = Arc::clone(&emitter);
             std::thread::Builder::new()
                 .name("jfn-menu".into())
-                .spawn(move || run(&emitter, &waiter))
+                .spawn(move || runtime.block_on(run(&emitter)))
                 .map_err(|source| MenuSpawnError::Thread {
                     thread: "menu render",
                     source,
@@ -724,10 +724,10 @@ fn scroll_step(dy: i32, row_h: i32) -> i32 {
     (dy as f32 / WHEEL_DETENT * row_h as f32).round() as i32
 }
 
-fn run(emitter: &Emitter, waiter: &tokio::runtime::Runtime) {
+async fn run(emitter: &Emitter) {
     let mut fonts = Fonts::new();
     loop {
-        let (job, shutdown) = waiter.block_on(emitter.next_job());
+        let (job, shutdown) = emitter.next_job().await;
         if shutdown {
             return;
         }

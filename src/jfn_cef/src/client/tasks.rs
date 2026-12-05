@@ -84,7 +84,10 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
-            let _ = self.inner.surface().set_visibility(jfn_platform_abi::Visibility::Hidden);
+            let _ = self
+                .inner
+                .surface()
+                .set_visibility(&self.inner.session, jfn_platform_abi::Visibility::Hidden);
             self.inner.menu_reset();
             self.inner.close_browser_force();
             if let Some(delivered) = self.delivered.lock().take() {
@@ -154,8 +157,17 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn session() -> crate::runtime::Session {
-        crate::runtime::Session::new().unwrap()
+    /// Multi-thread, as the process's shared runtime is: a session's bounded
+    /// waits block on its handle, and only a worker can drive their timer.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn session(rt: &tokio::runtime::Runtime) -> crate::runtime::Session {
+        crate::runtime::Session::new(rt.handle())
     }
 
     fn owner() -> (
@@ -169,8 +181,9 @@ mod tests {
     fn accepted_close_reports_delivery_timeout() {
         let (_sender, delivery) = oneshot::channel();
         let (disconnected, _owner) = owner();
+        let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(), delivery, disconnected, Instant::now()),
+            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::Timeout("close delivery"))
         );
     }
@@ -180,8 +193,9 @@ mod tests {
         let (sender, delivery) = oneshot::channel();
         drop(sender);
         let (disconnected, _owner) = owner();
+        let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(), delivery, disconnected, Instant::now()),
+            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::TaskCanceled)
         );
     }
@@ -191,8 +205,9 @@ mod tests {
         let (sender, delivery) = oneshot::channel();
         assert!(sender.send(()).is_ok());
         let (disconnected, _owner) = owner();
+        let rt = runtime();
         assert_eq!(
-            wait_for_close(&session(), delivery, disconnected, Instant::now()),
+            wait_for_close(&session(&rt), delivery, disconnected, Instant::now()),
             Err(CloseDeliveryError::Timeout("browser owner release"))
         );
     }
@@ -203,9 +218,10 @@ mod tests {
         assert!(sender.send(()).is_ok());
         let (disconnected, owner) = owner();
         drop(owner);
+        let rt = runtime();
         assert_eq!(
             wait_for_close(
-                &session(),
+                &session(&rt),
                 delivery,
                 disconnected,
                 Instant::now() + Duration::from_secs(1)

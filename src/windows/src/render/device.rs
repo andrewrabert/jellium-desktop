@@ -59,13 +59,14 @@ impl Devices {
     /// and the plain `CreateTargetForHwnd`-not-ready-yet race.
     ///
     /// Blocks the calling thread (the mpv ingest thread, never a runtime
-    /// worker) for the whole retry; only the pause between attempts enters a
-    /// private current-thread runtime, which lives for this call only.
-    pub(crate) fn rebind(&mut self, hwnd: HWND) -> windows_core::Result<()> {
+    /// worker) for the whole retry; the pause between attempts is a timer on
+    /// `rt`, the shared runtime.
+    pub(crate) fn rebind(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        hwnd: HWND,
+    ) -> windows_core::Result<()> {
         self._target = None;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let attempt = unsafe {
@@ -123,9 +124,10 @@ impl Devices {
     }
 }
 
-/// The process's wgpu device, opened at boot on the adapter this app picked.
-/// Chromium's GPU process is pinned to the same adapter on the command line,
-/// so no frame ever has to name it.
+/// The process's wgpu device, opened at boot — by the shell overlay's start,
+/// before any surface exists — on the adapter this app picked. Chromium's GPU
+/// process is pinned to the same adapter on the command line, so no frame ever
+/// has to name it.
 pub(crate) fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init(None)
+    jfn_gpu_paint::surfaces()
 }

@@ -62,8 +62,9 @@ pub struct WaylandPlatform {
 }
 
 impl WaylandPlatform {
-    pub fn new(paint_request: Option<WlPaintOverride>) -> Self {
-        let runtime = WlRuntime::install(paint_request);
+    /// `rt` is the process's shared tokio runtime.
+    pub fn new(paint_request: Option<WlPaintOverride>, rt: &tokio::runtime::Handle) -> Self {
+        let runtime = WlRuntime::install(rt, paint_request);
         Self {
             runtime,
             mpv_host: crate::mpv_host::WaylandMpvHost::new(runtime),
@@ -376,6 +377,9 @@ impl Platform for WaylandPlatform {
 
 /// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
 /// the selected backend is Wayland.
-pub fn make_wayland_platform(paint_request: Option<WlPaintOverride>) -> Box<dyn Platform> {
-    Box::new(WaylandPlatform::new(paint_request))
+pub fn make_wayland_platform(
+    paint_request: Option<WlPaintOverride>,
+    rt: &tokio::runtime::Handle,
+) -> Box<dyn Platform> {
+    Box::new(WaylandPlatform::new(paint_request, rt))
 }

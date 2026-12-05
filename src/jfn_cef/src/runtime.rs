@@ -208,8 +208,6 @@ pub enum InitError {
     Readiness,
     #[error("CEF paths: {0}")]
     Paths(#[from] std::io::Error),
-    #[error("CEF session wait runtime: {0}")]
-    WaitRuntime(#[source] std::io::Error),
 }
 
 /// One state machine governs native producer admission, overlay registration,
@@ -232,9 +230,9 @@ pub(crate) struct Session {
     /// kept here.
     producers:
         parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>>>,
-    /// The bounded waits of the non-runtime threads that close this session
-    /// run on this private current-thread runtime. `None` only during drop.
-    waiter: Option<tokio::runtime::Runtime>,
+    /// The shared runtime. The non-runtime threads that close this session,
+    /// or wait on an acknowledgement for it, block on it.
+    rt: tokio::runtime::Handle,
 }
 /// Native work holds a count, never the lifecycle mutex. Synchronous callbacks
 /// and work on other threads can enter independently until revocation.
@@ -248,29 +246,21 @@ impl Drop for DispatchPermit<'_> {
         }
     }
 }
-impl Drop for Session {
-    fn drop(&mut self) {
-        // The last owner may be dropped where blocking is not allowed; nothing
-        // is ever spawned on the waiter, so there is nothing to wait for.
-        if let Some(waiter) = self.waiter.take() {
-            waiter.shutdown_background();
-        }
-    }
-}
 impl Session {
-    pub(crate) fn new() -> std::io::Result<Self> {
-        let waiter = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-        Ok(Self {
+    pub(crate) fn new(rt: &tokio::runtime::Handle) -> Self {
+        Self {
             producers: parking_lot::Mutex::new(Vec::new()),
             dispatch_state: parking_lot::Mutex::new(DispatchState {
                 phase: SessionState::Active { overlay: false },
                 in_flight: 0,
             }),
             idle: tokio::sync::Notify::new(),
-            waiter: Some(waiter),
-        })
+            rt: rt.clone(),
+        }
+    }
+    /// Blocks the calling non-runtime thread on `wait`.
+    pub(crate) fn block_on<F: Future>(&self, wait: F) -> F::Output {
+        self.rt.block_on(wait)
     }
     /// Blocks the calling non-runtime thread on `wait` until `deadline`;
     /// `None` when the deadline passes first. A `wait` that is already
@@ -280,10 +270,9 @@ impl Session {
         deadline: std::time::Instant,
         wait: F,
     ) -> Option<F::Output> {
-        let waiter = self.waiter.as_ref()?;
         let deadline = tokio::time::Instant::from_std(deadline);
         // The timer must be created inside the runtime that drives it.
-        waiter
+        self.rt
             .block_on(async { tokio::time::timeout_at(deadline, wait).await })
             .ok()
     }
@@ -423,13 +412,15 @@ impl BrowserCef {
     ///
     /// Native startup pins a platform lease before its first mutation. A reported
     /// failure releases that lease after rollback; unwinding retains it until exit.
+    ///
+    /// `rt` is the shared runtime; the session's bounded waits block on it.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
+        rt: &tokio::runtime::Handle,
         options: InitOptions,
     ) -> Result<InitializedCef, InitError> {
-        // Built before the first native mutation, so its failure needs no rollback.
-        let session = Session::new().map_err(InitError::WaitRuntime)?;
+        let session = Session::new(rt);
         // The guard pins platform dependencies if native startup unwinds before
         // it can report whether initialization or rollback completed.
         let mut pin = InitializationPin(Some(platform.lease()));
@@ -494,6 +485,15 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::oneshot::channel;
 
+    /// Multi-thread, as the process's shared runtime is: a session's bounded
+    /// waits block on its handle, and only a worker can drive their timer.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn debugging_port_obeys_cef_settings_range() {
         use super::DebuggingPort;
@@ -507,7 +507,8 @@ mod tests {
 
     #[test]
     fn failed_close_revokes_dispatch_without_confirming_drain() {
-        let session = Session::new().unwrap();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert_eq!(
             session.drain(|| Err::<(), _>("close rejected")),
@@ -543,7 +544,8 @@ mod tests {
 
     #[test]
     fn native_dispatch_allows_reentry_and_other_threads_without_holding_a_lock() {
-        let session = Arc::new(Session::new().unwrap());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         session.dispatch(|| {
             assert_eq!(session.dispatch(|| 7), Some(7));
             let other = Arc::clone(&session);
@@ -559,7 +561,8 @@ mod tests {
 
     #[test]
     fn unwinding_native_dispatch_releases_its_permit() {
-        let session = Session::new().unwrap();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.dispatch(|| std::panic::resume_unwind(Box::new("injected")));
         }));
@@ -570,7 +573,8 @@ mod tests {
 
     #[test]
     fn blocked_native_dispatch_has_a_bounded_revocation_wait() {
-        let session = Arc::new(Session::new().unwrap());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
         let worker = Arc::clone(&session);
@@ -588,7 +592,8 @@ mod tests {
 
     #[test]
     fn producer_ownership_must_be_released_before_drain_confirmation() {
-        let session = Session::new().unwrap();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         let (disconnected, owner) =
             tokio::sync::mpsc::unbounded_channel::<std::convert::Infallible>();
         session.track_producer(disconnected);
@@ -607,7 +612,8 @@ mod tests {
 
     #[test]
     fn registration_is_exclusive_and_cannot_restart_a_closed_session() {
-        let session = Session::new().unwrap();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert!(!session.register_overlay());
         session.revoke();
@@ -619,7 +625,8 @@ mod tests {
 
     #[test]
     fn rollback_without_an_overlay_requires_no_browser_drain() {
-        let session = Session::new().unwrap();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         session.revoke();
         assert!(session.is_drained());
         let mut called = false;
@@ -629,7 +636,8 @@ mod tests {
 
     #[test]
     fn revocation_serializes_with_an_inflight_producer() {
-        let session = Arc::new(Session::new().unwrap());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         let dispatch = session.acquire().unwrap();
         let worker_session = Arc::clone(&session);
         let (started_tx, started_rx) = channel();
