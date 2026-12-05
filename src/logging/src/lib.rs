@@ -182,8 +182,11 @@ mod imp {
             let (pipe_read, pipe_write) = pipe().ok()?;
             // Only the read end: stderr itself (the write end) stays blocking.
             fcntl(&pipe_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
-            // The capture thread's private runtime. Everything fallible is
-            // done before the redirect, so a failure leaves stderr untouched.
+            // The capture thread's private runtime. The thread is its own
+            // because its writes to the log sinks block, and because it must
+            // keep draining the pipe while a shared-runtime worker is blocked
+            // writing to the redirected stderr. Everything fallible is done
+            // before the redirect, so a failure leaves stderr untouched.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()

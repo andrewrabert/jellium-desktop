@@ -49,7 +49,7 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use nix::errno::Errno;
 use nix::sys::socket::{
@@ -106,12 +106,14 @@ enum DisplayEpoch {
     RealRestored,
 }
 
-/// Sockets, temp files, and the accept thread are cleaned up on `Drop`, so an
+/// Sockets, temp files, and the accept task are cleaned up on `Drop`, so an
 /// unwinding path can't leak them. The `DISPLAY`/`XAUTHORITY` restore is *not*
 /// a drop-time concern: it happens mid-life, once mpv has connected, via
 /// [`restore_real_display`].
 struct ProxyState {
-    accept_thread: Option<JoinHandle<()>>,
+    /// The accept loop, a task on the shared runtime, with that runtime:
+    /// `Drop` waits for the task there, from a thread that is not a worker.
+    acceptor: Option<(tokio::runtime::Handle, tokio::task::JoinHandle<()>)>,
     /// Ends the accept loop. A notification sent before the loop waits is
     /// kept as a permit, so a stop is never lost.
     stop: Arc<Notify>,
@@ -126,8 +128,8 @@ struct ProxyState {
 impl Drop for ProxyState {
     fn drop(&mut self) {
         self.stop.notify_one();
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+        if let Some((rt, task)) = self.acceptor.take() {
+            let _ = rt.block_on(task);
         }
         let _ = std::fs::remove_file(&self.fs_socket_path);
         if let Some(p) = &self.xauth_temp {
@@ -195,8 +197,9 @@ pub fn publish_host_geometry(width: u16, height: u16) {
 
 /// Start the proxy and repoint `DISPLAY`/`XAUTHORITY` at it. Returns `false`
 /// (leaving the environment untouched) if it cannot bind or resolve the
-/// upstream server. Idempotent.
-pub fn start() -> bool {
+/// upstream server. Idempotent. The accept loop runs as a task on `rt`, the
+/// shared runtime.
+pub fn start(rt: &tokio::runtime::Handle) -> bool {
     // Repointing DISPLAY here must come *after* the app has created its Vulkan
     // instance on the real server; otherwise NVIDIA's ICD lazy global init
     // routes its internal XOpenDisplay through the proxy and races mpv's VO
@@ -248,15 +251,7 @@ pub fn start() -> bool {
         fs_path,
         number,
     } = bound;
-    let accept_thread = thread::Builder::new()
-        .name("x11-proxy-accept".into())
-        .spawn(move || run_acceptor(abstract_l, fs_l, stop_source, upstream, roots))
-        .ok();
-    let Some(accept_thread) = accept_thread else {
-        tracing::error!(target: "Main", "proxy accept thread spawn failed");
-        let _ = std::fs::remove_file(&fs_path);
-        return false;
-    };
+    let acceptor = rt.spawn(run_acceptor(abstract_l, fs_l, stop_source, upstream, roots));
 
     let new_display = if parsed.screen == 0 {
         format!(":{number}")
@@ -270,7 +265,7 @@ pub fn start() -> bool {
 
     tracing::info!(target: "Main", "x11 proxy listening on {new_display}");
     *guard = Some(ProxyState {
-        accept_thread: Some(accept_thread),
+        acceptor: Some((rt.clone(), acceptor)),
         stop,
         fs_socket_path: fs_path,
         xauth_temp,
@@ -359,45 +354,33 @@ fn bind_listeners() -> Option<BoundListeners> {
     None
 }
 
-/// Runs on the accept thread: a private current-thread runtime waits on both
-/// listeners and on the stop notification.
-fn run_acceptor(
+/// The accept task: waits on both listeners and on the stop notification.
+/// Nothing in it blocks — each accepted connection is relayed on threads of
+/// its own — so it runs on the shared runtime.
+async fn run_acceptor(
     abstract_l: UnixListener,
     fs_l: UnixListener,
     stop: Arc<Notify>,
     upstream: Vec<UpstreamAddr>,
     roots: Arc<[u32]>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-    {
-        Ok(rt) => rt,
+    let registered = register_listener(abstract_l).and_then(|a| Ok((a, register_listener(fs_l)?)));
+    let (abstract_l, fs_l) = match registered {
+        Ok(pair) => pair,
         Err(e) => {
-            tracing::error!(target: "x11-proxy", "acceptor runtime creation failed: {e}");
+            tracing::error!(target: "x11-proxy", "listener source registration failed: {e}");
             return;
         }
     };
-    runtime.block_on(async {
-        let registered =
-            register_listener(abstract_l).and_then(|a| Ok((a, register_listener(fs_l)?)));
-        let (abstract_l, fs_l) = match registered {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::error!(target: "x11-proxy", "listener source registration failed: {e}");
-                return;
-            }
-        };
-        tokio::select! {
-            () = stop.notified() => {}
-            e = accept_loop(&abstract_l, &upstream, &roots) => {
-                tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
-            }
-            e = accept_loop(&fs_l, &upstream, &roots) => {
-                tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
-            }
+    tokio::select! {
+        () = stop.notified() => {}
+        e = accept_loop(&abstract_l, &upstream, &roots) => {
+            tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
         }
-    });
+        e = accept_loop(&fs_l, &upstream, &roots) => {
+            tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+        }
+    }
 }
 
 /// Registers a listener for read readiness with the calling runtime. The

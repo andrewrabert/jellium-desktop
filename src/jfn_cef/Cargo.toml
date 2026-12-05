@@ -32,6 +32,9 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
 [build-dependencies]
 gix = { workspace = true }
 

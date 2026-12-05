@@ -5,9 +5,10 @@
 #[test]
 fn failed_backend_returns_its_cleanup_owner() -> Result<(), Box<dyn std::error::Error>> {
     use jfn_platform_abi::{PlatformInitError, PreparedPlatform};
-    jfn_platform_abi::install(jfn_x11::make_platform::make_x11_platform());
+    // Stands in for the process's shared runtime.
+    let rt = tokio::runtime::Runtime::new()?;
+    jfn_platform_abi::install(jfn_x11::make_platform::make_x11_platform(rt.handle()));
     let prepared = PreparedPlatform::claim(unsafe { jfn_platform_abi::get() })?;
-    let rt = tokio::runtime::Builder::new_current_thread().build()?;
     let (error, prepared) = match prepared.initialize(rt.handle(), std::ptr::null_mut()) {
         Ok(runtime) => {
             if let Err(error) = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(())) {

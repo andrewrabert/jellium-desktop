@@ -174,7 +174,7 @@ pub fn shell_start(
     CLAIMED
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
-    if jfn_gpu_paint::Surfaces::init(None).is_none() {
+    if jfn_gpu_paint::Surfaces::init(rt, None).is_none() {
         publish_no_overlay();
         return Err(StartError::NoAdapter);
     }

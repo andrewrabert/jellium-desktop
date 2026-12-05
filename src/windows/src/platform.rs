@@ -269,7 +269,7 @@ pub(crate) fn win_init(
     crate::window::republish()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window sample", e))?;
 
-    crate::render::init(hwnd_from_raw(hwnd_raw))?;
+    crate::render::init(rt, hwnd_from_raw(hwnd_raw))?;
 
     crate::window::start_notifier()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window notifier", e))?;
@@ -308,8 +308,9 @@ pub(crate) fn win_init(
 /// the mpv ingest worker, never from a window-message callback. Keeps the
 /// composition tree and surfaces alive and rebinds everything attached to the
 /// old HWND: the WndProc hook, the composition target, the input child window
-/// and the media session.
-pub(crate) fn win_on_window_handle_changed(id: i64) {
+/// and the media session. `rt` is the shared runtime; the composition
+/// target's retry pause is a timer on it.
+pub(crate) fn win_on_window_handle_changed(rt: &tokio::runtime::Handle, id: i64) {
     if id <= 0 || jfn_playback::shutdown::jfn_shutting_down() {
         return;
     }
@@ -335,7 +336,7 @@ pub(crate) fn win_on_window_handle_changed(id: i64) {
         Ok(hook) => STATE.lock().wndproc_hook_raw = hook.0 as usize,
         Err(error) => tracing::error!("VO window hook rebind failed: {error}"),
     }
-    if let Err(error) = crate::render::rebind(hwnd) {
+    if let Err(error) = crate::render::rebind(rt, hwnd) {
         tracing::error!("VO composition target rebind failed: {error}");
     }
     crate::input::jfn_input_windows_recreate(raw);

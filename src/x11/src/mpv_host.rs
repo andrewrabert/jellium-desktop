@@ -1,6 +1,16 @@
 use jfn_platform_abi::{MpvHost, WindowDecorations};
 
-pub struct X11MpvHost;
+pub struct X11MpvHost {
+    /// The shared runtime: the GPU device is opened on it, and the proxy's
+    /// accept loop is a task on it.
+    rt: tokio::runtime::Handle,
+}
+
+impl X11MpvHost {
+    pub(crate) fn new(rt: &tokio::runtime::Handle) -> Self {
+        Self { rt: rt.clone() }
+    }
+}
 
 impl MpvHost for X11MpvHost {
     fn prepare(
@@ -11,8 +21,8 @@ impl MpvHost for X11MpvHost {
         // the proxy repoints DISPLAY and before mpv init, so NVIDIA's ICD lazy
         // global init runs against the real server and beats mpv's VO thread to
         // the loader scan. See `crate::paint`.
-        crate::paint::resolve_and_store();
-        if !crate::mpv_proxy::start() {
+        crate::paint::resolve_and_store(&self.rt);
+        if !crate::mpv_proxy::start(&self.rt) {
             tracing::error!(target: "Main", "x11 mpv proxy failed to start; mpv will connect directly");
         }
         Ok(())

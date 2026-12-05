@@ -1,7 +1,8 @@
 //! One content actor per overlay surface: the sole owner of pixel upload.
 //!
-//! One thread that waits on a private current-thread tokio runtime for state
-//! the producers coalesce under a lock (mirroring `jfn_wayland::layer_actor`).
+//! One thread whose body is an async loop on a private current-thread tokio
+//! runtime, waiting for state the producers coalesce under a lock (mirroring
+//! `jfn_wayland::layer_actor`).
 //! It holds a [`ContentSurface`] and so CANNOT configure geometry — the
 //! geometry thread is the sole structure writer. Degradation (GPU present
 //! failure → SHM) happens INSIDE the actor; there is no CEF-thread fallback.
@@ -110,9 +111,10 @@ impl OverlayActor {
             wake: Notify::new(),
         });
         let worker_shared = Arc::clone(&shared);
-        // The worker's private runtime carries only its waits (the wake and
-        // the retry deadline); presenting blocks the thread itself. It is built
-        // and dropped on the worker, so no caller's context ever drops it.
+        // Presenting blocks, so the worker keeps this thread; its body is one
+        // async loop on a private runtime, whose waits are the wake and the
+        // retry deadline. The runtime is built and dropped on the worker, so
+        // no caller's context ever drops it.
         let thread = thread::Builder::new()
             .name("jfn-x11-overlay".into())
             .spawn(move || {
@@ -122,7 +124,7 @@ impl OverlayActor {
                 else {
                     return;
                 };
-                run_worker(&runtime, &worker_shared);
+                runtime.block_on(run_worker(&worker_shared));
             })
             .ok();
         Self { shared, thread }
@@ -236,7 +238,7 @@ enum Outcome {
     Degraded(PendingFrame),
 }
 
-fn run_worker(runtime: &tokio::runtime::Runtime, shared: &Shared) {
+async fn run_worker(shared: &Shared) {
     let mut backend = initial_backend();
     let content_conn = crate::x11_state::x11rb_conn();
     let mut retry = FrameRetry::default();
@@ -260,14 +262,12 @@ fn run_worker(runtime: &tokio::runtime::Runtime, shared: &Shared) {
         // `timeout_at` polls the wait before the timer, so a wake and the
         // deadline landing together still take the state.
         let due = retry.due();
-        let taken = runtime.block_on(async {
-            match due {
-                Some(at) => tokio::time::timeout_at(at.into(), shared.wait(ready, take))
-                    .await
-                    .ok(),
-                None => Some(shared.wait(ready, take).await),
-            }
-        });
+        let taken = match due {
+            Some(at) => tokio::time::timeout_at(at.into(), shared.wait(ready, take))
+                .await
+                .ok(),
+            None => Some(shared.wait(ready, take).await),
+        };
         // Nothing arrived before the held frame came due: present it against
         // the window the state still names.
         let (frame, content_window, content_gc, target_size, shutdown) =

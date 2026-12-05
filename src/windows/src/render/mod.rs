@@ -145,10 +145,14 @@ unsafe impl Send for Registry {}
 static STATE: Mutex<Registry> = Mutex::new(Registry::new());
 
 /// Build the DComp device, HWND target, and root visual. Partial device state
-/// is dropped on failure; errors retain the native operation's cause.
-pub(crate) fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError> {
+/// is dropped on failure; errors retain the native operation's cause. The
+/// adapter enumeration blocks on `rt`, the shared runtime.
+pub(crate) fn init(
+    rt: &tokio::runtime::Handle,
+    hwnd: HWND,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
-    if !jfn_gpu_paint::any_adapter() {
+    if !jfn_gpu_paint::any_adapter(rt) {
         return Err(Error::backend(
             "DirectComposition adapter selection",
             "no usable GPU adapter",
@@ -169,10 +173,11 @@ pub(crate) fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError
 }
 
 /// Point the composition target at a replacement mpv VO window. The visual
-/// tree and surfaces are kept; only the HWND target is recreated.
-pub(crate) fn rebind(hwnd: HWND) -> windows_core::Result<()> {
+/// tree and surfaces are kept; only the HWND target is recreated. The retry
+/// pause is a timer on `rt`, the shared runtime.
+pub(crate) fn rebind(rt: &tokio::runtime::Handle, hwnd: HWND) -> windows_core::Result<()> {
     if let Some(devices) = STATE.lock().devices.as_mut() {
-        devices.rebind(hwnd)?;
+        devices.rebind(rt, hwnd)?;
     }
     Ok(())
 }

@@ -157,12 +157,12 @@ pub fn on_target_ready(id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
     ready();
 }
 
-/// Enqueue the map/unmap; the returned commit blocks until the geometry thread
-/// (the sole owner of map state) has applied it and its server round trip has
-/// returned.
+/// Enqueue the map/unmap; the returned commit is acknowledged once the
+/// geometry thread (the sole owner of map state) has applied it and its server
+/// round trip has returned.
 pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit {
     let ack = match enqueue(GeometryCommand::SetVisibility { id, visibility }) {
-        Some(ticket) => Ack::deferred(Box::new(move || wait_applied(ticket))),
+        Some(ticket) => Ack::deferred(wait_applied(ticket)),
         // No geometry thread to apply it: nothing will ever acknowledge.
         None => Ack::immediate(),
     };

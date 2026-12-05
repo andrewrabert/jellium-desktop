@@ -198,7 +198,11 @@ impl jfn_platform_abi::MediaSink for SmtcSink {
     }
 }
 
-pub struct WindowsPlatform;
+pub struct WindowsPlatform {
+    /// The shared runtime, stated by `init`. The backend is installed before
+    /// the runtime exists, so the field is empty until then.
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
+}
 
 impl Platform for WindowsPlatform {
     fn display(&self) -> DisplayBackend {
@@ -223,6 +227,8 @@ impl Platform for WindowsPlatform {
         rt: &tokio::runtime::Handle,
         mpv: *mut c_void,
     ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+        // A second `init` names the same runtime: the first one stands.
+        let _ = self.rt.set(rt.clone());
         win_init(rt, mpv)
     }
 
@@ -275,7 +281,9 @@ impl Platform for WindowsPlatform {
         _placement: jfn_platform_abi::SurfacePlacement,
     ) -> SurfaceHandle {
         let s = crate::render::alloc();
-        crate::render::set_visibility(s, initial).acknowledged();
+        // Applied before the call returns; there is no acknowledgement to
+        // wait for.
+        let _applied = crate::render::set_visibility(s, initial);
         s
     }
 
@@ -345,7 +353,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn on_window_handle_changed(&self, id: i64) {
-        crate::platform::win_on_window_handle_changed(id);
+        // Before `init` there is no composition target to rebind.
+        let Some(rt) = self.rt.get() else {
+            return;
+        };
+        crate::platform::win_on_window_handle_changed(rt, id);
     }
 
     fn set_fullscreen(&self, v: bool) {
@@ -435,5 +447,7 @@ impl Platform for WindowsPlatform {
 }
 
 pub fn make_windows_platform() -> Box<dyn Platform> {
-    Box::new(WindowsPlatform)
+    Box::new(WindowsPlatform {
+        rt: std::sync::OnceLock::new(),
+    })
 }

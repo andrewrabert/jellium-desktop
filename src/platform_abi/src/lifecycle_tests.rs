@@ -187,8 +187,10 @@ fn prepared(outcome: Outcome) -> (&'static Backend, PreparedPlatform) {
     )
 }
 
+/// Multi-thread, as the process's shared runtime is: cleanup's bounded wait
+/// blocks on its handle, and only a worker can drive that wait's timer.
 fn shared_runtime() -> tokio::runtime::Runtime {
-    match tokio::runtime::Builder::new_current_thread()
+    match tokio::runtime::Builder::new_multi_thread()
         .enable_time()
         .build()
     {

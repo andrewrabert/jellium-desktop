@@ -397,11 +397,11 @@ pub(crate) struct Acked {
 }
 
 impl Acked {
-    /// Blocks until the compositor fired the callback, or the connection closed.
-    /// The waiter is a plain thread, never a runtime task.
-    pub(crate) fn wait(self) {
+    /// Resolves once the compositor fired the callback, or the connection
+    /// closed.
+    pub(crate) async fn wait(self) {
         // A dropped sender is a closed connection: resolved either way.
-        let _ = self.resolved.blocking_recv();
+        let _ = self.resolved.await;
     }
 }
 

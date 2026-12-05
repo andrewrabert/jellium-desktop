@@ -290,23 +290,15 @@ pub(crate) fn publish_applied(mark: u64) {
     });
 }
 
-/// Block until the geometry thread has applied `ticket`.
+/// Resolves once the geometry thread has applied `ticket`.
 ///
-/// The caller is a thread outside every runtime, so the wait runs on a
-/// runtime of its own. The receiver reads the mark current at the time it
-/// asks, so a mark published before or during the subscription is never
-/// missed.
-pub(crate) fn wait_applied(ticket: u64) {
+/// The requester awaits it on the runtime it already runs on. The receiver
+/// reads the mark current at the time it asks, so a mark published before or
+/// during the subscription is never missed.
+pub(crate) async fn wait_applied(ticket: u64) {
     let mut applied = FENCE.applied.subscribe();
-    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!(target: "x11", "geometry fence: no runtime to wait on: {e}");
-            return;
-        }
-    };
     // An error means the sender is gone, which the static rules out.
-    let _ = runtime.block_on(applied.wait_for(|mark| *mark >= ticket));
+    let _ = applied.wait_for(|mark| *mark >= ticket).await;
 }
 
 #[cfg(test)]

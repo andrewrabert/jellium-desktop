@@ -43,9 +43,11 @@ static NOTIFIER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Start the notifier thread. Idempotent; runs until [`stop_notifier`].
 ///
-/// The thread owns a private current-thread runtime and enters it only to wait
-/// on `NOTIFY_WAKE`; `notify_window_changed` runs outside it, so a subscriber
-/// may block. `Notify::notify_one` stores a permit when the thread is not
+/// A subscriber of `notify_window_changed` may block, so the notifier keeps a
+/// thread of its own; its body is one async loop on a private current-thread
+/// runtime, whose only wait is `NOTIFY_WAKE`. A subscriber therefore runs on
+/// a thread that is driving a runtime and must not block on another one.
+/// `Notify::notify_one` stores a permit when the thread is not
 /// waiting, so a wake-up raised while it is inside `notify_window_changed` is
 /// not lost; `NotifyState::dirty` coalesces any number of them into one call.
 pub(crate) fn start_notifier() -> std::io::Result<()> {
@@ -61,12 +63,12 @@ pub(crate) fn start_notifier() -> std::io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
     let handle = std::thread::Builder::new()
         .name("jfn-window-notify".into())
-        .spawn(move || run_notifier(&rt))?;
+        .spawn(move || rt.block_on(run_notifier()))?;
     *slot = Some(handle);
     Ok(())
 }
 
-fn run_notifier(rt: &tokio::runtime::Runtime) {
+async fn run_notifier() {
     loop {
         let dirty = {
             let mut st = NOTIFY.lock();
@@ -78,7 +80,7 @@ fn run_notifier(rt: &tokio::runtime::Runtime) {
         if dirty {
             notify_window_changed();
         } else {
-            rt.block_on(NOTIFY_WAKE.notified());
+            NOTIFY_WAKE.notified().await;
         }
     }
 }

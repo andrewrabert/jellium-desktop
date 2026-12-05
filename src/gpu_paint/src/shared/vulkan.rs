@@ -26,8 +26,12 @@ pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: ProducerId) -> bool
 }
 
 /// Open the device with the dmabuf extensions wgpu-hal does not enable itself,
-/// injected through the device-create callback.
-pub(crate) fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+/// injected through the device-create callback. The hal open is synchronous,
+/// so nothing here waits on `_rt`.
+pub(crate) fn open_device(
+    _rt: &tokio::runtime::Handle,
+    adapter: &wgpu::Adapter,
+) -> Result<Opened, SurfaceLost> {
     let limits = adapter.limits();
 
     let (want_import, extra_exts) = unsafe {

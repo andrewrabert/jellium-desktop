@@ -125,7 +125,7 @@ pub(crate) fn init(
     }
 
     if want_gpu_paint {
-        match jfn_gpu_paint::Surfaces::init(None) {
+        match jfn_gpu_paint::Surfaces::init(rt.tokio(), None) {
             Some(gpu) => core.install_gpu_paint(gpu),
             None => {
                 tracing::info!("paint: no usable GPU device; using wl_shm");

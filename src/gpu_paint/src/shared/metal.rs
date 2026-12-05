@@ -8,7 +8,7 @@ use objc2_metal::{
 use wgpu_hal::metal;
 
 use crate::SharedTexture;
-use crate::error::{Kind, SurfaceLost};
+use crate::error::SurfaceLost;
 use crate::shared::{ImportFailed, Imported, Opened};
 
 /// A Mac has one system default Metal device, so there is nothing to name and
@@ -19,14 +19,12 @@ pub(crate) fn adapter_matches(_adapter: &wgpu::Adapter, _want: ProducerId) -> bo
     true
 }
 
-pub(crate) fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
-    // The caller is an init thread that may block, never a runtime worker.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(|e| {
-            tracing::error!("gpu_paint: device request runtime failed: {e}");
-            Kind::NoAdapter
-        })?;
+/// The caller is an init thread that may block, never a runtime worker; the
+/// device request is awaited on `rt`, the shared runtime.
+pub(crate) fn open_device(
+    rt: &tokio::runtime::Handle,
+    adapter: &wgpu::Adapter,
+) -> Result<Opened, SurfaceLost> {
     let (device, queue) = rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("jfn_gpu_paint device"),
         required_features: wgpu::Features::empty(),

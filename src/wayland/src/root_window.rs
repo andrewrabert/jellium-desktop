@@ -857,6 +857,7 @@ fn bind_fractional_scale(
         tracing::warn!(target: "Main", "root window: no wp_fractional_scale_manager_v1; no preferred_scale will arrive");
     }
     let probed = crate::scale_probe::probe_scale_bounded(
+        rt.tokio(),
         crate::scale_probe::ProbeTarget::FirstOutput,
         SCALE_PROBE_TIMEOUT,
     );

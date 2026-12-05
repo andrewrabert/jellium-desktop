@@ -203,7 +203,9 @@ impl WebOverlay {
         if !client.create("") {
             return Err(SyncError::Create);
         }
-        client.surface().set_visibility(Visibility::Shown);
+        client
+            .surface()
+            .set_visibility(&client.session, Visibility::Shown);
         Ok(())
     }
 
@@ -402,11 +404,19 @@ impl WebOverlaySurface {
         Ok(surface)
     }
 
-    pub(crate) fn set_visibility(&self, visibility: Visibility) -> Visibility {
-        self.platform
+    /// Returns once the commit carrying `visibility` has landed. The caller is
+    /// TID_UI, never a runtime thread, so the wait blocks on the session's
+    /// runtime.
+    pub(crate) fn set_visibility(
+        &self,
+        session: &crate::runtime::Session,
+        visibility: Visibility,
+    ) -> Visibility {
+        let commit = self
+            .platform
             .platform()
-            .set_surface_visibility(self.handle, visibility)
-            .acknowledged()
+            .set_surface_visibility(self.handle, visibility);
+        session.block_on(commit.acknowledged())
     }
 
     pub(crate) fn resize(&self, size: SurfaceSize) {
@@ -610,7 +620,11 @@ mod tests {
 
     #[test]
     fn retained_closed_handle_releases_its_platform_dependency() {
-        let session = crate::runtime::Session::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let session = crate::runtime::Session::new(rt.handle());
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);
@@ -631,7 +645,11 @@ mod tests {
 
     #[test]
     fn failed_drain_keeps_the_platform_dependency_for_retry() {
-        let session = crate::runtime::Session::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let session = crate::runtime::Session::new(rt.handle());
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);

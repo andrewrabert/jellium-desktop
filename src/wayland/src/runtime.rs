@@ -20,6 +20,9 @@ use crate::wl_state::{Callbacks, DmabufRegistry, WlState};
 const DECORATION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct WlRuntime {
+    /// The process's shared tokio runtime. The backend's bounded waits in
+    /// synchronous code block on it.
+    tokio: tokio::runtime::Handle,
     paint_request: Option<WlPaintOverride>,
     decorations: OnceLock<DecorationGlobals>,
     window: WindowState,
@@ -39,8 +42,12 @@ pub(crate) struct WlRuntime {
 }
 
 impl WlRuntime {
-    pub(crate) fn install(paint_request: Option<WlPaintOverride>) -> &'static Self {
+    pub(crate) fn install(
+        tokio: &tokio::runtime::Handle,
+        paint_request: Option<WlPaintOverride>,
+    ) -> &'static Self {
         Box::leak(Box::new(Self {
+            tokio: tokio.clone(),
             paint_request,
             decorations: OnceLock::new(),
             window: WindowState::new(),
@@ -58,6 +65,10 @@ impl WlRuntime {
             #[cfg(feature = "kde-palette")]
             palette: crate::kde_palette::Palette::new(),
         }))
+    }
+
+    pub(crate) fn tokio(&self) -> &tokio::runtime::Handle {
+        &self.tokio
     }
 
     pub(crate) fn window(&self) -> &WindowState {
@@ -141,6 +152,7 @@ impl WlRuntime {
     /// the real compositor.
     pub(crate) fn probe_decorations(&self) {
         let _ = self.decorations.set(crate::decoration_probe::probe_bounded(
+            &self.tokio,
             DECORATION_PROBE_TIMEOUT,
         ));
     }
