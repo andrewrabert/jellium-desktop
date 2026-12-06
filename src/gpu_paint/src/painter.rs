@@ -294,20 +294,17 @@ impl Surface {
         self.configured.replace(false)
     }
 
-    /// `metal::Surface::configure` clears `allowsNextDrawableTimeout`
-    /// unconditionally, and on macOS `nextDrawable` runs on the main thread —
-    /// the runloop, every pump on it and input. Unbounded there wedges the app;
-    /// with the timeout back, a drawable that never arrives is a skipped
-    /// frame.
+    /// `metal::Surface::configure` clears `allowsNextDrawableTimeout`, so this
+    /// sets it again: `nextDrawable` runs on the main thread, where an
+    /// unbounded wait wedges the app.
     #[cfg(target_os = "macos")]
     fn after_configure(&self) {
         let Some(layer) = self.metal_layer.0 else {
             return;
         };
         let layer = layer.as_ptr().cast::<objc2::runtime::AnyObject>();
-        // SAFETY: `layer` is a live `CAMetalLayer` — its owner keeps it alive
-        // for the painter's lifetime — and this runs on the layer's owner
-        // thread (see [`MetalLayer`]).
+        // SAFETY: `layer` is a live `CAMetalLayer` that its owner keeps alive
+        // for the painter's lifetime, and this runs on the owner's thread.
         unsafe {
             let _: () = objc2::msg_send![layer, setAllowsNextDrawableTimeout: true];
         }
@@ -350,14 +347,9 @@ impl Surface {
         self.needs_configure = true;
     }
 
-    /// Latch this surface's frame kind, or reject a frame of the other one.
-    ///
-    /// A surface latches its kind from the first frame it presents and will not
-    /// take the other kind afterwards: `Copied` maintains a persistent upload
-    /// texture that a `Shared` frame would leave stale, and the next dirty-only
-    /// frame would then patch onto a base two frames old. A producer fixes its
-    /// kind once, so a mismatch means something upstream is wrong, not that
-    /// this surface is lost — the producer owes the successor.
+    /// Latches this surface's frame kind from its first frame and rejects a
+    /// frame of the other kind: `Copied` keeps an upload texture that a
+    /// `Shared` frame would leave stale. A rejection does not lose the surface.
     fn latch(&mut self, mode: PaintMode) -> Result<(), PresentFailed> {
         match self.mode {
             Some(latched) if latched != mode => Err(PresentFailed::Kind),

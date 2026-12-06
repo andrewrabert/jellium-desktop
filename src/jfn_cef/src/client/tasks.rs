@@ -99,10 +99,11 @@ wrap_task! {
     }
 }
 
-/// Posts the one browser-close task onto TID_UI. A rejected post returns before
-/// ownership transfer, a canceled accepted task is reported by its dropped
-/// reply sender, and a delivered task waits for the client's RAII owner
-/// channel to close after `OnBeforeClose`.
+/// Posts the one browser-close task onto TID_UI and waits for its outcome. If
+/// the post is rejected, this returns before ownership transfers. If CEF
+/// accepts the task and then cancels it, the dropped reply sender reports that.
+/// If the task is delivered, this waits for the client's owner channel to
+/// close, which happens after `OnBeforeClose`.
 pub(crate) async fn post_close_and_wait(
     inner: Arc<Inner>,
     deadline: std::time::Instant,
@@ -110,7 +111,6 @@ pub(crate) async fn post_close_and_wait(
     let owner_disconnected = inner.owner_disconnection();
     let session = Arc::clone(&inner.session);
     let (delivered, delivery) = oneshot::channel();
-    // The CEF task object stays on this side of the wait.
     let accepted = {
         let mut task = CloseTask::new(inner, Arc::new(Mutex::new(Some(delivered))));
         post_ui(&mut task).is_ok()

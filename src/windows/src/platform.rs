@@ -208,26 +208,13 @@ pub(crate) fn win_early_init() {}
 /// Poll interval for [`wait_for_hwnd`]'s bounded retry.
 const HWND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-/// Waits up to 5s for mpv to create its window and publish its window-id,
-/// by retrying a sync libmpv property read — safe here specifically because
-/// this runs as ordinary sequential boot code, not from inside an mpv event
-/// callback (the deadlock risk the sync-API rule in AGENTS.md is about is
-/// reentrancy from a callback, which this isn't).
+/// Waits up to 5s for mpv to create its window and publish its window-id, by
+/// retrying a sync libmpv property read. The sync read is safe in sequential
+/// boot code; the sync-API rule in AGENTS.md is about mpv event callbacks.
 ///
-/// Deliberately never touches `jfn_mpv::api::wait_event_owned`/mpv's shared
-/// event queue, unlike an earlier version of this function: mpv's event
-/// queue is a single destructive-read FIFO, and the boot-critical captured-
-/// background-color handshake (`BACKGROUND_COLOR_REPLY` /
-/// `STARTUP_BACKGROUND_SET_REPLY` in `app.rs`'s `consume_boot_event`) can
-/// land on it at any point during boot. Forwarding events pulled here to
-/// generic ingest — as the earlier version did — would silently swallow
-/// either of those two instead of `wait_for_vo_window` seeing them, which
-/// leaves `BackgroundCapture` stuck below `Applied` forever: `boot_progress`
-/// requires it before anything else, so the whole boot hangs permanently,
-/// not merely falls back to a default background color. A short sleep-poll
-/// is the one safe option against a shared, destructively-read queue.
-///
-/// The pause between polls is a timer the boot task awaits.
+/// Never reads mpv's shared event queue: an event pulled here would never reach
+/// `wait_for_vo_window`, and boot would hang waiting for the background-color
+/// replies.
 async fn wait_for_hwnd() -> Option<HWND> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let Ok(window_id_prop) = std::ffi::CString::new("window-id") else {

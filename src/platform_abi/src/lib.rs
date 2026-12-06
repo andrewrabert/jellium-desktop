@@ -101,9 +101,8 @@ pub async fn main_park_wait() {
     MAIN_PARK.notify_one();
 }
 
-/// Release [`main_park_wait`]. Idempotent and safe from any thread.
+/// Wakes [`main_park_wait`]. The signal stays latched.
 pub fn main_park_signal() {
-    // With no waiter this stores the single permit; a second call is a no-op.
     MAIN_PARK.notify_one();
 }
 
@@ -635,10 +634,8 @@ pub trait Platform: Send + Sync {
     /// Open a filesystem path in the OS file manager.
     fn open_path(&self, path: &Path);
 
-    /// Run `work` to completion without deadlocking work that needs the
-    /// main thread (e.g. mpv's VO uninit doing `DispatchQueue.main.sync`).
-    /// Default awaits `work` inline; macOS drives it on a side thread while
-    /// main pumps its run loop.
+    /// Runs `work` to completion without deadlocking work that needs the main
+    /// thread. The default awaits it inline.
     fn run_blocking(&self, work: blocking::Work) -> LocalBoxFuture<'_, Result<(), BlockingError>> {
         Box::pin(async move {
             work.await;
@@ -829,9 +826,7 @@ impl std::error::Error for PlatformInitError {
 }
 
 struct LeaseState {
-    // Includes the runtime's own lease. Unlike Arc::strong_count, this count
-    // is decremented and published to waiters in one step by
-    // PlatformLease::drop.
+    // Live leases, the runtime's own included.
     count: tokio::sync::watch::Sender<usize>,
 }
 impl LeaseState {
@@ -948,10 +943,7 @@ impl PreparedPlatform {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
         let access = LifecycleAccess { _private: () };
-        // Keep rollback authority even when a backend unwinds after acquiring
-        // resources, whether it unwinds while making its future or in any
-        // poll of it. The application still owns mpv and must terminate it
-        // between backend detachment and post-window cleanup.
+        // Catch a backend unwind so `self` is returned for rollback.
         let made = catch_unwind(AssertUnwindSafe(|| {
             self.platform.init(&access, rt, gpu, mpv)
         }));
@@ -1016,12 +1008,9 @@ impl PlatformRuntime {
     /// }
     /// ```
     ///
-    /// `terminate_window` terminates mpv after backend detachment/cleanup and
-    /// before post-window cleanup. It is never polled while dependents remain alive.
-    /// A busy result returns both owners, including captures of the termination
-    /// future, so callers can release dependencies and retry without destroying
-    /// the window prematurely. New global lease admission stops before a bounded
-    /// wait for existing callbacks; a busy result keeps admission retired.
+    /// `terminate_window` is polled after backend cleanup. While dependents are
+    /// alive, cleanup returns `Busy` and leaves it unpolled. No new lease is
+    /// admitted once cleanup starts.
     pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
     where
         F: Future<Output = Result<(), E>>,

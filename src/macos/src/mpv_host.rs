@@ -7,15 +7,8 @@ use std::ffi::c_int;
 use jfn_platform_abi::{LocalBoxFuture, MpvHost, VoPump, VoWait, WindowDecorations};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
-/// Whether the system's Metal device advertises the Mac2 GPU family.
-///
-/// MoltenVK's MTLHeap (placement-heap) path requires Mac2-class features.
-/// Legacy Intel GPUs — e.g. the Iris Pro 5200, which reports only "Metal
-/// GPUFamily macOS 1" — lack them, and the Apple driver aborts on the
-/// first libplacebo GPU upload when MoltenVK tries to use heaps there.
-/// Probing the live device (rather than matching model names) keeps the
-/// workaround tied to the actual capability. Returns `true` when no Metal
-/// device is present, so a machine we cannot probe keeps the fast path.
+/// Whether MoltenVK may use MTLHeap. Without the Mac2 GPU family the Apple
+/// driver aborts on the first libplacebo upload.
 fn metal_has_mac2_family() -> bool {
     // MTLCreateSystemDefaultDevice resolves through CoreGraphics.
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -42,14 +35,6 @@ impl MpvHost for MacosMpvHost {
             let val = c"true";
             libc::setenv(key.as_ptr(), val.as_ptr(), 1);
 
-            // MoltenVK's MTLHeap path crashes on legacy Metal GPUs: the Apple
-            // Intel driver (e.g. Iris Pro 5200, which reports only "Metal
-            // GPUFamily macOS 1") rejects the heap descriptor and aborts on the
-            // first frame in libplacebo's GPU upload. Placement heaps require
-            // the Mac2 feature set, so disable MoltenVK heaps only where Mac2 is
-            // absent — Apple Silicon and Metal-3-class Intel keep the fast path.
-            // The per-resource MTLBuffer/MTLTexture fallback is correct on every
-            // GPU; the cost is negligible.
             if metal_has_mac2_family() {
                 tracing::debug!(
                     target: "Platform",
@@ -76,12 +61,9 @@ impl MpvHost for MacosMpvHost {
                     std::ptr::null_mut(),
                 );
             }
-            // Block until the main run loop services a source — e.g. the
-            // dispatch block posted by the wakeup callback — never inside
-            // mpv's own blocking wait, which would starve the run loop.
+            // Wait in the main run loop: mpv's blocking wait would starve it.
             loop {
-                // Drain AppKit before testing readiness: draining it after the
-                // check could consume the last queued wake and then park forever.
+                // Pump first: pumping after the check could consume the last wake.
                 crate::macos_pump();
                 if pump.turn(VoWait::Drain).await.is_break() {
                     break;

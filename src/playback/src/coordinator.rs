@@ -1,12 +1,11 @@
-//! Coordinator: owns the single mutable state machine, the worker task, and
-//! the fanout. Producers post inputs from any thread; the worker, a task on
-//! the shared runtime, drains a finite batch of queued inputs, runs
-//! transitions, publishes the canonical snapshot on a watch and hands the
-//! batch to the delivery thread. That thread sends every event and action to
-//! each subscriber's own queue and then makes the built-in deliveries
-//! directly, without holding locks. The built-in deliveries are synchronous
-//! calls into mpv, the platform and CEF, which is why they have a thread of
-//! their own instead of running on the shared runtime.
+//! Coordinator: owns the state machine, the worker task and the fanout.
+//!
+//! Producers post inputs from any thread. The worker, a task on the shared
+//! runtime, runs the transitions, publishes the snapshot on a watch and hands
+//! each batch to the delivery thread. The delivery thread sends the batch to
+//! each subscriber's queue and makes the built-in deliveries. Those are
+//! synchronous calls into mpv, the platform and CEF, so they have a thread of
+//! their own.
 
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -118,8 +117,7 @@ impl PlaybackCoordinator {
         }
     }
 
-    /// Spawn the worker as a task on the shared runtime, and the delivery
-    /// thread it hands its batches to.
+    /// Spawns the worker task on `rt`, and the delivery thread.
     pub fn start(&mut self, rt: &tokio::runtime::Handle) {
         let Some(rx) = self.rx.take() else {
             return;

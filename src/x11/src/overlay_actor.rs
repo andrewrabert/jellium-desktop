@@ -1,8 +1,7 @@
 //! One content actor per overlay surface: the sole owner of pixel upload.
 //!
 //! One thread whose body is an async loop on a private current-thread tokio
-//! runtime, waiting for state the producers coalesce under a lock (mirroring
-//! `jfn_wayland::layer_actor`).
+//! runtime.
 //! It holds a [`ContentSurface`] and so CANNOT configure geometry — the
 //! geometry thread is the sole structure writer. Degradation (GPU present
 //! failure → SHM) happens INSIDE the actor; there is no CEF-thread fallback.
@@ -113,10 +112,8 @@ impl OverlayActor {
             wake: Notify::new(),
         });
         let worker_shared = Arc::clone(&shared);
-        // Presenting blocks, so the worker keeps this thread; its body is one
-        // async loop on a private runtime, whose waits are the wake and the
-        // retry deadline. The runtime is built and dropped on the worker, so
-        // no caller's context ever drops it.
+        // The runtime is built and dropped on the worker, so no caller's context
+        // ever drops it.
         let thread = thread::Builder::new()
             .name("jfn-x11-overlay".into())
             .spawn(move || {

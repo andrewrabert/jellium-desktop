@@ -1,6 +1,3 @@
-//! libEGL.so.1, loaded at runtime through `khronos-egl`'s dynamic instance,
-//! and the X display's EGL as far as naming the DRM render node behind it.
-//!
 //! libEGL and libX11 are both dlopened, so the binary keeps no link dependency
 //! on either.
 
@@ -32,7 +29,6 @@ type FnEglGetPlatformDisplayExt = unsafe extern "C" fn(Enum, *mut c_void, *const
 type FnEglQueryDisplayAttribExt = unsafe extern "C" fn(EGLDisplay, Int, *mut isize) -> c_uint;
 type FnEglQueryDeviceStringExt = unsafe extern "C" fn(*mut c_void, Int) -> *const c_char;
 
-/// A connection to the X server `DISPLAY` names, closed on drop.
 struct XConnection {
     dpy: *mut XDisplay,
     close: FnXCloseDisplay,

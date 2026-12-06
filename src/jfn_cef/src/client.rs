@@ -1,13 +1,8 @@
-//! Browser state.
+//! Browser state: the browser handle the web overlay drives, its size, menu
+//! session and popup, and the CEF calls on TID_UI that act on them.
 //!
-//! Holds the browser handle the web overlay drives, the size it last applied
-//! to it, its menu-session slot, the resize-debounce and the CEF browser ops
-//! dispatch that schedules `WasResized`, `NotifyScreenInfoChanged`,
-//! `Invalidate`, `SetWindowlessFrameRate`, `SendExternalBeginFrame`, and
-//! `ExecuteJavaScript` calls on TID_UI.
-//!
-//! Lifetime model: `Arc<Inner>`, so posted CEF tasks keep a clone alive past
-//! the overlay's own drop.
+//! `Inner` lives in an `Arc`, so posted CEF tasks keep it alive past the
+//! overlay's own drop.
 
 use cef::{Browser, RunContextMenuCallback};
 use parking_lot::Mutex;
@@ -49,8 +44,7 @@ enum PendingNavigation {
 }
 
 pub(crate) struct DeferredNavigation {
-    /// The newest effective navigation not yet submitted to a real main frame;
-    /// an empty vector is absence and the vector contains at most one typed load.
+    /// Holds at most one entry.
     pending: Mutex<Vec<PendingNavigation>>,
     pub(crate) on_event: std::sync::OnceLock<crate::WebEventHandler>,
 }
@@ -187,15 +181,13 @@ pub(crate) struct BrowserState {
 
 pub(crate) struct Inner {
     pub(crate) session: Arc<crate::runtime::Session>,
-    // identity / state queries (slice 1)
     name: Mutex<String>,
     /// Held for as long as CEF owns this client; its drop closes every clone
     /// of `owner_disconnected`.
     _owner_connected: UnboundedReceiver<Infallible>,
     owner_disconnected: UnboundedSender<Infallible>,
-    /// Which navigation this browser's pixels belong to, written on TID_UI
-    /// alone — by the requests bring-up produces and by the main-frame load
-    /// callback — and read on every paint.
+    /// Which navigation this browser's pixels belong to. Written on TID_UI and
+    /// read on every paint.
     painting: Mutex<Painting>,
 
     // Stored cef::Browser captured at LifeSpanHandler::on_after_created.
@@ -206,11 +198,9 @@ pub(crate) struct Inner {
     pending_menu_callback: Mutex<Option<RunContextMenuCallback>>,
     // The one context-menu session slot for this browser.
     menu: Mutex<MenuOwnership>,
-    // The surface owner is shared through CEF's client ownership; its opaque
-    // handle is never copied into this client.
     surface: Arc<WebOverlaySurface>,
 
-    // logical dims + the scale CEF is told about (slice 3)
+    // Logical size.
     width: AtomicI32,
     height: AtomicI32,
     /// The scale the platform reported for the last applied size; `None`
@@ -224,18 +214,15 @@ pub(crate) struct Inner {
     /// The rate the browser is asked to paint at; `None` leaves CEF's default.
     pub(crate) frame_rate: Mutex<Option<FrameRate>>,
 
-    // resize-debounce (slice 3)
+    // Resize debounce.
     resize_scheduled: AtomicBool,
     last_was_resized_ns: AtomicI64,
 
-    // popup state (slice 4). Owned 1:1 with the platform surface; each
-    // CefLayer owns its popup on the platform side. Two-phase reveal: rect
-    // arrives via OnPopupSize, options via the "popupOptions" renderer IPC;
-    // try_show_popup fires when popup_visible + size_received + options_received.
+    // Popup state. The popup is shown once its rect (OnPopupSize) and its
+    // options (the "popupOptions" renderer IPC) have both arrived.
     popup: Mutex<PopupState>,
 
-    /// The newest effective navigation not yet submitted to a real main frame;
-    /// an empty vector is absence and the vector contains at most one typed load.
+    /// The navigation waiting for a main frame.
     deferred_navigation: Arc<DeferredNavigation>,
 
     // app-level callback slots, stored as boxed closures.
@@ -352,7 +339,7 @@ impl Inner {
         self.name.lock().clone()
     }
 
-    /// Closed once this client has been dropped.
+    /// A sender whose `closed()` resolves once this client has been dropped.
     pub(crate) fn owner_disconnection(&self) -> UnboundedSender<Infallible> {
         self.owner_disconnected.clone()
     }
@@ -394,12 +381,8 @@ impl Inner {
     }
 }
 
-/// A frame this browser produced that did not reach the screen is replaced by
-/// one this asks for: the view is invalidated, and where the host drives
-/// frames, the next one is requested.
 impl Inner {
-    /// Records the newest effective page, removes the previous navigation's
-    /// witness immediately, and attempts delivery to the current main frame.
+    /// Records `url` as the page to show and loads it once a main frame exists.
     pub(crate) fn navigate(&self, navigation: crate::Navigation, url: &str) {
         self.deferred_navigation.navigate(navigation, url);
         *self.painting.lock() = Painting::Awaiting {
@@ -409,18 +392,16 @@ impl Inner {
         self.deliver_deferred_navigation();
     }
 
-    /// A main-frame load of `url` finished. It names the navigation only when
-    /// `url` is a page of that navigation's base, so the blank document a
-    /// browser is created with, an `about:` URL, and the page the previous
-    /// navigation left behind each name nothing.
+    /// A main-frame load of `url` finished. It counts for the awaited
+    /// navigation only when `url` is a page of that navigation's base.
     pub(crate) fn note_main_frame_loaded(&self, url: &str) {
         let mut painting = self.painting.lock();
         let previous = std::mem::replace(&mut *painting, Painting::None);
         *painting = previous.loaded(url);
     }
 
-    /// Immediately removes a matching navigation from frames and failures and
-    /// records an intentional blank load until a main frame accepts it.
+    /// Drops `navigation` if it is pending or live, and loads a blank page in
+    /// its place.
     pub(crate) fn abandon_navigation(&self, navigation: crate::Navigation) {
         self.deferred_navigation.abandon(navigation);
         let matched_live_navigation = {

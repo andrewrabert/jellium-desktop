@@ -10,11 +10,11 @@
 //!
 //! The window-system upload paths (X11 MIT-SHM, `wl_shm`, attaching a dmabuf
 //! straight to a `wl_surface`) are not wgpu and are not here. A frame's
-//! producer has only two output paths — CPU pixels and a shared buffer,
-//! selected once per producer — and whether CPU pixels then land via wgpu or
-//! via the compositor is invisible to it. Which also means the fallback belongs
-//! to the caller: this crate reports whether a failure lost the surface
-//! ([`SurfaceLost`]) and the backend decides where to go next.
+//! producer has two output paths, CPU pixels and a shared buffer, and selects
+//! one once. It cannot see whether CPU pixels then land via wgpu or via the
+//! compositor, so the fallback belongs to the caller: this crate reports
+//! whether a failure lost the surface ([`SurfaceLost`]) and the backend decides
+//! where to go next.
 //!
 //! Creating windows, restacking them, placing them, and owning the threads that
 //! drive them all stay with the backends too.

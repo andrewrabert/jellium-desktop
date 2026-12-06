@@ -72,8 +72,6 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 #[must_use = "the application must choose how to handle renderer readiness"]
 pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
-    /// Awaited on the main thread; the wait itself runs wherever the platform
-    /// runs work the main loop must stay serviced for.
     pub async fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,

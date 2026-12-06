@@ -65,22 +65,16 @@ impl Surfaces {
         }
     }
 
-    /// Open the process's wgpu device, on the adapter `display` presents with.
+    /// Opens the process's wgpu device on the adapter that `display` presents
+    /// with.
     ///
-    /// The adapter is chosen here and nowhere else: X11 opens on the render
-    /// node of the X display's EGL, so the device is the one that display's own
-    /// buffers are allocated on, and Wayland takes the best-ranked adapter.
-    ///
-    /// This creates the process's GPU instance — which on X11 must happen
-    /// before anything repoints `DISPLAY` and before mpv init: NVIDIA's Vulkan
-    /// ICD does a lazy, one-time global init on first `vkCreateInstance` that
-    /// includes an internal `XOpenDisplay`. Running it here keeps the ICD's
-    /// connection on the real server and completes before mpv's VO thread is
-    /// spawned, winning the loader-scan race that otherwise crashes NVIDIA
-    /// proprietary (two threads reading a half-populated ICD dispatch table).
-    ///
-    /// wgpu's adapter and device requests are futures; the caller awaits
-    /// them.
+    /// Opening it creates the process's GPU instance. On X11 that must happen
+    /// before anything repoints `DISPLAY` and before mpv init. NVIDIA's Vulkan
+    /// ICD does a lazy, one-time global init on the first `vkCreateInstance`,
+    /// and that init calls `XOpenDisplay`. Running it here keeps the ICD's
+    /// connection on the real server. It also completes before mpv's VO thread
+    /// is spawned; otherwise two threads read a half-populated ICD dispatch
+    /// table and the NVIDIA proprietary driver crashes.
     #[cfg(target_os = "linux")]
     pub async fn open(display: DisplayServer) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
@@ -163,10 +157,8 @@ impl Surfaces {
         })
     }
 
-    /// Whether *this device* can import shared buffers.
-    ///
-    /// The consumer half only. Whether the frames' producer can *make* them is
-    /// a separate question this crate does not answer; callers AND the two.
+    /// Whether this device can import shared buffers. Whether the producer can
+    /// make them is not answered here.
     pub fn can_import_shared(&self) -> bool {
         self.can_import_shared
     }

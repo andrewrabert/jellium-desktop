@@ -412,10 +412,7 @@ impl WebOverlaySurface {
     }
 
     /// Returns once the commit carrying `visibility` has landed. The caller
-    /// is TID_UI. A backend that applied the change within the call leaves
-    /// nothing to wait for; one whose compositor acknowledges the commit
-    /// later holds TID_UI here, blocked on the session's runtime, until it
-    /// has. Those backends run CEF's loop on a thread of CEF's own.
+    /// is TID_UI.
     pub(crate) fn set_visibility(
         &self,
         session: &crate::runtime::Session,

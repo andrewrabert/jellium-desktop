@@ -527,9 +527,6 @@ fn run(
     gpu_failed: Arc<AtomicBool>,
     initial: Visibility,
 ) {
-    // The worker blocks in presents, so it keeps this thread; its body is one
-    // async loop on a runtime of its own, with the timer a held frame's
-    // deadline needs.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -762,9 +759,6 @@ impl Runner {
         }
     }
 
-    /// Presents through the path this runner's backend has: a gpu payload
-    /// reaching a degraded backend goes out as a full shm frame, and an shm
-    /// payload reaching a gpu backend degrades it first.
     fn present(
         &mut self,
         frame: &PendingFrame,

@@ -11,9 +11,8 @@ impl Inner {
             .unwrap_or(false)
     }
 
-    /// Leaves the deferred load untouched without a browser or main frame,
-    /// applies page identity or blank abandonment before frame delivery, and
-    /// clears the deferred load only after invoking the real frame's load.
+    /// Loads the deferred navigation into the main frame, once the browser has
+    /// one.
     pub(super) fn deliver_deferred_navigation(&self) {
         let Some(browser) = self.browser.lock().browser.clone() else {
             return;
@@ -70,8 +69,7 @@ impl Inner {
             );
         }
 
-        // Cloned out before invoking: the callback runs under no lock of this
-        // client and remains available to consecutive CEF-owned browsers.
+        // Cloned out so the callback runs under no lock of this client.
         let created = self.created_callback.lock().clone();
         if let Some(callback) = created {
             callback();
@@ -95,9 +93,8 @@ impl Inner {
         self.menu_reset();
         self.on_deactivated();
 
-        // The callback itself owns this Arc. A successful request transfers a
-        // new client containing that same Arc back to CEF before the old
-        // browser-to-client relationship is released.
+        // A successful request hands CEF a new client holding this same Arc
+        // before the old one is released.
         if self.session.is_active() {
             let _ = self.create("");
         }

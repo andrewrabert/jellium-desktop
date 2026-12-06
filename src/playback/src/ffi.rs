@@ -51,8 +51,6 @@ fn reconcile_window_mode() {
     }
 }
 
-/// The coordinator's own post-transition work: direct calls its delivery
-/// thread makes after it has published a batch to the external subscribers.
 fn register_builtin_sinks(c: &PlaybackCoordinator) {
     c.add_builtin_action_sink(|a: &PlaybackAction| match a.kind {
         PlaybackActionKind::ApplyPendingTrackSelectionAndPlay => {
@@ -67,8 +65,9 @@ fn register_builtin_sinks(c: &PlaybackCoordinator) {
 
 /// Waits for the worker task and the delivery thread to finish.
 pub async fn jfn_playback_shutdown() {
-    // stop() waits for the delivery thread, whose built-in deliveries call post() →
-    // coord_slot; holding the guard across stop() deadlocks.
+    // Take the coordinator out and release the guard before stop(). stop()
+    // waits for the delivery thread, and that thread's built-in deliveries call
+    // post(), which locks coord_slot.
     let coord = coord_slot().lock().take();
     if let Some(mut c) = coord {
         c.stop().await;

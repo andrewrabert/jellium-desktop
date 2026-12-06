@@ -179,23 +179,20 @@ pub struct Actor {
 impl Actor {
     /// Spawns the render thread. It is the sole writer of the swapchain and of
     /// the `CAMetalLayer` / `IDCompositionVisual` / `wl_surface` behind it.
-    /// Presenting blocks, so the thread is its own; its body is one async
-    /// loop on its private current-thread runtime.
     ///
     /// One pass, in order:
     ///   1. drain every queued [`Work`], blocking only when the queue is empty
-    ///      and no deadline is due, so a pointer stream faster than the refresh
-    ///      rate collapses into one pass instead of backing up;
+    ///      and no deadline is due;
     ///   2. build the `UserInterface` from the model;
-    ///   3. `update` it with the drained events followed by
-    ///      `Event::Window(window::Event::RedrawRequested(Instant::now()))` —
-    ///      the event widgets commit hover, press, focus and caret state on;
+    ///   3. `update` it with the drained events followed by a
+    ///      `RedrawRequested`, on which widgets commit hover, press, focus and
+    ///      caret state;
     ///   4. apply every produced message, and every event `update` reported
     ///      ignored, to the model;
     ///   5. if that changed the model, or `update` returned `State::Outdated`,
     ///      begin the next pass immediately and draw nothing this one;
-    ///   6. otherwise acquire a frame, draw into it and present it. Hidden, and
-    ///      on a swapchain that had no frame to give, the pass draws nothing.
+    ///   6. otherwise acquire a frame, draw into it and present it. A hidden
+    ///      overlay, or a swapchain with no frame to give, draws nothing.
     ///
     /// A pass that changed the model re-applies focus to
     /// [`Connect::focus_target`] before drawing, so the URL field keeps its
@@ -952,9 +949,8 @@ impl Loop {
     }
 }
 
-/// Resolves every request that waited for a widget tree, applies the edits
-/// they and earlier passes queued, and opens the edit menu one of them asked
-/// for.
+/// Resolves the requests that waited for a widget tree, applies the queued
+/// edits, and opens the edit menu if one was requested.
 fn resolve_deferred(
     ui: &mut Ui<'_>,
     painter: &mut Painter,
@@ -1032,9 +1028,9 @@ fn retained_settings(
     offset.get().map(|offset| (focused.get(), offset))
 }
 
-/// Runs `update` with the drained events followed by a `RedrawRequested` —
-/// the event widgets commit hover, press, focus and caret state on — and
-/// services the clipboard traffic it produced.
+/// Runs `update` with the drained events followed by a `RedrawRequested`, on
+/// which widgets commit hover, press, focus and caret state. Then services the
+/// clipboard traffic `update` produced.
 fn update_ui(
     ui: &mut Ui<'_>,
     painter: &mut Painter,
@@ -1109,8 +1105,7 @@ enum Painted {
     Requested,
 }
 
-/// The shell overlay's own producer: a deferred acquire with no retry deadline
-/// asks it for the wake that re-runs the pass.
+/// The shell overlay's frame source: `request_frame` queues a `Work::Redraw`.
 struct Redraw(UnboundedSender<Work>);
 
 impl FrameSource for Redraw {
@@ -1197,9 +1192,8 @@ fn apply_queued<'a, Message: 'a>(
     produced
 }
 
-/// Queues the acts `command` becomes for `target`, and requests the clipboard
-/// read that `Paste` needs. An edit chosen from a menu leaves keyboard focus
-/// where it is, so the edit menu acts on an unfocused field on Wayland and X11.
+/// Queues the act for `command` on `target`. `Paste` requests a clipboard
+/// read instead.
 fn queue_edit(
     fields: &Fields,
     target: &Target,
@@ -1437,7 +1431,6 @@ pub(crate) fn window_point(p: Point) -> WindowPoint {
 
 #[cfg(test)]
 mod tests {
-    /// A thread that reports the end of its closure the way the actor does.
     fn reporting(
         body: impl FnOnce() + Send + 'static,
     ) -> (std::thread::JoinHandle<()>, super::oneshot::Receiver<()>) {
@@ -1449,7 +1442,6 @@ mod tests {
         (thread, exited)
     }
 
-    /// The loop's private runtime, as [`super::Actor::spawn`] builds it.
     fn private_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
