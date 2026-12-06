@@ -428,8 +428,10 @@ impl LayerActor {
             s.pending = None;
             s.source = None;
         });
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && let Err(e) = thread.join()
+        {
+            tracing::error!(target: "Main", "layer actor: thread panicked: {e:?}");
         }
     }
 }

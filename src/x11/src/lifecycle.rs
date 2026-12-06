@@ -469,10 +469,13 @@ pub async fn cleanup() {
     if let Some(conn) = crate::x11_state::x11rb_conn() {
         if let Some(colormap) = crate::x11_state::paint().map(|p| p.colormap)
             && colormap != 0
+            && let Err(e) = conn.free_colormap(colormap)
         {
-            let _ = conn.free_colormap(colormap);
+            tracing::warn!("x11 cleanup: free colormap: {e}");
         }
-        let _ = conn.flush();
+        if let Err(e) = conn.flush() {
+            tracing::warn!("x11 cleanup: flush: {e}");
+        }
     }
 
     crate::mpv_proxy::stop().await;

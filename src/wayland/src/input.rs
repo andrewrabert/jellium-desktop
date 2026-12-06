@@ -960,7 +960,9 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
     let wake = Arc::new(Notify::new());
     let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
     let conn = Connection::from_backend(backend);
-    let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
+    let (globals, queue) = registry_queue_init::<State>(&conn)
+        .inspect_err(|e| tracing::error!(target: "Main", "input: registry: {e}"))
+        .ok()?;
     let qh = queue.handle();
 
     let seat_state = SeatState::new(&globals, &qh);
@@ -976,9 +978,16 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
     let cursor_type = Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32));
     let stop = Arc::new(AtomicBool::new(false));
     let (popup_tx, popup_commands) = unbounded_channel();
-    let xdg_shell = XdgShell::bind(&globals, &qh).ok()?;
-    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).ok()?;
-    let pool = smithay_client_toolkit::shm::slot::SlotPool::new(4 * 1024 * 1024, &shm).ok();
+    let xdg_shell = XdgShell::bind(&globals, &qh)
+        .inspect_err(|e| tracing::error!(target: "Main", "input: xdg_wm_base: {e}"))
+        .ok()?;
+    let viewporter: WpViewporter = globals
+        .bind(&qh, 1..=1, ())
+        .inspect_err(|e| tracing::error!(target: "Main", "input: wp_viewporter: {e}"))
+        .ok()?;
+    let pool = smithay_client_toolkit::shm::slot::SlotPool::new(4 * 1024 * 1024, &shm)
+        .inspect_err(|e| tracing::error!(target: "Main", "input: popup shm pool: {e}"))
+        .ok();
     let mut protocol = SeatInput::default();
     let window = rt.root().window()?;
     protocol.register(
@@ -1061,8 +1070,10 @@ impl InputThread {
     pub(crate) fn shutdown(&self, _rt: &'static WlRuntime) {
         self.stop.store(true, Ordering::Relaxed);
         self.wake.notify_one();
-        if let Some(w) = self.worker.lock().take() {
-            let _ = w.join();
+        if let Some(w) = self.worker.lock().take()
+            && let Err(e) = w.join()
+        {
+            tracing::error!(target: "Main", "input: thread panicked: {e:?}");
         }
     }
 }

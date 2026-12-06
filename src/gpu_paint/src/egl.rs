@@ -163,14 +163,16 @@ fn x11_node() -> Result<Option<(i64, i64)>, String> {
     let x11 = X11Display::open(&egl)?;
     let (major, minor) = x11.version();
     tracing::info!("x11 render node: asking the X11 EGL display ({major}.{minor})");
-    Ok(render_node_path(&egl, x11.display())
+    render_node_path(&egl, x11.display())
         .as_deref()
-        .and_then(node_major_minor))
+        .map(node_major_minor)
+        .transpose()
 }
 
-fn node_major_minor(path: &CStr) -> Option<(i64, i64)> {
-    let st = nix::sys::stat::stat(path).ok()?;
+fn node_major_minor(path: &CStr) -> Result<(i64, i64), String> {
+    let st =
+        nix::sys::stat::stat(path).map_err(|e| format!("stat {}: {e}", path.to_string_lossy()))?;
     let major = nix::sys::stat::major(st.st_rdev);
     let minor = nix::sys::stat::minor(st.st_rdev);
-    Some((major as i64, minor as i64))
+    Ok((major as i64, minor as i64))
 }

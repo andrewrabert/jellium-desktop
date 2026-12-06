@@ -52,16 +52,15 @@ pub(crate) type Pending = tokio::sync::oneshot::Receiver<DecorationGlobals>;
 
 /// Starts [`probe`] on a throwaway thread: the round trip blocks indefinitely
 /// if the compositor stalls, so it never runs on the thread that started it.
-/// `None` when the thread could not be spawned.
-pub(crate) fn start() -> Option<Pending> {
+/// An error when the thread could not be spawned.
+pub(crate) fn start() -> std::io::Result<Pending> {
     let (tx, rx) = tokio::sync::oneshot::channel::<DecorationGlobals>();
     std::thread::Builder::new()
         .name("wl-deco-probe".into())
         .spawn(move || {
             let _ = tx.send(probe());
-        })
-        .ok()?;
-    Some(rx)
+        })?;
+    Ok(rx)
 }
 
 /// The answer of a probe that [`start`] started. The probe is abandoned on

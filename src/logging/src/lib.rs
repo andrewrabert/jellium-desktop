@@ -168,44 +168,46 @@ mod imp {
     }
 
     impl StderrCapture {
-        pub(super) fn start() -> Option<Self> {
-            let original = dup(io::stderr()).ok()?;
-            let (pipe_read, pipe_write) = pipe().ok()?;
+        /// `None` where stderr is not captured.
+        pub(super) fn start() -> io::Result<Option<Self>> {
+            let original = dup(io::stderr())?;
+            let (pipe_read, pipe_write) = pipe()?;
             // Only the read end is non-blocking.
-            fcntl(&pipe_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
+            fcntl(&pipe_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
             // A private runtime, because this thread blocks on log writes. Every
             // fallible step precedes the redirect, so a failure leaves stderr
             // untouched.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
-                .build()
-                .ok()?;
+                .build()?;
             let pipe_read = {
                 let _in_rt = rt.enter();
                 // SAFETY: the registration owns the pipe's read end, so the fd
                 // stays open until the registration drops.
-                unsafe { AsyncFd::register_with_interest(pipe_read, Interest::READABLE) }.ok()?
+                unsafe { AsyncFd::register_with_interest(pipe_read, Interest::READABLE) }?
             };
             let (stop, stopped) = oneshot::channel();
 
-            dup2_stderr(&pipe_write).ok()?;
+            dup2_stderr(&pipe_write)?;
             drop(pipe_write);
 
             let join = thread::spawn(move || rt.block_on(capture_loop(pipe_read, stopped)));
 
-            Some(StderrCapture {
+            Ok(Some(StderrCapture {
                 original_fd: Some(original),
                 stop: Some(stop),
                 join: Some(join),
-            })
+            }))
         }
 
         pub(super) fn stop(&mut self) {
             // Order: restore STDERR FIRST (so any concurrent writer drains to
             // the real fd from now on), THEN wake the capture thread, THEN
             // join.
-            if let Some(original) = self.original_fd.take() {
-                let _ = dup2_stderr(&original);
+            if let Some(original) = self.original_fd.take()
+                && let Err(e) = dup2_stderr(&original)
+            {
+                eprintln!("[logging] restoring stderr failed: {e}");
             }
             if let Some(stop) = self.stop.take() {
                 // An Err means the thread already ended on its own.
@@ -312,8 +314,8 @@ mod imp {
     pub(super) struct StderrCapture;
 
     impl StderrCapture {
-        pub(super) fn start() -> Option<Self> {
-            None
+        pub(super) fn start() -> io::Result<Option<Self>> {
+            Ok(None)
         }
         pub(super) fn stop(&mut self) {}
     }
@@ -470,7 +472,10 @@ pub fn jfn_log_init(path: &str, filter: &str) {
     // boundaries in tests), proceed without panicking.
     let _ = tracing::dispatcher::set_global_default(dispatch);
 
-    let stderr_capture = imp::StderrCapture::start();
+    let stderr_capture = imp::StderrCapture::start().unwrap_or_else(|e| {
+        eprintln!("[logging] stderr capture unavailable: {e}");
+        None
+    });
 
     let mut guard = state().lock();
     *guard = Some(State {
