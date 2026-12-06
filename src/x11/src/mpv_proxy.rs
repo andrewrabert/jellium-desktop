@@ -106,9 +106,11 @@ struct ProxyState {
 impl Drop for ProxyState {
     fn drop(&mut self) {
         self.stop.notify_one();
-        let _ = std::fs::remove_file(&self.fs_socket_path);
-        if let Some(p) = &self.xauth_temp {
-            let _ = std::fs::remove_file(p);
+        let paths = std::iter::once(&self.fs_socket_path).chain(&self.xauth_temp);
+        for path in paths {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(target: "x11-proxy", "removing {}: {e}", path.display());
+            }
         }
     }
 }
@@ -299,8 +301,10 @@ pub async fn stop() {
         return;
     };
     taken.stop.notify_one();
-    if let Some(acceptor) = taken.acceptor.take() {
-        let _ = acceptor.await;
+    if let Some(acceptor) = taken.acceptor.take()
+        && let Err(e) = acceptor.await
+    {
+        tracing::error!(target: "x11-proxy", "accept loop did not finish: {e}");
     }
     drop(taken);
 }
@@ -406,9 +410,12 @@ fn accept_one(
         Ok((stream, _)) => {
             let up = upstream.to_vec();
             let roots = roots.clone();
-            let _ = thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("x11-proxy-conn".into())
-                .spawn(move || handle_conn(stream, up, roots));
+                .spawn(move || handle_conn(stream, up, roots))
+            {
+                tracing::error!(target: "x11-proxy", "connection thread spawn: {e}");
+            }
         }
         Err(e) => tracing::debug!(target: "x11-proxy", "accept failed: {e}"),
     }

@@ -787,7 +787,9 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     // must not wait for a scale: some compositors send `preferred_scale` only
     // in response to a commit.
     surface.commit();
-    let _ = conn.flush();
+    if let Err(e) = conn.flush() {
+        tracing::error!(target: "Main", "root window: first commit flush: {e}");
+    }
 
     let _ = rt.root().window.set(window.clone());
 
@@ -939,7 +941,7 @@ fn service_root_requests(state: &mut RootState) -> bool {
 impl RootState {
     /// Repeats the pre-wait steps until none makes progress: one step's
     /// effects can be work for another.
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Result<(), WaylandError> {
         loop {
             let mut progressed = false;
             // An event handler may have queued a command during dispatch.
@@ -960,7 +962,12 @@ impl RootState {
                 break;
             }
         }
-        let _ = self.conn.flush();
+        match self.conn.flush() {
+            // The compositor is behind on our requests; the next turn flushes
+            // again.
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            flushed => flushed,
+        }
     }
 }
 
@@ -1005,7 +1012,7 @@ async fn drive(
         })
         .map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
     loop {
-        state.settle();
+        state.settle().map_err(DispatchError::Backend)?;
         if state.stop.load(Ordering::Relaxed) {
             return Ok(());
         }

@@ -144,7 +144,13 @@ impl WlRuntime {
     /// the real compositor. This starts the probe; the caller that can wait
     /// awaits [`Self::decorations_probed`] before startup goes on.
     pub(crate) fn probe_decorations(&self) {
-        *self.decoration_probe.lock() = crate::decoration_probe::start();
+        *self.decoration_probe.lock() = match crate::decoration_probe::start() {
+            Ok(pending) => Some(pending),
+            Err(e) => {
+                tracing::warn!(target: "Main", "decoration probe: thread spawn: {e}");
+                None
+            }
+        };
     }
 
     /// Waits, within the probe's bound, for the answer of the probe

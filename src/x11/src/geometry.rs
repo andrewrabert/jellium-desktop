@@ -838,7 +838,9 @@ impl GeoLoop {
         }
         watch_window(&conn, root, EventMask::PROPERTY_CHANGE);
         watch_compositor(&conn, root);
-        let _ = conn.flush();
+        if let Err(e) = conn.flush() {
+            tracing::error!(target: "Platform", "geometry: flush: {e}");
+        }
 
         let work = GeoWork::new(boot.scale, &boot);
 
@@ -903,8 +905,12 @@ impl GeoLoop {
     }
 
     fn shutdown(&mut self) {
-        let _ = self.conn.unmap_window(self.parent);
-        let _ = self.conn.flush();
+        if let Err(e) = self.conn.unmap_window(self.parent) {
+            tracing::error!(target: "Platform", "geometry: unmap on shutdown: {e}");
+        }
+        if let Err(e) = self.conn.flush() {
+            tracing::error!(target: "Platform", "geometry: flush on shutdown: {e}");
+        }
         // The loop ends once it sees this phase.
         self.phase = Phase::Stopping;
         // Nothing will apply another command; strand no waiter.

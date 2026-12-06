@@ -643,7 +643,9 @@ fn input_thread_body(mut st: State, stop: &Notify) {
         window: x::Window::new(st.window),
         value_list: &[x::Cw::EventMask(mask)],
     });
-    let _ = st.conn.flush();
+    if let Err(e) = st.conn.flush() {
+        eprintln!("[x11] input event mask flush failed: {e}");
+    }
     crate::selection::install(&st.conn, st.screen_num);
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -690,14 +692,16 @@ fn cursor_thread_body(screen_num: i32, window: u32, mut requests: UnboundedRecei
     let Some(conn) = crate::x11_state::x11rb_conn() else {
         return;
     };
-    let cursor_handle = new_from_default(&*conn).ok().and_then(|db| {
-        X11rbCursorHandle::new(&*conn, screen_num as usize, &db)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-    });
-    if cursor_handle.is_none() {
-        eprintln!("[x11] x11rb cursor handle creation failed");
-    }
+    let cursor_handle = new_from_default(&*conn)
+        .map_err(|e| e.to_string())
+        .and_then(|db| {
+            X11rbCursorHandle::new(&*conn, screen_num as usize, &db)
+                .map_err(|e| e.to_string())?
+                .reply()
+                .map_err(|e| e.to_string())
+        })
+        .inspect_err(|e| eprintln!("[x11] x11rb cursor handle creation failed: {e}"))
+        .ok();
 
     let mut st = CursorState {
         conn,

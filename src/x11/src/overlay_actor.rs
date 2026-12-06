@@ -117,14 +117,15 @@ impl OverlayActor {
         let thread = thread::Builder::new()
             .name("jfn-x11-overlay".into())
             .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                match tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .build()
-                else {
-                    return;
-                };
-                runtime.block_on(run_worker(&worker_shared, &gpu));
+                {
+                    Ok(runtime) => runtime.block_on(run_worker(&worker_shared, &gpu)),
+                    Err(e) => tracing::error!("x11 overlay: worker runtime: {e}"),
+                }
             })
+            .inspect_err(|e| tracing::error!("x11 overlay: worker thread spawn: {e}"))
             .ok();
         Self { shared, thread }
     }
@@ -180,8 +181,14 @@ impl OverlayActor {
     /// the content GC + SHM segments + GPU resources on its own thread.
     pub(crate) fn shutdown(mut self) {
         self.signal_shutdown();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.join_worker();
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(thread) = self.thread.take()
+            && let Err(e) = thread.join()
+        {
+            tracing::error!("x11 overlay: worker thread panicked: {e:?}");
         }
     }
 
@@ -197,9 +204,7 @@ impl Drop for OverlayActor {
     fn drop(&mut self) {
         // Safety net for a dropped-without-shutdown actor.
         self.signal_shutdown();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.join_worker();
     }
 }
 
@@ -539,6 +544,8 @@ fn teardown(backend: Backend, content_conn: Option<&RustConnection>, shared: &Sh
         if let Some(content) = shared.state.lock().content.as_ref() {
             content.free_gc(conn);
         }
-        let _ = conn.flush();
+        if let Err(e) = conn.flush() {
+            tracing::warn!("x11 overlay: teardown flush: {e}");
+        }
     }
 }

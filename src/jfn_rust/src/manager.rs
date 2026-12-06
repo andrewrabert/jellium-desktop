@@ -89,7 +89,11 @@ impl PreparedManager {
     pub async fn release(mut self) {
         self.sender.take();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.await;
+            match worker.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!(target: "Main", "unactivated manager: {e}"),
+                Err(e) => tracing::error!(target: "Main", "unactivated manager: {e}"),
+            }
         }
     }
 }

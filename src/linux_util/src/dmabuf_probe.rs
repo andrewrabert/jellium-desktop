@@ -148,21 +148,30 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
         // EGL_KHR_surfaceless_context.
         let pbuf = egl.create_pbuffer_surface(display, config, &pb_attrs).ok();
 
-        if egl.make_current(display, pbuf, pbuf, Some(ctx)).is_err() {
-            if let Some(pbuf) = pbuf {
-                let _ = egl.destroy_surface(display, pbuf);
+        // Teardown runs on both paths; a failure in it is reported and does
+        // not replace the probe's own answer.
+        let release = || {
+            if let Some(pbuf) = pbuf
+                && let Err(e) = egl.destroy_surface(display, pbuf)
+            {
+                tracing::warn!("dmabuf probe: eglDestroySurface failed: {e}");
             }
-            let _ = egl.destroy_context(display, ctx);
-            return Err("eglMakeCurrent failed".into());
+            if let Err(e) = egl.destroy_context(display, ctx) {
+                tracing::warn!("dmabuf probe: eglDestroyContext failed: {e}");
+            }
+        };
+
+        if let Err(e) = egl.make_current(display, pbuf, pbuf, Some(ctx)) {
+            release();
+            return Err(format!("eglMakeCurrent failed: {e}"));
         }
 
         let gl_result = run_gl_test(&egl, display);
 
-        let _ = egl.make_current(display, None, None, None);
-        if let Some(pbuf) = pbuf {
-            let _ = egl.destroy_surface(display, pbuf);
+        if let Err(e) = egl.make_current(display, None, None, None) {
+            tracing::warn!("dmabuf probe: releasing the context failed: {e}");
         }
-        let _ = egl.destroy_context(display, ctx);
+        release();
 
         gl_result
     })();
@@ -327,6 +336,12 @@ fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
         OFlag::O_RDWR | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
+    .inspect_err(|e| {
+        tracing::warn!(
+            "dmabuf probe: opening render node {}: {e}",
+            node.to_string_lossy()
+        );
+    })
     .ok()?;
     tracing::info!("dmabuf probe using render node: {}", node.to_string_lossy());
     Some(fd)

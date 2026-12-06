@@ -340,7 +340,12 @@ impl State {
                 .and_then(|device| device.data().selection_offer())
                 .and_then(|offer| {
                     let mime = offer.with_mime_types(preferred_mime)?;
-                    offer.receive(mime).ok()
+                    offer
+                        .receive(mime)
+                        .inspect_err(|e| {
+                            tracing::warn!(target: "Main", "selection: primary receive: {e}");
+                        })
+                        .ok()
                 })
                 .map(OwnedFd::from),
         };
@@ -348,7 +353,8 @@ impl State {
             on_done(None);
             return;
         };
-        if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
+        if let Err(e) = fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)) {
+            tracing::warn!(target: "Main", "selection: read pipe: {e}");
             on_done(None);
             return;
         }
@@ -398,7 +404,10 @@ impl State {
                 Ok(n) => read.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break true,
+                Err(e) => {
+                    tracing::warn!(target: "Main", "selection: read: {e}");
+                    break true;
+                }
             }
         };
         if !done {
@@ -410,7 +419,8 @@ impl State {
 
     fn serve_text(&mut self, text: &str, pipe: WritePipe) {
         let fd = OwnedFd::from(pipe);
-        if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
+        if let Err(e) = fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)) {
+            tracing::warn!(target: "Main", "selection: write pipe: {e}");
             return;
         }
         // SAFETY: the registration owns the pipe's write end, so the fd stays
@@ -457,7 +467,10 @@ impl State {
                 Ok(n) => write.written += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break true,
+                Err(e) => {
+                    tracing::warn!(target: "Main", "selection: write: {e}");
+                    break true;
+                }
             }
         };
         if !done {

@@ -183,8 +183,10 @@ mod harness {
         if let Some(stop_tx) = STOP_TX.lock().take() {
             let _ = stop_tx.send(());
         }
-        if let Some(handle) = CONSUMER_HANDLE.lock().take() {
-            let _ = handle.join();
+        if let Some(handle) = CONSUMER_HANDLE.lock().take()
+            && let Err(e) = handle.join()
+        {
+            eprintln!("[playback] media-sink thread panicked: {e:?}");
         }
     }
 
