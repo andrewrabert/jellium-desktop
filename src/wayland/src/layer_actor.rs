@@ -422,17 +422,14 @@ impl LayerActor {
         });
     }
 
-    pub(crate) fn shutdown(mut self) {
+    /// An error is the worker thread's panic.
+    pub(crate) fn shutdown(mut self) -> thread::Result<()> {
         self.mailbox.update(|s| {
             s.shutdown = true;
             s.pending = None;
             s.source = None;
         });
-        if let Some(thread) = self.thread.take()
-            && let Err(e) = thread.join()
-        {
-            tracing::error!(target: "Main", "layer actor: thread panicked: {e:?}");
-        }
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
     }
 }
 

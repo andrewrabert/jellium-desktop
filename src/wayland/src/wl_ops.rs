@@ -90,22 +90,27 @@ pub(crate) fn alloc_surface(
     ptr
 }
 
-pub(crate) fn free_surface(rt: &'static WlRuntime, ptr: *mut PlatformSurface) {
+pub(crate) fn free_surface(
+    rt: &'static WlRuntime,
+    ptr: *mut PlatformSurface,
+) -> Result<(), jfn_platform_abi::DetachError> {
     if ptr.is_null() {
-        return;
+        return Ok(());
     }
 
     // Shut the actor down before taking the lock: Vulkan WSI swapchain teardown
     // dispatches Wayland events, which would deadlock against the held lock.
-    {
+    let joined = {
         let s = unsafe { surface_mut(ptr) };
-        if let Some(actor) = s.layer_actor.take() {
-            actor.shutdown();
-        }
-    }
+        s.layer_actor.take().map_or(Ok(()), |actor| {
+            jfn_platform_abi::DetachError::joined("Wayland layer actor", actor.shutdown())
+        })
+    };
 
     {
-        let Some(mut st) = core(rt) else { return };
+        let Some(mut st) = core(rt) else {
+            return joined;
+        };
         // Drop from stack if still present.
         st.stack.retain(|p| *p != ptr);
 
@@ -129,6 +134,7 @@ pub(crate) fn free_surface(rt: &'static WlRuntime, ptr: *mut PlatformSurface) {
         st.flush();
     }
     unsafe { drop_boxed(ptr) };
+    joined
 }
 
 /// Applies the whole order, bottom first, replacing whatever was applied before.

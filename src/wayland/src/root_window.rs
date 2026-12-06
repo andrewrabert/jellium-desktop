@@ -663,15 +663,15 @@ struct RootThread {
 }
 /// Stop and join the dispatch thread, releasing its `wl_display` read barrier.
 /// Must run before mpv's VO teardown, or that roundtrip deadlocks on the barrier.
-pub(crate) fn cleanup(rt: &'static WlRuntime) {
+/// An error is that thread's panic.
+pub(crate) fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
     let Some(t) = rt.root().thread.get() else {
-        return;
+        return Ok(());
     };
     t.stop.store(true, Ordering::Relaxed);
     rt.root().wake();
-    if let Some(h) = t.handle.lock().take() {
-        let _ = h.join();
-    }
+    let handle = t.handle.lock().take();
+    handle.map_or(Ok(()), JoinHandle::join)
 }
 
 fn vo_display(rt: &WlRuntime) -> Option<crate::app_conn::AppDisplay> {

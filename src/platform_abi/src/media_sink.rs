@@ -8,5 +8,6 @@ pub trait MediaSink: Send + Sync {
     /// register their event delivery with the coordinator here, and
     /// registration on a missing coordinator is silently dropped.
     fn start(&self, instance: &crate::Instance);
-    fn stop(&self);
+    /// An error is the panic of a sink thread that was joined.
+    fn stop(&self) -> std::thread::Result<()>;
 }

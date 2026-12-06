@@ -439,15 +439,19 @@ struct PlaybackCoordination {
     stopped: bool,
 }
 
-struct StoppedPlayback;
+/// How the producers' threads ended when they were joined.
+struct StoppedPlayback {
+    media: std::thread::Result<()>,
+    ingest: std::thread::Result<()>,
+}
 
 impl PlaybackCoordination {
     fn stop(mut self) -> StoppedPlayback {
-        let stopped = StoppedPlayback;
         self.stopped = true;
-        plat().media_session().stop();
-        jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
-        stopped
+        StoppedPlayback {
+            media: plat().media_session().stop(),
+            ingest: jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread(),
+        }
     }
 }
 
@@ -455,15 +459,32 @@ impl PlaybackCoordination {
 impl Drop for PlaybackCoordination {
     fn drop(&mut self) {
         if !self.stopped {
-            plat().media_session().stop();
-            jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
+            let media = plat().media_session().stop();
+            let ingest = jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
+            if media.is_err() || ingest.is_err() {
+                tracing::error!(target: "Main", "a playback producer thread panicked");
+            }
         }
     }
 }
 impl StoppedPlayback {
-    async fn shutdown(self) {
-        jfn_playback::ffi::jfn_playback_shutdown().await;
+    /// Every thread of playback that panicked, the coordinator's included.
+    async fn shutdown(self) -> Vec<CleanupError> {
+        let coordinator = jfn_playback::ffi::jfn_playback_shutdown().await;
+        [
+            joined("media sink", self.media),
+            joined("mpv ingest", self.ingest),
+            joined("playback coordinator", coordinator),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect()
     }
+}
+
+/// A thread joined during cleanup: a failure when it panicked.
+fn joined(thread: &'static str, result: std::thread::Result<()>) -> Result<(), CleanupError> {
+    result.map_err(|_panic| CleanupError::ThreadPanicked(thread))
 }
 
 fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoordination {
@@ -495,6 +516,8 @@ enum CleanupError {
     Termination(String),
     #[error(transparent)]
     Fonts(#[from] crate::shell::FontWarmupError),
+    #[error("{0} thread panicked")]
+    ThreadPanicked(&'static str),
     #[error(transparent)]
     Shell(#[from] crate::shell::ShellShutdownError),
     #[error(transparent)]
@@ -574,7 +597,11 @@ impl MpvRuntime {
             return false;
         }
         self.window_wake.take();
-        jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
+        // [`PlaybackCoordination::stop`] joins these threads first on the
+        // ordinary path, and reports their panic through cleanup.
+        if jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread().is_err() {
+            tracing::error!(target: "Main", "an mpv event thread panicked");
+        }
         true
     }
 }
@@ -805,13 +832,15 @@ impl Services {
         let mut stopped = None;
         let drained = caught(self.drain(&mut stopped)).await;
         let stopped = stopped.or_else(|| self.playback.take().map(PlaybackCoordination::stop));
-        if let Some(playback) = stopped {
-            playback.shutdown().await;
-        }
-        let failures = match drained {
+        let playback = match stopped {
+            Some(playback) => playback.shutdown().await,
+            None => Vec::new(),
+        };
+        let mut failures = match drained {
             Ok(failures) => failures,
             Err(panic) => std::panic::resume_unwind(panic),
         };
+        failures.extend(playback);
         if failures.is_empty() {
             Ok(())
         } else {
@@ -834,7 +863,12 @@ impl Services {
         }
         jfn_color::theme::jfn_theme_color_shutdown();
         *stopped = self.playback.take().map(PlaybackCoordination::stop);
-        jfn_config::settings_shutdown_save_worker();
+        if let Err(error) = joined(
+            "config save worker",
+            jfn_config::settings_shutdown_save_worker(),
+        ) {
+            failures.push(error);
+        }
         if let Some(shell) = self.shell.take()
             && let Err(error) = shell.shutdown().await
         {

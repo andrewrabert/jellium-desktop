@@ -1066,15 +1066,12 @@ impl InputThread {
     }
 
     /// Stop the worker and join it. Idempotent: a second call finds the join
-    /// handle already taken.
-    pub(crate) fn shutdown(&self, _rt: &'static WlRuntime) {
+    /// handle already taken. An error is the worker's panic.
+    pub(crate) fn shutdown(&self, _rt: &'static WlRuntime) -> thread::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         self.wake.notify_one();
-        if let Some(w) = self.worker.lock().take()
-            && let Err(e) = w.join()
-        {
-            tracing::error!(target: "Main", "input: thread panicked: {e:?}");
-        }
+        let worker = self.worker.lock().take();
+        worker.map_or(Ok(()), JoinHandle::join)
     }
 }
 

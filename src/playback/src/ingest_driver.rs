@@ -390,14 +390,14 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
     true
 }
 
-/// Stop the drain loop, then join the ingest thread. Idempotent.
-pub fn jfn_playback_stop_mpv_event_thread() {
+/// Stop the drain loop, then join the ingest thread. Idempotent. An error is
+/// the panic of either thread.
+pub fn jfn_playback_stop_mpv_event_thread() -> std::thread::Result<()> {
     let entry = event_thread_slot().lock().take();
-    let Some(mut t) = entry else { return };
-    t.events.stop();
-    if let Some(join) = t.join.take() {
-        let _ = join.join();
-    }
+    let Some(mut t) = entry else { return Ok(()) };
+    let events = t.events.stop();
+    let ingest = t.join.take().map_or(Ok(()), std::thread::JoinHandle::join);
+    events.and(ingest)
 }
 
 /// Body of the ingest thread. It makes synchronous platform calls, so it

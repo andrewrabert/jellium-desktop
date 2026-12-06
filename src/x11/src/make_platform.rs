@@ -68,10 +68,7 @@ impl Platform for X11Platform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
-        Box::pin(async {
-            crate::lifecycle::cleanup().await;
-            Ok(())
-        })
+        Box::pin(crate::lifecycle::cleanup())
     }
 
     // Runs after mpv_terminate_destroy: mpv's embedded window is gone, so the
@@ -98,8 +95,8 @@ impl Platform for X11Platform {
         surface::alloc_surface(initial, std::sync::Arc::clone(gpu)).to_handle()
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
-        surface::free_surface(SurfaceId::from_handle(s));
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
+        surface::free_surface(SurfaceId::from_handle(s))
     }
 
     fn surface_present<'a>(

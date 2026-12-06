@@ -480,8 +480,8 @@ impl jfn_platform_abi::MediaSink for NowPlayingSink {
         jfn_macos_sink::jfn_macos_sink_start();
     }
 
-    fn stop(&self) {
-        jfn_macos_sink::jfn_macos_sink_stop();
+    fn stop(&self) -> std::thread::Result<()> {
+        jfn_macos_sink::jfn_macos_sink_stop()
     }
 }
 
@@ -587,8 +587,9 @@ impl Platform for MacosPlatform {
         SurfaceHandle::from_ptr(macos_alloc_surface(initial, std::sync::Arc::clone(gpu)))
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         macos_free_surface(s.as_ptr());
+        Ok(())
     }
 
     fn surface_present<'a>(

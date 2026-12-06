@@ -36,13 +36,12 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn join(&mut self) {
+    /// An error is the geometry thread's panic.
+    pub fn join(&mut self) -> std::thread::Result<()> {
         self.stop.notify_one();
-        if let Some(j) = self.join.take()
-            && let Err(e) = j.join()
-        {
-            eprintln!("[x11] geometry thread panicked: {e:?}");
-        }
+        self.join
+            .take()
+            .map_or(Ok(()), std::thread::JoinHandle::join)
     }
 }
 
@@ -153,12 +152,12 @@ pub fn start(
     });
 }
 
-pub fn cleanup() {
+/// An error is the geometry thread's panic.
+pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
-    if let Some(h) = g.as_mut() {
-        h.join();
-    }
+    let joined = g.as_mut().map_or(Ok(()), Handle::join);
     *g = None;
+    joined
 }
 
 // ===================================================================

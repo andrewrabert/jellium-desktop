@@ -328,7 +328,9 @@ pub(crate) async fn win_on_window_handle_changed(id: i64) {
         tracing::error!("VO composition target rebind failed: {error}");
     }
     crate::input::jfn_input_windows_recreate(raw);
-    jfn_windows_sink::jfn_windows_sink_stop();
+    if jfn_windows_sink::jfn_windows_sink_stop().is_err() {
+        tracing::error!("media sink thread panicked before the VO window rebind");
+    }
     jfn_windows_sink::jfn_windows_sink_start_for(raw as isize);
     if let Err(error) = crate::window::republish() {
         tracing::error!("VO window sample failed: {error}");

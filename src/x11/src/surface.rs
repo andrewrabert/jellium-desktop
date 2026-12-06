@@ -39,12 +39,14 @@ pub fn alloc_surface(
 /// destroy the window. Order: (1) remove from the registry (invalidates the
 /// public id), (2) stop+join the actor (frees content resources), (3) enqueue
 /// structure teardown on the geometry owner.
-pub fn free_surface(id: SurfaceId) {
+/// An error is the content actor's panic.
+pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> {
     let record = registry().lock().remove(id);
-    if let Some(record) = record {
-        record.actor.shutdown();
-    }
+    let joined = record.map_or(Ok(()), |record| {
+        jfn_platform_abi::DetachError::joined("X11 overlay worker", record.actor.shutdown())
+    });
     let _ = enqueue(GeometryCommand::Destroy { id });
+    joined
 }
 
 /// Hand `frame` to this surface's content actor, or give it back when the

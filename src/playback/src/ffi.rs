@@ -63,14 +63,16 @@ fn register_builtin_sinks(c: &PlaybackCoordinator) {
     c.add_builtin_event_sink(crate::theme_color_sink::deliver);
 }
 
-/// Waits for the worker task and the delivery thread to finish.
-pub async fn jfn_playback_shutdown() {
+/// Waits for the worker task and the delivery thread to finish. An error is
+/// the panic of either.
+pub async fn jfn_playback_shutdown() -> std::thread::Result<()> {
     // Take the coordinator out and release the guard before stop(). stop()
     // waits for the delivery thread, and that thread's built-in deliveries call
     // post(), which locks coord_slot.
     let coord = coord_slot().lock().take();
-    if let Some(mut c) = coord {
-        c.stop().await;
+    match coord {
+        Some(mut c) => c.stop().await,
+        None => Ok(()),
     }
 }
 

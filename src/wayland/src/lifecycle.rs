@@ -154,7 +154,8 @@ pub(crate) async fn init(
 
 pub(crate) async fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
-) -> Result<(), jfn_platform_abi::MenuShutdownError> {
+) -> Result<(), jfn_platform_abi::DetachError> {
+    use jfn_platform_abi::DetachError;
     // KDE palette: KWin atomically drops the palette object with the
     // window. The scheme file is unlinked separately via
     // kde_palette::post_window_cleanup after mpv tears down the surface.
@@ -164,12 +165,16 @@ pub(crate) async fn cleanup(
     // the root thread's queue.
     let menu = rt
         .menu()
-        .map_or(Ok(()), jfn_platform_abi::MenuHost::shutdown);
+        .map_or(Ok(()), jfn_platform_abi::MenuHost::shutdown)
+        .map_err(|e| DetachError::new("Wayland menu shutdown", e));
     // Stop the app-owned toplevel thread before mpv's VO-teardown roundtrip;
     // otherwise it holds a wl_display read barrier and the roundtrip hangs when
     // no video ever played (a quiet display never wakes its poll).
-    crate::root_window::cleanup(rt);
-    crate::input_lifecycle::lifecycle_cleanup(rt);
+    let root = DetachError::joined("Wayland root window", crate::root_window::cleanup(rt));
+    let input = DetachError::joined(
+        "Wayland input",
+        crate::input_lifecycle::lifecycle_cleanup(rt),
+    );
     // WlState lives until process exit.
-    menu
+    DetachError::first([menu, root, input])
 }

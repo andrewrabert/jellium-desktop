@@ -41,10 +41,9 @@ pub fn lifecycle_init(rt: &'static crate::runtime::WlRuntime, display: *mut c_vo
     let _ = rt.set_input(thread);
 }
 
-pub fn lifecycle_cleanup(rt: &'static crate::runtime::WlRuntime) {
-    if let Some(input) = rt.input() {
-        input.shutdown(rt);
-    }
+/// An error is the input thread's panic.
+pub fn lifecycle_cleanup(rt: &'static crate::runtime::WlRuntime) -> std::thread::Result<()> {
+    rt.input().map_or(Ok(()), |input| input.shutdown(rt))
 }
 
 pub fn set_cursor_active(rt: &crate::runtime::WlRuntime, shape: CursorShape) {

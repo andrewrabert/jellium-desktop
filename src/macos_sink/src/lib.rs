@@ -47,8 +47,8 @@ pub fn jfn_macos_sink_start() {
     sink_core::run_sink("macos-sink", MacosSink::default);
 }
 
-pub fn jfn_macos_sink_stop() {
-    sink_core::stop();
+pub fn jfn_macos_sink_stop() -> std::thread::Result<()> {
+    sink_core::stop()
 }
 
 // =====================================================================

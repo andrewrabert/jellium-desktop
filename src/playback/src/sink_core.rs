@@ -178,16 +178,14 @@ mod harness {
     }
 
     /// Signal the consumer to stop and block until its thread has actually
-    /// drained, torn down and exited. No-op if not running.
-    pub fn stop() {
+    /// drained, torn down and exited. No-op if not running. An error is that
+    /// thread's panic.
+    pub fn stop() -> std::thread::Result<()> {
         if let Some(stop_tx) = STOP_TX.lock().take() {
             let _ = stop_tx.send(());
         }
-        if let Some(handle) = CONSUMER_HANDLE.lock().take()
-            && let Err(e) = handle.join()
-        {
-            eprintln!("[playback] media-sink thread panicked: {e:?}");
-        }
+        let handle = CONSUMER_HANDLE.lock().take();
+        handle.map_or(Ok(()), std::thread::JoinHandle::join)
     }
 
     /// Body of the consumer thread. The sink is thread-affine, so it keeps

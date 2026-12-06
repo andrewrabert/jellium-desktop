@@ -17,12 +17,12 @@ pub fn start(parent: u32) {
     }
 }
 
-pub fn cleanup() {
+/// An error is the panic of an input thread.
+pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
-    if let Some(h) = g.as_mut() {
-        h.join();
-    }
+    let joined = g.as_mut().map_or(Ok(()), |h| h.join());
     *g = None;
+    joined
 }
 
 pub fn set_cursor_active(shape: CursorShape) {

@@ -178,10 +178,11 @@ impl OverlayActor {
     }
 
     /// Deterministic teardown: signal shutdown and join the worker, which frees
-    /// the content GC + SHM segments + GPU resources on its own thread.
-    pub(crate) fn shutdown(mut self) {
+    /// the content GC + SHM segments + GPU resources on its own thread. An
+    /// error is the worker's panic.
+    pub(crate) fn shutdown(mut self) -> thread::Result<()> {
         self.signal_shutdown();
-        self.join_worker();
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
     }
 
     fn join_worker(&mut self) {

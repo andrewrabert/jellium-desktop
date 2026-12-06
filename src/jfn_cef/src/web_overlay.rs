@@ -493,8 +493,14 @@ impl Drop for WebOverlaySurface {
                 &format!("web overlay unstacking: {e}"),
             );
         }
-        if !self.handle.is_none() {
-            self.platform.platform().free_surface(self.handle);
+        if !self.handle.is_none()
+            && let Err(e) = self.platform.platform().free_surface(self.handle)
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("web overlay surface: {e}"),
+            );
         }
     }
 }
