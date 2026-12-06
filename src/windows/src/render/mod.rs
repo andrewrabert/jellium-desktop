@@ -28,6 +28,7 @@ mod device;
 mod layer;
 
 use std::ffi::c_int;
+use std::sync::Arc;
 
 use jfn_gpu_paint::{FrameSize, Pixels, WindowTarget};
 use jfn_platform_abi::{
@@ -78,8 +79,8 @@ impl Entry {
         }
         Ok(Entry {
             id,
-            content: Layer::new(content),
-            popup: Layer::new(popup),
+            content: Layer::new(content, Arc::clone(devices.paint_device())),
+            popup: Layer::new(popup, Arc::clone(devices.paint_device())),
         })
     }
 
@@ -144,16 +145,14 @@ unsafe impl Send for Registry {}
 
 static STATE: Mutex<Registry> = Mutex::new(Registry::new());
 
-/// Build the DComp device, HWND target, and root visual. Partial device state
-/// is dropped on failure; errors retain the native operation's cause.
-pub(crate) async fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError> {
+/// Build the DComp device, HWND target, and root visual, and take the
+/// process's wgpu device `gpu` for every layer's swapchain. Partial device
+/// state is dropped on failure; errors retain the native operation's cause.
+pub(crate) fn init(
+    hwnd: HWND,
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
-    if !jfn_gpu_paint::any_adapter().await {
-        return Err(Error::backend(
-            "DirectComposition adapter selection",
-            "no usable GPU adapter",
-        ));
-    }
     let mut st = STATE.lock();
     if st.devices.is_some() {
         return Err(Error::backend(
@@ -162,7 +161,7 @@ pub(crate) async fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformIni
         ));
     }
     st.devices = Some(
-        Devices::create(hwnd)
+        Devices::create(hwnd, gpu)
             .map_err(|e| Error::backend("DirectComposition device creation", e))?,
     );
     Ok(())

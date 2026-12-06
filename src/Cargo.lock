@@ -2375,6 +2375,8 @@ name = "jfn-gpu-paint"
 version = "0.1.0-dev"
 dependencies = [
  "ash",
+ "khronos-egl",
+ "libloading 0.9.1",
  "nix",
  "objc2",
  "objc2-io-surface",
@@ -2382,7 +2384,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "raw-window-handle",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "trybuild",
  "wgpu",
@@ -2439,6 +2440,7 @@ dependencies = [
  "cursor-icon",
  "drm-fourcc",
  "iced_graphics",
+ "jfn-gpu-paint",
  "jfn-input",
  "jfn-mpv",
  "jfn-platform-abi",

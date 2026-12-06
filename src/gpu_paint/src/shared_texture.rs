@@ -1,6 +1,7 @@
-//! A CEF accelerated-paint texture, selected statically per platform.
+//! A shared-texture frame, selected statically per platform.
 //!
-//! CEF reclaims the resources backing a frame when the paint callback returns.
+//! The producer reclaims the resources backing a frame when its paint callback
+//! returns.
 //! The Linux constructor therefore receives already-duplicated plane fds;
 //! Windows and macOS consume their borrowed handles inline during the callback.
 

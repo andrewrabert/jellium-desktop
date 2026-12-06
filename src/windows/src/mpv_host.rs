@@ -5,10 +5,11 @@ use jfn_platform_abi::{LocalBoxFuture, MpvHost, WindowDecorations};
 pub(crate) struct WindowsMpvHost;
 
 impl MpvHost for WindowsMpvHost {
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         _configured: Option<WindowDecorations>,
-    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::PlatformInitError>> {
+        _gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         unsafe {
             std::env::set_var("MPV_WINDOW_ICON", "IDI_ICON1");
         }

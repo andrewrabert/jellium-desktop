@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 use crate::shell::metadata::ApplicationMetadata;
 use clap::Parser;
@@ -159,7 +160,9 @@ fn wake_mpv_on_window_change() -> jfn_platform_abi::WindowSubscription {
     jfn_platform_abi::subscribe_window_changed(jfn_mpv::api::jfn_mpv_wakeup)
 }
 
-async fn setup_mpv_environment() -> Result<(), jfn_platform_abi::PlatformInitError> {
+async fn setup_mpv_environment(
+    gpu: &jfn_gpu_paint::Surfaces,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     let mpv_home = jfn_paths::mpv_home();
     unsafe {
         std::env::set_var("MPV_HOME", &mpv_home);
@@ -167,7 +170,7 @@ async fn setup_mpv_environment() -> Result<(), jfn_platform_abi::PlatformInitErr
 
     plat()
         .mpv_host()
-        .prepare(jfn_config::configured_window_decorations())
+        .prepare(jfn_config::configured_window_decorations(), gpu)
         .await
 }
 
@@ -404,6 +407,7 @@ fn initialize_cef(
     rt: &tokio::runtime::Handle,
     runtime: BrowserCef,
     platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
     let shared_textures = plat().shared_texture_supported() && !opts.disable_gpu_compositing;
@@ -411,6 +415,7 @@ fn initialize_cef(
     let started = std::time::Instant::now();
     let runtime = runtime.initialize(
         platform,
+        gpu,
         rt,
         jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
@@ -597,10 +602,14 @@ struct PreparedNative {
 struct MpvNative {
     prepared: jfn_platform_abi::PreparedPlatform,
     mpv: MpvRuntime,
+    /// The process's GPU device, opened before the mpv host was prepared.
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 struct InitializedNative {
     platform: jfn_platform_abi::PlatformRuntime,
     mpv: MpvRuntime,
+    /// The process's GPU device, which the platform was initialized with.
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 trait NativePhase {
     async fn cleanup(self) -> Result<(), CleanupErrors>;
@@ -649,7 +658,9 @@ impl NativePhase for PreparedNative {
 }
 impl NativePhase for MpvNative {
     async fn cleanup(self) -> Result<(), CleanupErrors> {
-        let Self { prepared, mut mpv } = self;
+        let Self {
+            prepared, mut mpv, ..
+        } = self;
         let cleaned = caught(async {
             match prepared.cleanup(mpv.stop()).await {
                 Ok(()) => Ok(()),
@@ -667,7 +678,9 @@ impl NativePhase for MpvNative {
 }
 impl NativePhase for InitializedNative {
     async fn cleanup(self) -> Result<(), CleanupErrors> {
-        let Self { platform, mut mpv } = self;
+        let Self {
+            platform, mut mpv, ..
+        } = self;
         platform.platform().set_idle_inhibit(IdleInhibitLevel::None);
         let cleaned = caught(async {
             let failure = match platform.cleanup(mpv.stop()).await {
@@ -742,11 +755,15 @@ struct StartupResources<P: NativePhase> {
 }
 impl StartupResources<PreparedNative> {
     /// The next phase's resources; what stays behind has nothing to tear down.
-    fn with_mpv(&mut self, mpv: MpvRuntime) -> StartupResources<MpvNative> {
+    fn with_mpv(
+        &mut self,
+        mpv: MpvRuntime,
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
+    ) -> StartupResources<MpvNative> {
         let PreparedNative { prepared } = self.native.take();
         StartupResources {
             services: self.services.advance(),
-            native: NativeOwner(Some(MpvNative { prepared, mpv })),
+            native: NativeOwner(Some(MpvNative { prepared, mpv, gpu })),
         }
     }
 }
@@ -757,14 +774,15 @@ impl StartupResources<MpvNative> {
         &mut self,
         rt: &tokio::runtime::Handle,
     ) -> Result<StartupResources<InitializedNative>, jfn_platform_abi::PlatformInitError> {
-        let MpvNative { prepared, mpv } = self.native.take();
-        match prepared.initialize(rt, mpv.raw().cast()).await {
+        let MpvNative { prepared, mpv, gpu } = self.native.take();
+        let initialized = prepared.initialize(rt, Arc::clone(&gpu), mpv.raw().cast());
+        match initialized.await {
             Ok(platform) => Ok(StartupResources {
                 services: self.services.advance(),
-                native: NativeOwner(Some(InitializedNative { platform, mpv })),
+                native: NativeOwner(Some(InitializedNative { platform, mpv, gpu })),
             }),
             Err((error, prepared)) => {
-                self.native.0 = Some(MpvNative { prepared, mpv });
+                self.native.0 = Some(MpvNative { prepared, mpv, gpu });
                 Err(error)
             }
         }
@@ -1169,6 +1187,9 @@ async fn run_process(
     cef_runtime: BrowserCef,
     metadata: ApplicationMetadata,
 ) -> c_int {
+    #[cfg(target_os = "linux")]
+    let display = crate::platform_install::install_from_cli(cli, rt).await;
+    #[cfg(not(target_os = "linux"))]
     crate::platform_install::install_from_cli(cli, rt).await;
 
     let _ = crate::window_geometry::controller();
@@ -1186,7 +1207,13 @@ async fn run_process(
     // The accept loop lives on the runtime's workers while `run_app` keeps the
     // main thread in the native loop.
     match Listener::try_start(&instance, jfn_instance_ipc::jfn::handle).await {
-        Start::Started(_listener) => run_app(rt, &instance, opts, cef_runtime, metadata).await,
+        Start::Started(_listener) => {
+            #[cfg(target_os = "linux")]
+            let running = run_app(rt, &instance, opts, cef_runtime, metadata, display);
+            #[cfg(not(target_os = "linux"))]
+            let running = run_app(rt, &instance, opts, cef_runtime, metadata);
+            running.await
+        }
         Start::AlreadyRunning => notify_running(&instance).await,
         Start::Failed(e) => {
             tracing::error!(target: "Main", "could not start instance IPC: {e}");
@@ -1238,6 +1265,7 @@ async fn run_app(
     opts: StartupOptions,
     runtime: BrowserCef,
     metadata: ApplicationMetadata,
+    #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
 ) -> c_int {
     let prepared = match jfn_platform_abi::PreparedPlatform::claim(plat()) {
         Ok(prepared) => prepared,
@@ -1256,15 +1284,19 @@ async fn run_app(
         },
         native: NativeOwner(Some(PreparedNative { prepared })),
     };
-    let outcome = caught(start_prepared(
+    #[cfg(target_os = "linux")]
+    let starting = start_prepared(
         rt,
         instance,
         &opts,
         runtime,
         metadata,
+        display,
         &mut resources,
-    ))
-    .await;
+    );
+    #[cfg(not(target_os = "linux"))]
+    let starting = start_prepared(rt, instance, &opts, runtime, metadata, &mut resources);
+    let outcome = caught(starting).await;
     resources.leave(outcome).await
 }
 
@@ -1275,6 +1307,7 @@ async fn start_prepared(
     opts: &StartupOptions,
     runtime: BrowserCef,
     metadata: ApplicationMetadata,
+    #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
     resources: &mut StartupResources<PreparedNative>,
 ) -> c_int {
     // Boot geometry resolves before the host prepare so its display probes
@@ -1293,7 +1326,22 @@ async fn start_prepared(
     };
     let mpv_boot = plat().window_owner().apply_boot_geometry(&boot);
 
-    if let Err(error) = setup_mpv_environment().await {
+    // The process's one GPU device, held from here for the life of the app.
+    // It opens before the host prepare so that the GPU instance it creates
+    // exists before anything the prepare installs — see `Surfaces::open`.
+    #[cfg(target_os = "linux")]
+    let opened = jfn_gpu_paint::Surfaces::open(display).await;
+    #[cfg(not(target_os = "linux"))]
+    let opened = jfn_gpu_paint::Surfaces::open().await;
+    let gpu = match opened {
+        Ok(gpu) => Arc::new(gpu),
+        Err(error) => {
+            tracing::error!(target: "Main", "GPU device: {error}");
+            return EXIT_FAILURE;
+        }
+    };
+
+    if let Err(error) = setup_mpv_environment(&gpu).await {
         tracing::error!(target: "Main", "{error}");
         return EXIT_FAILURE;
     }
@@ -1327,7 +1375,7 @@ async fn start_prepared(
         tracing::error!(target: "Main", "mpv handle init failed");
         return EXIT_FAILURE;
     };
-    let mut resources = resources.with_mpv(mpv);
+    let mut resources = resources.with_mpv(mpv, Arc::clone(&gpu));
     tracing::info!(target: "Main",
         "[FLOW] mpv handle initialized in {} ms", mpv_started.elapsed().as_millis());
     let outcome = caught(start_mpv(
@@ -1403,11 +1451,17 @@ async fn start_initialized(
 ) -> c_int {
     let boot = BackgroundCapture::Pending;
     let platform = &resources.native.get().platform;
+    let gpu = &resources.native.get().gpu;
     tracing::info!(target: "Main", "Platform init ok");
     jfn_platform_abi::set_about_handler(crate::shell::shell_open_about);
     jfn_platform_abi::set_client_settings_handler(crate::shell::shell_open_client_settings);
-    let shell_started =
-        crate::shell::shell_start(platform, metadata, crate::app_menu::shell_actions()).await;
+    let shell_started = crate::shell::shell_start(
+        platform,
+        Arc::clone(gpu),
+        metadata,
+        crate::app_menu::shell_actions(),
+    )
+    .await;
     let shell_readiness = match shell_started {
         Ok((shell, readiness)) => {
             resources.services.shell = Some(shell);
@@ -1431,7 +1485,7 @@ async fn start_initialized(
     // allows it, it runs while the core thread builds the VO and its GPU
     // context instead of after.
     let deferred = if plat().cef_init_precedes_mpv_window() {
-        match initialize_cef(rt, runtime, platform, opts) {
+        match initialize_cef(rt, runtime, platform, gpu, opts) {
             Ok(cef) => {
                 resources.services.cef = Some(cef);
                 None
@@ -1658,8 +1712,8 @@ async fn run_with_cef(
     }
     publish_device_profile(mpv_raw);
     if let Some(runtime) = deferred {
-        let platform = &resources.native.get().platform;
-        match initialize_cef(rt, runtime, platform, opts) {
+        let native = resources.native.get();
+        match initialize_cef(rt, runtime, &native.platform, &native.gpu, opts) {
             Ok(cef) => resources.services.cef = Some(cef),
             Err(error) => {
                 tracing::error!(target: "Main", "{error}");

@@ -99,7 +99,9 @@ pub(crate) struct OverlayActor {
 }
 
 impl OverlayActor {
-    pub(crate) fn new() -> Self {
+    /// `gpu` is the process's GPU device; the worker builds this overlay's
+    /// painter on it.
+    pub(crate) fn new(gpu: Arc<jfn_gpu_paint::Surfaces>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(OverlayState {
                 pending: None,
@@ -124,7 +126,7 @@ impl OverlayActor {
                 else {
                     return;
                 };
-                runtime.block_on(run_worker(&worker_shared));
+                runtime.block_on(run_worker(&worker_shared, &gpu));
             })
             .ok();
         Self { shared, thread }
@@ -215,16 +217,8 @@ struct ShmState {
 }
 
 enum Backend {
-    Gpu(Option<Box<jfn_gpu_paint::Surface<'static>>>),
+    Gpu(Option<Box<jfn_gpu_paint::Surface>>),
     Shm(ShmState),
-}
-
-fn initial_backend() -> Backend {
-    if crate::paint::gpu().is_some() {
-        Backend::Gpu(None)
-    } else {
-        Backend::Shm(ShmState::default())
-    }
 }
 
 /// What one iteration did with the frame it took.
@@ -238,8 +232,9 @@ enum Outcome {
     Degraded(PendingFrame),
 }
 
-async fn run_worker(shared: &Shared) {
-    let mut backend = initial_backend();
+async fn run_worker(shared: &Shared, gpu: &Arc<jfn_gpu_paint::Surfaces>) {
+    // Every overlay starts on the GPU path; only a lost surface degrades it.
+    let mut backend = Backend::Gpu(None);
     let content_conn = crate::x11_state::x11rb_conn();
     let mut retry = FrameRetry::default();
 
@@ -298,6 +293,7 @@ async fn run_worker(shared: &Shared) {
 
         match present_frame(
             &mut backend,
+            gpu,
             content_conn.as_deref(),
             window,
             gc,
@@ -321,6 +317,7 @@ async fn run_worker(shared: &Shared) {
 
 fn present_frame(
     backend: &mut Backend,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     content_conn: Option<&RustConnection>,
     window: xproto::Window,
     gc: xproto::Gcontext,
@@ -329,7 +326,7 @@ fn present_frame(
 ) -> Outcome {
     match backend {
         Backend::Gpu(painter) => {
-            let outcome = present_gpu(painter, window, target_size, &frame);
+            let outcome = present_gpu(painter, gpu, window, target_size, &frame);
             match outcome {
                 Gpu::Committed => Outcome::Committed,
                 Gpu::Deferred(at) => Outcome::Deferred(frame, at),
@@ -372,16 +369,16 @@ fn owed_again() -> Gpu {
 /// degrade to SHM. A shared frame never does — dmabuf has no CPU fallback, so
 /// degrading would strand the surface with no output at all.
 fn present_gpu(
-    painter: &mut Option<Box<jfn_gpu_paint::Surface<'static>>>,
+    painter: &mut Option<Box<jfn_gpu_paint::Surface>>,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     window: xproto::Window,
     target_size: (u32, u32),
     frame: &PendingFrame,
 ) -> Gpu {
     if painter.is_none() {
-        let (Some(conn_ptr), Some(paint), Some(gpu)) = (
+        let (Some(conn_ptr), Some(paint)) = (
             crate::x11_state::raw_xcb_connection(),
             crate::x11_state::paint(),
-            crate::paint::gpu(),
         ) else {
             return owed_again();
         };

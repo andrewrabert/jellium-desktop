@@ -299,8 +299,8 @@ fn build_actor(
     viewport: &WpViewport,
     visibility: Visibility,
 ) -> LayerActor {
-    let backend = match (st.use_gpu_paint, st.gpu) {
-        (true, Some(ctx)) => LayerBackend::Gpu(ctx),
+    let backend = match (st.use_gpu_paint, st.gpu.as_ref()) {
+        (true, Some(ctx)) => LayerBackend::Gpu(std::sync::Arc::clone(ctx)),
         _ => LayerBackend::Shm,
     };
     let layer = LayerSurface::new(st.conn.clone(), surface.clone(), viewport.clone());

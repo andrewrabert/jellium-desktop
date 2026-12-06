@@ -16,10 +16,11 @@ impl WaylandMpvHost {
 }
 
 impl MpvHost for WaylandMpvHost {
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         configured: Option<WindowDecorations>,
-    ) -> LocalBoxFuture<'_, Result<(), PlatformInitError>> {
+        _gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>> {
         Box::pin(start_proxy(self.rt, configured))
     }
 

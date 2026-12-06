@@ -44,7 +44,13 @@ pub(crate) fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
     )
 }
 
-fn platform_switches(backend: DisplayBackend) -> Vec<state::PendingSwitch> {
+fn platform_switches(
+    backend: DisplayBackend,
+    gpu: &jfn_gpu_paint::Surfaces,
+) -> Vec<state::PendingSwitch> {
+    // Only Windows names the device's adapter to Chromium.
+    #[cfg(not(windows))]
+    let _ = gpu;
     let mut c = state::Config::default();
     match backend {
         DisplayBackend::Wayland => {
@@ -77,9 +83,7 @@ fn platform_switches(backend: DisplayBackend) -> Vec<state::PendingSwitch> {
             // The LUID is a Windows-only concept; the arm itself compiles
             // everywhere because `DisplayBackend` does.
             #[cfg(windows)]
-            if let Some(luid) =
-                jfn_gpu_paint::surfaces().and_then(jfn_gpu_paint::Surfaces::adapter_luid)
-            {
+            if let Some(luid) = gpu.adapter_luid() {
                 c.pending_switches.push(state::PendingSwitch::with_value(
                     "use-adapter-luid",
                     &format!("{},{}", luid >> 32, luid as u32),
@@ -94,10 +98,11 @@ fn platform_switches(backend: DisplayBackend) -> Vec<state::PendingSwitch> {
 pub(crate) fn jfn_cef_initialize(
     _runtime: &crate::LoadedCef,
     platform: &dyn jfn_platform_abi::Platform,
+    gpu: &jfn_gpu_paint::Surfaces,
     options: &crate::InitOptions,
 ) -> Result<(), crate::InitError> {
     let paths = platform.cef_paths()?;
-    let mut pending_switches = platform_switches(platform.display());
+    let mut pending_switches = platform_switches(platform.display(), gpu);
     if options.disable_gpu_compositing {
         pending_switches.push(state::PendingSwitch::flag("disable-gpu-compositing"));
     }

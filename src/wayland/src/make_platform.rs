@@ -105,10 +105,11 @@ impl Platform for WaylandPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
         rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
-            crate::lifecycle::init(self.rt()).await?;
+            crate::lifecycle::init(self.rt(), gpu).await?;
             jfn_linux_util::dbus::start(rt);
             Ok(())
         })

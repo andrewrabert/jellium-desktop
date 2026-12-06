@@ -65,6 +65,7 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 
 pub(crate) async fn init(
     rt: &'static crate::runtime::WlRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
     let Some(display) = crate::app_conn::app_display(rt) else {
@@ -125,13 +126,7 @@ pub(crate) async fn init(
     }
 
     if want_gpu_paint {
-        match jfn_gpu_paint::Surfaces::init(None).await {
-            Some(gpu) => core.install_gpu_paint(gpu),
-            None => {
-                tracing::info!("paint: no usable GPU device; using wl_shm");
-                resolved = Req::Shm;
-            }
-        }
+        core.install_gpu_paint(gpu);
     }
 
     if rt.set_core(core).is_err() {

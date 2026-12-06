@@ -31,7 +31,7 @@ pub(crate) struct LayerDeps {
 }
 
 pub(crate) enum LayerBackend {
-    Gpu(&'static Surfaces),
+    Gpu(Arc<Surfaces>),
     Shm,
 }
 
@@ -484,17 +484,14 @@ struct ShmShadow {
 
 enum Backend {
     Gpu {
-        painter: Option<Box<jfn_gpu_paint::Surface<'static>>>,
+        painter: Option<Box<jfn_gpu_paint::Surface>>,
     },
     Shm {
         shadow: ShmShadow,
     },
 }
 
-fn degrade(
-    backend: &mut Backend,
-    gpu_failed: &AtomicBool,
-) -> Option<Box<jfn_gpu_paint::Surface<'static>>> {
+fn degrade(backend: &mut Backend, gpu_failed: &AtomicBool) -> Option<Box<jfn_gpu_paint::Surface>> {
     let old = match backend {
         Backend::Gpu { painter } => painter.take(),
         Backend::Shm { .. } => None,
@@ -512,7 +509,7 @@ struct Runner {
     shm_pool: Option<SlotPool>,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     backend: Backend,
-    gpu: Option<&'static Surfaces>,
+    gpu: Option<Arc<Surfaces>>,
     gpu_failed: Arc<AtomicBool>,
     /// Gates present-failure logging to the first failure of a failing streak.
     present_failing: bool,
@@ -775,8 +772,8 @@ impl Runner {
         vps: ViewportState,
     ) -> Result<Committed, PresentError> {
         match frame {
-            PendingFrame::Gpu(p) => match (&self.backend, self.gpu) {
-                (Backend::Gpu { .. }, Some(_)) => self.present_gpu(layer, vps, p),
+            PendingFrame::Gpu(p) => match (&self.backend, self.gpu.is_some()) {
+                (Backend::Gpu { .. }, true) => self.present_gpu(layer, vps, p),
                 _ => {
                     self.present_pixels_shm(layer, vps, &p.pixels, p.width as i32, p.height as i32)
                 }
@@ -822,7 +819,7 @@ impl Runner {
         vps: ViewportState,
         p: &GpuPayload,
     ) -> Result<Committed, PresentError> {
-        let (Backend::Gpu { painter }, Some(gpu)) = (&mut self.backend, self.gpu) else {
+        let (Backend::Gpu { painter }, Some(gpu)) = (&mut self.backend, self.gpu.as_ref()) else {
             return self.present_pixels_shm(layer, vps, &p.pixels, p.width as i32, p.height as i32);
         };
         if painter.is_none() {

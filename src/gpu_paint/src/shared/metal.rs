@@ -1,4 +1,4 @@
-//! `IOSurface` import for CEF accelerated-paint frames.
+//! `IOSurface` import for shared-texture frames.
 
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
@@ -10,14 +10,6 @@ use wgpu_hal::metal;
 use crate::SharedTexture;
 use crate::error::SurfaceLost;
 use crate::shared::{ImportFailed, Imported, Opened};
-
-/// A Mac has one system default Metal device, so there is nothing to name and
-/// nothing to mismatch.
-pub type ProducerId = ();
-
-pub(crate) fn adapter_matches(_adapter: &wgpu::Adapter, _want: ProducerId) -> bool {
-    true
-}
 
 pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter
@@ -39,20 +31,21 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, Surfa
     })
 }
 
-/// One-deep cache keyed on the `IOSurfaceRef`'s identity **and extent**: CEF
-/// recycles a small pool of surfaces, so consecutive frames usually arrive on
-/// the one already wrapped.
+/// One-deep cache keyed on the `IOSurfaceRef`'s identity **and extent**: the
+/// producer recycles a small pool of surfaces, so consecutive frames usually
+/// arrive on the one already wrapped.
 ///
-/// The extent is part of the key because CEF hands the same address back at a
-/// new size after a relayout; keying on identity alone samples a wrapper built
-/// over the old size.
+/// The extent is part of the key because the producer hands the same address
+/// back at a new size after a relayout; keying on identity alone samples a
+/// wrapper built over the old size.
 pub(crate) struct Importer {
     cached: Option<Cached>,
 }
 
 struct Cached {
     /// The `IOSurfaceRef` address. Compared, never dereferenced — a surface
-    /// that went away cannot come back at the same address while CEF holds it.
+    /// that went away cannot come back at the same address while its producer
+    /// holds it.
     key: usize,
     size: (u32, u32),
     texture: wgpu::Texture,
@@ -72,7 +65,7 @@ impl Importer {
         if raw.is_null() {
             return Err(ImportFailed("null IOSurface"));
         }
-        // SAFETY: `SharedTexture` only exists for a frame CEF handed us, and
+        // SAFETY: `SharedTexture` only exists for a frame a producer handed us, and
         // the surface is live for the duration of the paint callback.
         let io_surface: &IOSurfaceRef = unsafe { &*raw.cast::<IOSurfaceRef>() };
         let width = u32::try_from(io_surface.width()).map_err(|_| ImportFailed("bad width"))?;

@@ -13,7 +13,7 @@ use jfn_gpu_paint::{FrameSize, Presented, SurfaceLost, Surfaces, Swapchain, Wind
 use jfn_platform_abi::WindowExtent;
 
 pub struct Painter {
-    swapchain: Swapchain<'static>,
+    swapchain: Swapchain,
     renderer: Renderer,
     viewport: Viewport,
 }
@@ -36,7 +36,7 @@ impl iced_wgpu::graphics::shell::Notifier for Waker {
 
 impl Painter {
     pub fn new(
-        gpu: &'static Surfaces,
+        gpu: &Arc<Surfaces>,
         target: WindowTarget,
         extent: WindowExtent,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -81,7 +81,7 @@ impl Painter {
 
     /// Acquires one frame with no gate held. A stale or occluded swapchain
     /// hands back the retry it owes instead.
-    pub fn acquire(&mut self) -> jfn_gpu_paint::Acquired<'static> {
+    pub fn acquire(&mut self) -> jfn_gpu_paint::Acquired {
         self.swapchain.acquire()
     }
 
@@ -90,7 +90,7 @@ impl Painter {
     ///
     /// The frame is always cleared fully transparent; opacity is a widget's to
     /// draw.
-    pub fn present(&mut self, frame: jfn_gpu_paint::Frame<'static>) -> Presented {
+    pub fn present(&mut self, frame: jfn_gpu_paint::Frame) -> Presented {
         let format = self.swapchain.format();
         let renderer = &mut self.renderer;
         let viewport = &self.viewport;

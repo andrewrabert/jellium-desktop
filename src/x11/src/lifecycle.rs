@@ -376,9 +376,8 @@ pub(crate) fn query_parent_geometry_x11rb(
 }
 
 /// Platform init. Opens the control/interop connections, finds the ARGB
-/// visual, drains the paint tier resolved in [`crate::mpv_host`]'s `prepare`
-/// into the state seeded by [`ensure_host_window`], and starts the input
-/// thread. mpv is already up and embedded in the video host by the time this
+/// visual, completes the state seeded by [`ensure_host_window`], and starts
+/// the input thread. mpv is already up and embedded in the video host by the time this
 /// runs.
 pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;

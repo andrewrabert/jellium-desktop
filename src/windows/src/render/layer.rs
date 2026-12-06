@@ -3,21 +3,22 @@
 //! nothing checks one out.
 
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use jfn_gpu_paint::{
-    FrameSize, Pixels, PresentFailed, SharedTexture, Surface as Painter, WindowTarget,
+    FrameSize, Pixels, PresentFailed, SharedTexture, Surface as Painter, Surfaces, WindowTarget,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 use windows_core::Interface;
 
-use crate::render::device;
-
 pub(crate) struct Layer {
     visual: IDCompositionVisual,
+    /// The process's wgpu device, which the painter is built on.
+    gpu: Arc<Surfaces>,
     /// `None` only until the first frame builds the swapchain, and again
     /// after a present reported the surface lost.
-    painter: Option<Painter<'static>>,
+    painter: Option<Painter>,
     /// Set by [`Layer::window_target`]: the caller presents to this visual
     /// itself, so no painter is ever built for it and no frame is ever
     /// accepted here.
@@ -28,9 +29,10 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
-    pub(crate) fn new(visual: IDCompositionVisual) -> Layer {
+    pub(crate) fn new(visual: IDCompositionVisual, gpu: Arc<Surfaces>) -> Layer {
         Layer {
             visual,
+            gpu,
             painter: None,
             external: false,
             needs_commit: false,
@@ -160,13 +162,13 @@ impl Layer {
     }
 
     fn build_painter(&mut self, size: FrameSize) -> bool {
-        let Some(gpu) = device::gpu() else {
-            return false;
-        };
         let Some(visual) = NonNull::new(self.visual.as_raw()) else {
             return false;
         };
-        match gpu.new_surface(WindowTarget::CompositionVisual { visual }, size) {
+        match self
+            .gpu
+            .new_surface(WindowTarget::CompositionVisual { visual }, size)
+        {
             Ok(painter) => {
                 self.painter = Some(painter);
                 true

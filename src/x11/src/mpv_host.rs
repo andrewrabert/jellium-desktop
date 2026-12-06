@@ -12,16 +12,18 @@ impl X11MpvHost {
 }
 
 impl MpvHost for X11MpvHost {
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         _configured: Option<WindowDecorations>,
-    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::PlatformInitError>> {
+        gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
-            // Resolve the paint tier — creating the app's Vulkan instance —
-            // before the proxy repoints DISPLAY and before mpv init, so
-            // NVIDIA's ICD lazy global init runs against the real server and
-            // beats mpv's VO thread to the loader scan. See `crate::paint`.
-            crate::paint::resolve_and_store().await;
+            // Resolve the paint tier before the proxy repoints DISPLAY, so its
+            // probe of the X display reaches the real server. The app's device
+            // — and with it the app's Vulkan instance — is already open, which
+            // is what keeps NVIDIA's ICD lazy global init on the real server
+            // and ahead of mpv's VO thread. See `crate::paint`.
+            crate::paint::resolve_and_store(gpu);
             if !crate::mpv_proxy::start(&self.rt) {
                 tracing::error!(target: "Main", "x11 mpv proxy failed to start; mpv will connect directly");
             }

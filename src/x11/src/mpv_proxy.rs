@@ -199,7 +199,8 @@ pub fn start(rt: &tokio::runtime::Handle) -> bool {
     // Repointing DISPLAY here must come *after* the app has created its Vulkan
     // instance on the real server; otherwise NVIDIA's ICD lazy global init
     // routes its internal XOpenDisplay through the proxy and races mpv's VO
-    // thread. `crate::paint::resolve_and_store` runs first in `prepare`.
+    // thread. `crate::paint::resolve_and_store` runs first in `prepare`, and
+    // it takes the device that instance belongs to.
     debug_assert!(
         crate::paint::is_resolved(),
         "paint tier must resolve before the proxy repoints DISPLAY",

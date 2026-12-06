@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::ptr;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
@@ -55,9 +56,11 @@ struct Surface {
     /// `CAMetalLayer` the painter presents into. Owned by `view`'s layer
     /// property; non-retained here.
     layer: *mut AnyObject,
+    /// The process's GPU device, which the painter is built on.
+    gpu: Arc<Surfaces>,
     /// `None` until the first present builds it, and again once it is torn
     /// down. Never built for an external surface.
-    painter: Mutex<Option<Painter<'static>>>,
+    painter: Mutex<Option<Painter>>,
     /// Set by [`macos_surface_window_target`]: the caller presents to this
     /// surface's layer itself, so no painter is ever built for it and every
     /// frame handed here is dropped.
@@ -70,10 +73,11 @@ unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
-    fn new() -> Self {
+    fn new(gpu: Arc<Surfaces>) -> Self {
         Self {
             view: ptr::null_mut(),
             layer: ptr::null_mut(),
+            gpu,
             painter: Mutex::new(None),
             external: AtomicBool::new(false),
         }
@@ -133,16 +137,6 @@ impl jfn_platform_abi::ResizeGate for MacosResizeGate {
     fn set_expected(&self, size: jfn_platform_abi::PhysicalSize) {
         G_GATE.lock().set_expected((size.w, size.h));
     }
-}
-
-// =====================================================================
-// The process's GPU device. Lazy-init on first use, on the calling thread:
-// the AppKit main thread, which has no runtime to await on here. The open
-// does not wait.
-// =====================================================================
-
-fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init_now(None)
 }
 
 // =====================================================================
@@ -215,10 +209,11 @@ unsafe fn create_content_layer(
 // Vtable-exposed compositor functions
 // =====================================================================
 
-pub fn macos_alloc_surface(initial: Visibility) -> *mut c_void {
+/// `gpu` is the process's GPU device; the surface's painter is built on it.
+pub fn macos_alloc_surface(initial: Visibility, gpu: Arc<Surfaces>) -> *mut c_void {
     // Allocate the Surface up front; the AppKit setup happens on the
     // main thread but writes into this stable heap address.
-    let surf_ptr = Box::into_raw(Box::new(Surface::new()));
+    let surf_ptr = Box::into_raw(Box::new(Surface::new(gpu)));
     // Register next to the `Box::into_raw` that mints the pointer and before
     // the bounce, so it is live for exactly as long as the handle is public.
     // `register`, not `add_live`: this platform derives its main surface from
@@ -324,7 +319,7 @@ pub fn macos_surface_present_software(
 fn present_frame(
     s: *mut c_void,
     size: FrameSize,
-    present: impl FnOnce(&mut Painter<'static>) -> Result<Presented, PresentFailed>,
+    present: impl FnOnce(&mut Painter) -> Result<Presented, PresentFailed>,
 ) -> Option<Presented> {
     if s.is_null() {
         return None;
@@ -393,10 +388,12 @@ fn warn_once_if_off_main() {
 
 /// Builds the surface's swapchain on its `CAMetalLayer`. Runs on the layer's
 /// owner thread — the same main thread every present arrives on.
-fn build_painter(surf: &Surface, size: FrameSize) -> Option<Painter<'static>> {
-    let gpu = gpu()?;
+fn build_painter(surf: &Surface, size: FrameSize) -> Option<Painter> {
     let layer = NonNull::new(surf.layer.cast::<c_void>())?;
-    match gpu.new_surface(WindowTarget::CoreAnimationLayer { layer }, size) {
+    match surf
+        .gpu
+        .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
+    {
         Ok(painter) => Some(painter),
         Err(e) => {
             tracing::error!("[GPU] surface creation failed: {e}");
