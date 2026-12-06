@@ -1,6 +1,5 @@
-//! One visual and the painter bound to it — the single shape the content view
-//! and the OSR popup both take. A layer owns its painter for its whole life;
-//! nothing checks one out.
+//! One visual and the painter bound to it. The content view and the OSR popup
+//! are each a layer.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -51,10 +50,8 @@ impl Layer {
         }
     }
 
-    /// Sever the visual's content and mark the painter for a rebind: wgpu
-    /// binds the swapchain to the visual inside `configure` and nowhere else,
-    /// so an owner-side `SetContent(None)` leaves a painter whose extent never
-    /// moved and whose content is unbound.
+    /// Severs the visual's content and marks the painter for a rebind: wgpu
+    /// binds the swapchain to the visual only inside `configure`.
     pub(crate) fn detach(&mut self) {
         self.clear_content();
         if let Some(painter) = self.painter.as_mut() {
@@ -62,16 +59,10 @@ impl Layer {
         }
     }
 
-    /// Sets the visual's visibility by clipping it to nothing. `SetVisible`
-    /// (`IDCompositionVisual3`) would be simpler, but it's tier-3-only and
-    /// this app's actual target hardware returns `E_NOINTERFACE` from
-    /// `DCompositionCreateDevice3` itself — tier 3 is unsupported outright,
-    /// not just flaky per-visual — so the device stays on the tier-1 API
-    /// (see `device.rs`) and this uses `SetClip`/`SetClip2`, which exist on
-    /// the base `IDCompositionVisual`. Like `SetVisible`, clipping never
-    /// touches the content binding: the swapchain stays bound, so a layer
-    /// shown again presents into the visual it was already bound to, and an
-    /// externally presented layer keeps its content across a hide.
+    /// Sets the visual's visibility by clipping it to nothing, because
+    /// `SetVisible` is tier-3-only (see `device.rs`). Clipping leaves the
+    /// content binding alone, so a layer shown again presents into the visual
+    /// it was already bound to.
     pub(crate) fn set_visible(&self, visible: bool) {
         let result = unsafe {
             if visible {
@@ -131,9 +122,8 @@ impl Layer {
         self.settle(outcome)
     }
 
-    /// Records whether the visual's content binding changed (a configure bound
-    /// the swapchain, or a failure severed it), so the device must `Commit` to
-    /// publish it; plain presents flip the bound swapchain without one.
+    /// Records whether the visual's content binding changed, in which case the
+    /// device must `Commit` to publish it. A plain present needs no commit.
     fn settle<T>(&mut self, outcome: Result<T, PresentFailed>) -> bool {
         match outcome {
             Ok(_presented) => {

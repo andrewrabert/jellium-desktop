@@ -24,9 +24,9 @@ const fn pack_luid(luid: LUID) -> i64 {
     ((luid.HighPart as i64) << 32) | (luid.LowPart as i64)
 }
 
-/// D3D12 can always open a shared handle; whether the *frame* opens is a
-/// per-import question and whether this is the producer's adapter is the
-/// caller's.
+/// D3D12 can always open a shared handle. Whether a given frame opens is
+/// decided per import, and whether this is the producer's adapter is for the
+/// caller to decide.
 pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter.request_device(&device_descriptor(adapter)).await?;
     Ok(Opened {

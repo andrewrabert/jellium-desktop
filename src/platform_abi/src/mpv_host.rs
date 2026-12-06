@@ -28,8 +28,6 @@ pub trait MpvHost: Send + Sync {
     /// position-critical setup (window-ownership proxies, env vars mpv
     /// reads during init) belongs here. `configured` is the user's explicit
     /// decoration preference; `None` leaves the choice to the platform.
-    /// `gpu` is the process's GPU device, already open: a host that decides
-    /// here how frames reach the screen asks it what it can take.
     /// An error means mpv cannot be hosted and startup must not go on.
     fn prepare<'a>(
         &'a self,
@@ -57,10 +55,11 @@ pub trait MpvHost: Send + Sync {
         None
     }
 
-    /// Drain pending events and return Break when application startup ends.
-    /// Event may block in mpv; Drain must return promptly so native main-loop
-    /// sources can run. Publish readiness before waking this wait. Backends
-    /// must return only when the pump yields Break, preserving app results.
+    /// Turns `pump` until it yields Break, which it does when application
+    /// startup ends. A `VoWait::Event` turn may block in mpv; a `VoWait::Drain`
+    /// turn returns promptly so native main-loop sources can run. Publish
+    /// readiness before waking this wait. A backend returns only once the pump
+    /// has yielded Break.
     fn run_vo_wait<'a>(&'a self, pump: &'a mut dyn VoPump) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move { while pump.turn(VoWait::Event).await.is_continue() {} })
     }

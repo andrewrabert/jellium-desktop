@@ -77,12 +77,10 @@ pub(crate) enum IngestOut {
     Shutdown,
 }
 
-/// Shared atomic cache mirroring the prior C++ `s_*` statics. Holds
-/// last-observed values so digest functions can suppress duplicate
-/// emissions (display-fps) and so external readers
-/// (`fullscreen`, `window_maximized`, `display_hz`)
-/// see the current state without round-tripping through the
-/// coordinator snapshot.
+/// Shared atomic cache of last-observed values. Digest functions use it to
+/// suppress duplicate emissions (display-fps), and external readers
+/// (`fullscreen`, `window_maximized`, `display_hz`) see the current state
+/// without round-tripping through the coordinator snapshot.
 #[derive(Debug, Default)]
 pub struct IngestState {
     fullscreen: AtomicBool,

@@ -1,8 +1,8 @@
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-/// Receives SIGINT/SIGTERM on `rt` and calls `on_shutdown` for every delivery.
-/// Both streams exist before this returns, so no later signal takes the
-/// default disposition.
+/// Spawns a task on `rt` that calls `on_shutdown` each time it receives SIGINT
+/// or SIGTERM. A signal whose stream cannot be installed is logged and never
+/// received.
 pub fn install_shutdown(rt: &tokio::runtime::Handle, on_shutdown: fn()) {
     let _entered = rt.enter();
     let mut interrupt = stream(SignalKind::interrupt());

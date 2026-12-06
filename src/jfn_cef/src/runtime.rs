@@ -258,10 +258,8 @@ impl Session {
             rt: rt.clone(),
         }
     }
-    /// Blocks CEF's UI thread on `wait`. This is the interop edge of CEF's
-    /// message loop: that loop's own thread takes from tokio the
-    /// acknowledgement it must not run past. Only TID_UI calls it, and only
-    /// where TID_UI is CEF's own thread, never one that drives a runtime.
+    /// Blocks the calling thread on `wait`: the interop edge of CEF's message
+    /// loop.
     pub(crate) fn block_on<F: Future>(&self, wait: F) -> F::Output {
         self.rt.block_on(wait)
     }
@@ -317,7 +315,8 @@ impl Session {
         let _permit = self.acquire()?;
         Some(work())
     }
-    /// `close` starts only once admission is revoked: it is first polled here.
+    /// Revokes admission, then awaits `close`. `close` is first polled here, so
+    /// it starts only after admission is revoked.
     pub(crate) async fn drain<E>(
         &self,
         close: impl Future<Output = Result<(), E>>,
@@ -413,15 +412,9 @@ impl BrowserCef {
         self.loaded.version()
     }
 
-    /// Borrows the platform, so failure leaves cleanup ownership with the caller.
-    ///
-    /// Native startup pins a platform lease before its first mutation. A reported
-    /// failure releases that lease after rollback; unwinding retains it until exit.
-    ///
-    /// `rt` is the shared runtime; CEF's UI thread blocks on it for the
-    /// acknowledgement of a commit it issued. `gpu` is the process's GPU
-    /// device, which Chromium's GPU process is pinned to where the platform
-    /// names adapters.
+    /// Borrows the platform, so on failure the caller still owns its cleanup. A
+    /// platform lease is held throughout; an unwind out of native startup keeps
+    /// it until exit.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
@@ -430,8 +423,7 @@ impl BrowserCef {
         options: InitOptions,
     ) -> Result<InitializedCef, InitError> {
         let session = Session::new(rt);
-        // The guard pins platform dependencies if native startup unwinds before
-        // it can report whether initialization or rollback completed.
+        // Keeps the lease if native startup unwinds.
         let mut pin = InitializationPin(Some(platform.lease()));
         let result =
             crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), gpu, &options);

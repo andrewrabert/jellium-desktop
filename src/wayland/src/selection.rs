@@ -1,9 +1,5 @@
-//! Both selections on the app's own seat, served by the input thread.
-//!
-//! The process holds one Wayland connection for its own display and opens
-//! none for the clipboard: the seat's `wl_data_device` carries the clipboard,
-//! and its `zwp_primary_selection_device_v1` the primary selection where the
-//! compositor advertises the manager.
+//! The clipboard and primary selections, served by the input thread on the
+//! app's own Wayland connection.
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -259,9 +255,8 @@ impl SelectionState {
         (owned.inner() == source).then_some(self.primary_text.as_str())
     }
 
-    /// Resolves with the first pipe that can be read or written; never while
-    /// no pipe is open. A pipe whose readiness cannot be polled is reported
-    /// ready, and the I/O it then attempts ends it.
+    /// Resolves with an open pipe that is ready for I/O; pending while there is
+    /// none.
     pub(crate) async fn pipe_ready(&self) -> PipeReady {
         std::future::poll_fn(|cx| {
             for read in &self.reads {
@@ -413,16 +408,13 @@ impl State {
         resolve(read);
     }
 
-    /// Queues `text` for the requestor's pipe and serves it from the event
-    /// loop; the input thread never blocks on a requestor that is not reading,
-    /// and a paste of this process's own selection drains its own pipe.
     fn serve_text(&mut self, text: &str, pipe: WritePipe) {
         let fd = OwnedFd::from(pipe);
         if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
             return;
         }
         // SAFETY: the registration owns the pipe's write end, so the fd stays
-        // open, and the same one, until the registration drops.
+        // open until the registration drops.
         let pipe = match unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) } {
             Ok(pipe) => pipe,
             Err(e) => {
@@ -441,8 +433,8 @@ impl State {
     }
 
     /// Writes what the pipe will take. The pipe goes away once the value is
-    /// delivered, the requestor is gone, or the write failed, and closing it is
-    /// the end-of-value the requestor reads.
+    /// delivered, the requestor is gone, or the write failed. Closing it is how
+    /// the requestor reads the end of the value.
     fn write_ready(&mut self, token: u64) {
         let Some(index) = self
             .selection

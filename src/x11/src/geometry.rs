@@ -30,8 +30,8 @@ use crate::x11_state::{HostServices, PaintServices, PublishedParent};
 
 pub struct Handle {
     join: Option<std::thread::JoinHandle<()>>,
-    /// Stops the geometry loop the way the shutdown fan-out does. A stored
-    /// permit covers a loop that has not reached its wait yet.
+    /// Stops the geometry loop. A stored permit covers a loop that has not
+    /// reached its wait yet.
     stop: Arc<Notify>,
 }
 
@@ -58,8 +58,7 @@ pub fn drop_toplevel_connection() {
     *CONN_HOLD.lock() = None;
 }
 
-/// The geometry thread's wake for command-queue drains and re-mirrors. Any
-/// number of requests made before the loop gets to them collapse into one.
+/// Wakes the geometry thread. Pending requests collapse into one.
 static RESYNC: Notify = Notify::const_new();
 
 pub fn request_resync() {
@@ -1040,8 +1039,6 @@ fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
     }
 }
 
-/// Handles every event the connection already holds, so that one settle
-/// covers the whole batch.
 async fn drain_ready(source: &mut X11Source, state: &mut GeoLoop) -> Result<(), X11SourceError> {
     loop {
         tokio::select! {

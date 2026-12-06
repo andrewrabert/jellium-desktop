@@ -383,12 +383,6 @@ impl Platform for WaylandPlatform {
 
 /// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
 /// the selected backend is Wayland.
-///
-/// The future that comes with it is the wait for the decoration probe that
-/// the platform's `early_init` starts. `early_init` cannot wait, so its
-/// caller awaits this right after it: startup goes no further until the
-/// probe has answered or run out of time, and the answer is in place before
-/// anything can ask the platform for it.
 pub fn make_wayland_platform(
     paint_request: Option<WlPaintOverride>,
 ) -> (Box<dyn Platform>, impl Future<Output = ()>) {

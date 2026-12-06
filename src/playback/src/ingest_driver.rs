@@ -56,8 +56,7 @@ impl IngestCtx for PlatformCtx<'_> {
 // Dispatch
 // ---------------------------------------------------------------------
 
-/// Returns the ingest flags and, when mpv replaced its window, the new handle:
-/// the platform's rebind waits, so the caller awaits it with [`rebind_window`].
+/// Returns the ingest flags and, when mpv replaced its window, the new handle.
 fn dispatch(outs: Vec<IngestOut>) -> (u8, Option<i64>) {
     let mut flags = 0u8;
     let mut replaced = None;

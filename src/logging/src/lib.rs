@@ -1,13 +1,4 @@
 //! Logging backend.
-//!
-//! Two writers, both wrapped with `tracing_appender::non_blocking`:
-//! - stderr (always)
-//! - size-rotated file (optional, when `path` is non-empty)
-//!
-//! Every emitted line is filtered through the `redact` module so auth tokens
-//! are 'x'-ed out. Anything other code writes to the real stderr (CEF
-//! subprocesses, ffmpeg) is captured by a pipe-reading thread and
-//! re-emitted as `[CEF]` debug records.
 
 mod redact;
 
@@ -180,13 +171,11 @@ mod imp {
         pub(super) fn start() -> Option<Self> {
             let original = dup(io::stderr()).ok()?;
             let (pipe_read, pipe_write) = pipe().ok()?;
-            // Only the read end: stderr itself (the write end) stays blocking.
+            // Only the read end is non-blocking.
             fcntl(&pipe_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
-            // The capture thread's private runtime. The thread is its own
-            // because its writes to the log sinks block, and because it must
-            // keep draining the pipe while a shared-runtime worker is blocked
-            // writing to the redirected stderr. Everything fallible is done
-            // before the redirect, so a failure leaves stderr untouched.
+            // A private runtime, because this thread blocks on log writes. Every
+            // fallible step precedes the redirect, so a failure leaves stderr
+            // untouched.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()
@@ -194,7 +183,7 @@ mod imp {
             let pipe_read = {
                 let _in_rt = rt.enter();
                 // SAFETY: the registration owns the pipe's read end, so the fd
-                // stays open, and the same one, until the registration drops.
+                // stays open until the registration drops.
                 unsafe { AsyncFd::register_with_interest(pipe_read, Interest::READABLE) }.ok()?
             };
             let (stop, stopped) = oneshot::channel();
@@ -243,8 +232,8 @@ mod imp {
                     Err(_) => break,
                 },
             };
-            // Drain until the pipe is empty, asking for stop before each
-            // further read as the wait above does before the first.
+            // Drain until the pipe is empty, checking for stop before each
+            // further read; the select above checks it before the first.
             loop {
                 let n = match read(pipe_read.get_ref(), &mut buf) {
                     Ok(n) => n,

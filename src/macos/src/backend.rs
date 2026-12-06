@@ -371,9 +371,6 @@ pub fn macos_wake_main_loop() {
 /// Run `work` on a side thread while the main thread pumps CFRunLoop until
 /// it completes. Work that does `DispatchQueue.main.sync` (e.g. mpv's VO
 /// uninit during TerminateDestroy) finishes without deadlocking main.
-///
-/// The side thread drives `work` on a runtime of its own, with the timer a
-/// bounded wait in it needs: main is in its run loop here, not in a runtime.
 pub fn macos_run_blocking(
     work: jfn_platform_abi::blocking::Work,
 ) -> Result<(), jfn_platform_abi::BlockingError> {

@@ -706,10 +706,8 @@ fn has_decoration_manager(globals: &wayland_client::globals::GlobalList) -> bool
     })
 }
 
-/// Create the app-owned toplevel and start its dispatch thread. The toplevel
-/// must exist before the VO-wait gate (which reads its size + scale), but the
-/// mpv VO display it needs only appears mid-wait — so this is idempotent and
-/// polled each tick until the display is available.
+/// Creates the app-owned toplevel and starts its dispatch thread. Idempotent:
+/// it is polled until mpv's VO display is available.
 pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     if rt.root().started.load(Ordering::Acquire) {
         return;
@@ -752,9 +750,8 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
         &qh,
     );
     let surface = window.wl_surface().clone();
-    // Publish the root wl_proxy so wl_state can parent its CEF overlay under this
-    // surface: same libwayland wl_display, but a different wayland-client Backend,
-    // so it must be reconstructed there via ObjectId::from_ptr.
+    // Publish the root wl_proxy so wl_state can parent its CEF overlay under
+    // this surface.
     if let Some(p) = std::ptr::NonNull::new(surface.id().as_ptr().cast()) {
         let _ = rt.root().root_surface.set(RootSurfaceHandle(p));
     }
@@ -786,11 +783,9 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     window
         .xdg_surface()
         .set_window_geometry(0, 0, boot_w, boot_h);
-    // Roleless commit (no buffer attached) to elicit the first
-    // xdg_surface.configure — and, on compositors that send preferred_scale only
-    // in response to a commit, the first scale. It must not be gated on scale:
-    // xdg-shell requires this commit to obtain the configure that scale may
-    // itself depend on.
+    // A commit with no buffer, to elicit the first `xdg_surface.configure`. It
+    // must not wait for a scale: some compositors send `preferred_scale` only
+    // in response to a commit.
     surface.commit();
     let _ = conn.flush();
 
@@ -841,8 +836,7 @@ struct FractionalScale {
 }
 
 /// Binds fractional scale for `surface` and seeds the window's scale from the
-/// first output that states one. Without a stated scale the window waits for
-/// `preferred_scale`, or, where nothing can send one, resolves it itself.
+/// scale probe.
 async fn bind_fractional_scale(
     rt: &'static WlRuntime,
     globals: &wayland_client::globals::GlobalList,
@@ -943,22 +937,15 @@ fn service_root_requests(state: &mut RootState) -> bool {
 }
 
 impl RootState {
-    /// Everything that must happen before the loop waits, repeated until it
-    /// stops making progress: a step's effects (a fed scale raising the present
-    /// latch, a command queued by a popup callback) are themselves work for the
-    /// steps around it, so one pass can leave the state unsettled.
+    /// Repeats the pre-wait steps until none makes progress: one step's
+    /// effects can be work for another.
     fn settle(&mut self) {
         loop {
             let mut progressed = false;
-            // Service queued control work before the wait, not only after a
-            // wake: a command queued by an event handler during dispatch raises
-            // a wake only for the next pass, and must not sit until then.
+            // An event handler may have queued a command during dispatch.
             progressed |= service_root_requests(self);
-            // Drain the latch before the wait: an event handler (configure,
-            // scale) that raised it during dispatch must commit now, or the loop
-            // waits with the compositor still awaiting our commit. Gate on the
-            // present capability so a pre-configure request stays latched, not
-            // lost — swapping the latch only once we can present.
+            // An event handler may have raised the latch during dispatch.
+            // Without `present` the request stays latched.
             if let Some(present) = self.present
                 && self
                     .rt
@@ -995,25 +982,24 @@ fn dispatch_queued(
     }
 }
 
-// The root queue is driven on this thread's private runtime, which owns the
-// prepare_read / wait / read dance: it must coordinate with the other readers
-// on the shared fd (a blocking dispatch here would deadlock them). The
-// prepared read is held only across the wait and dropped when a wake wins it,
-// so a stop wake releases the `wl_display` read barrier at shutdown.
+// Drives the root queue with prepare_read, wait, read: other readers share the
+// display fd, and a blocking dispatch here would deadlock them. The prepared
+// read is dropped when a wake arrives first, which releases the `wl_display`
+// read barrier at shutdown.
 async fn drive(
     conn: &Connection,
     queue: &mut EventQueue<RootState>,
     state: &mut RootState,
 ) -> Result<(), DispatchError> {
     let root: &'static RootShared = state.rt.root();
-    // A dup of the display fd: the registration is this loop's own, and
-    // closing it leaves the connection's fd alone.
+    // A dup of the display fd, so dropping the registration leaves the
+    // connection's fd open.
     let fd = conn
         .as_fd()
         .try_clone_to_owned()
         .and_then(|fd| {
-            // SAFETY: the registration owns the dup, so the fd stays open, and
-            // the same one, until the registration drops.
+            // SAFETY: the registration owns the dup, so the fd stays open until
+            // the registration drops.
             unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
                 .map_err(std::io::Error::from)
         })
@@ -1039,9 +1025,8 @@ async fn drive(
                     Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(DispatchError::Backend(e)),
                 }
-                // tokio reports readiness once per arrival, and the read above
-                // may leave bytes behind or find them taken by another reader.
-                // Readiness is cleared only once the socket is seen empty.
+                // tokio reports readiness once per arrival, so it is cleared
+                // only once the socket is seen empty.
                 let _ = ready.try_io(|fd| crate::input::socket_pending(fd.get_ref()));
                 dispatch_queued(queue, state)?;
             }

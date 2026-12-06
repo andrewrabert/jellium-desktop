@@ -1,10 +1,4 @@
 //! Wayland-backend `Platform::init` / `Platform::cleanup` body.
-//!
-//! Drives the per-process Wayland subsystems in order: read mpv's
-//! wayland-display and -surface handles, prime the cached fullscreen,
-//! wire input, bring up the core state, install mpv's close-cb
-//! trampoline, init EGL, probe dmabuf support, attach the KDE palette
-//! manager, start the input thread, and bring up the clipboard reader.
 
 use std::ffi::c_void;
 
@@ -176,6 +170,6 @@ pub(crate) async fn cleanup(
     // no video ever played (a quiet display never wakes its poll).
     crate::root_window::cleanup(rt);
     crate::input_lifecycle::lifecycle_cleanup(rt);
-    // Rust-side WlState lives until process exit (mirrors C++ globals).
+    // WlState lives until process exit.
     menu
 }

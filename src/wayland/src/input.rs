@@ -814,7 +814,7 @@ async fn repeat_deadline(deadline: Option<Instant>) {
     }
 }
 
-/// `WouldBlock` when the display socket holds nothing more to read.
+/// Peeks one byte of the display socket without blocking.
 pub(crate) fn socket_pending(fd: &OwnedFd) -> std::io::Result<usize> {
     let mut probe = [0u8; 1];
     recv(

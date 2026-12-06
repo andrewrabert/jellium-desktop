@@ -43,10 +43,6 @@ static NOTIFIER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Start the notifier thread. Idempotent; runs until [`stop_notifier`].
 ///
-/// A subscriber of `notify_window_changed` may block, so the notifier keeps a
-/// thread of its own; its body is one async loop on a private current-thread
-/// runtime, whose only wait is `NOTIFY_WAKE`. A subscriber therefore runs on
-/// a thread that is driving a runtime and must not block on another one.
 /// `Notify::notify_one` stores a permit when the thread is not
 /// waiting, so a wake-up raised while it is inside `notify_window_changed` is
 /// not lost; `NotifyState::dirty` coalesces any number of them into one call.

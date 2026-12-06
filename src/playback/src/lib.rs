@@ -1,9 +1,4 @@
 //! Playback state machine + coordinator.
-//!
-//! A worker task on the shared runtime drains queued inputs into a
-//! deterministic state machine, stamps each emitted event with the
-//! post-transition snapshot, and fans out to each subscriber's own unbounded
-//! queue. Publication never waits: subscribers consume on their own.
 
 pub mod browser_sink;
 pub mod chrome;

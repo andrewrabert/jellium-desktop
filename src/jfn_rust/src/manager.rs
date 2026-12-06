@@ -124,8 +124,6 @@ pub fn jfn_manager_notify_shutdown() {
 }
 
 /// Forwards the shutdown wake into mpv while startup owns event ingestion.
-/// The task has ended once [`stop`](Self::stop) returns, so before playback
-/// ingestion or native teardown can start. Drop only cancels it.
 pub struct BootShutdownWake {
     task: JoinHandle<()>,
 }

@@ -1,44 +1,23 @@
 //! X11 proxy mpv connects to instead of the real server.
 //!
-//! It binds a fresh display socket, points mpv's `DISPLAY` at it (via env,
-//! before `mpv_create`), and forwards every byte — and every `SCM_RIGHTS` fd —
-//! to the real server. Forwarding ancillary fds is mandatory: mpv's gpu VO
-//! (DRI3/Present) and MIT-SHM pass dmabuf/shm fds over the socket, so a
-//! byte-only splice would break video.
+//! It binds a fresh display socket, points mpv's `DISPLAY` at it and forwards
+//! every byte and every `SCM_RIGHTS` fd to the real server. mpv's gpu VO and
+//! MIT-SHM pass fds over the socket, so the fds must be forwarded too.
 //!
-//! Both directions are framed. The app is the sole windowing authority; mpv
-//! keeps only rendering, and the proxy enforces that:
+//! The app is the sole windowing authority, so the proxy rewrites what mpv
+//! sends ([`ReqParser`]):
+//! - `ConfigureWindow`/`CirculateWindow` on mpv's embed sub-window become
+//!   no-ops, so only the app sizes and stacks it;
+//! - the `cursor` value of `ChangeWindowAttributes` and XFixes
+//!   `HideCursor`/`ShowCursor` are dropped, so the video area inherits the
+//!   host cursor;
+//! - a root-parented `CreateWindow` gets `override_redirect`, and
+//!   `SetInputFocus`, a root-parented `ConfigureWindow` and `_NET_WM_STATE`
+//!   traffic become no-ops. mpv runs embedded, so none of these normally fire.
 //!
-//! Client→server ([`ReqParser`]) — enforcement:
-//! - capture mpv's embed sub-window from `CreateWindow` parented to the
-//!   app's video host, solely to key the rewrites below (the geometry
-//!   thread discovers the window independently, via `CreateNotify` on the
-//!   video host, and sizes it in the same batch as the host and overlays);
-//! - neutralize `ConfigureWindow`/`CirculateWindow` on the embed sub-window
-//!   (this includes mpv's raise — stack mode is a `ConfigureWindow` value),
-//!   so only the app sizes and stacks it;
-//! - strip the `cursor` value from `ChangeWindowAttributes` and neutralize
-//!   XFixes `HideCursor`/`ShowCursor`, so the video area inherits the
-//!   app-controlled host cursor (a cursor attribute applies whenever the
-//!   pointer is over the window, regardless of event selection).
-//!
-//! Client→server — defensive backstop (mpv runs embedded and skips all WM
-//! interaction, so in normal operation none of these fire):
-//! - force `override_redirect` on a root-parented `CreateWindow`, so the WM
-//!   never manages an mpv top-level (not even a taskbar-entry flash);
-//! - neutralize mpv's `SetInputFocus` to `NoOperation`, so mpv can't steal
-//!   keyboard focus from the app top-level;
-//! - neutralize `ConfigureWindow` on a root-parented mpv window, so only
-//!   the app ever moves/resizes toplevel geometry;
-//! - neutralize `_NET_WM_STATE` traffic (`ChangeProperty` on an mpv
-//!   top-level, fullscreen `SendEvent` client messages), so fullscreen flows
-//!   only through the app's toplevel path.
-//!
-//! Server→client ([`EventFramer`]) — coalescing: drop a video-host
-//! `ConfigureNotify` whose size differs from the geometry the app last
-//! published ([`publish_host_geometry`]). Every reconcile publishes and then
-//! resizes the host, so a matching notify always follows; mpv sees one
-//! settled notify per reconcile instead of the full drag burst.
+//! Toward mpv ([`EventFramer`]), a video-host `ConfigureNotify` is dropped when
+//! its size differs from the geometry the app last published
+//! ([`publish_host_geometry`]).
 
 use std::borrow::Cow;
 use std::io::{self, IoSlice, IoSliceMut, Write};

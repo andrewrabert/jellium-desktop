@@ -1,9 +1,7 @@
 //! Surface lifecycle + paint ops.
 //!
-//! All entry points run under the runtime's `WlState` mutex. Each
-//! protocol-touching op calls `WlState::flush()` (or `conn.flush()`)
-//! before returning so commits land in compositor order matching the
-//! C++ original.
+//! Entry points run under the runtime's `WlState` mutex, and each flushes the
+//! connection before it returns.
 
 use jfn_gpu_paint::SharedTexture;
 use jfn_platform_abi::{
@@ -160,11 +158,8 @@ pub(crate) fn restack(
 // visibility
 // =====================================================================
 
-/// Writes the surface's one visibility value and hands back the commit carrying
-/// it.
-///
-/// The root read loop takes this lock to dispatch the acknowledgement, so the
-/// commit is returned with the lock released and awaited by the caller.
+/// Sets the surface's visibility and returns its commit. Await the commit
+/// with the lock released.
 pub(crate) fn set_visibility(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
@@ -182,8 +177,7 @@ pub(crate) fn set_visibility(
         return VisibilityCommit::issued(visibility, Ack::immediate());
     };
     let commit = actor.apply_visibility(visibility);
-    // Release the lock before the caller can block on the ack: the actor thread
-    // takes it to reach the runtime while it services the request.
+    // The actor thread needs the lock to service the request.
     drop(st);
     rt.root().request_present();
     commit
@@ -256,10 +250,8 @@ fn place_all(
 /// Marks the surface external, desynchronizes it, and hands back its swapchain
 /// target.
 ///
-/// Takes the `WlState` lock: every other reader of `PlatformSurface` holds the
-/// same lock. Desync is what makes the surface's own commits reach the
-/// compositor without a parent commit, which is what makes the frame callbacks
-/// a FIFO swapchain throttles on arrive.
+/// Takes the `WlState` lock. Desync lets the surface's own commits reach the
+/// compositor without a parent commit, so its frame callbacks arrive.
 pub(crate) fn window_target(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
@@ -334,13 +326,9 @@ fn window_viewport(rt: &WlRuntime) -> ViewportState {
 /// The window extent `content` may be presented against, or `None` when this
 /// surface has no commit stream for it right now.
 ///
-/// Everything that can reject a frame is asked here, before the frame is
-/// consumed, so no producer is handed a commit proof for a frame that goes
-/// nowhere. A window that has published no extent rejects every frame: the
-/// frame's own texel size names no scale, and nothing here may name one. A
-/// dmabuf frame additionally needs the protocol and a size the window still
-/// expects; mid-transition frames of the old size would flash the wrong
-/// geometry.
+/// Asked before the frame is consumed. A window that has published no extent
+/// rejects every frame. A dmabuf frame also needs the protocol and a size the
+/// window still expects.
 fn accepts(
     rt: &'static WlRuntime,
     st: &WlState,
@@ -397,8 +385,8 @@ pub(crate) fn present<'a>(
         return Err(frame);
     };
     actor.resize(c.lw, c.lh, c.pw, c.ph);
-    // Taken before the frame is consumed: the actor holds a frame the swapchain
-    // could not take, and only the producer named here is owed its successor.
+    // Taken before the frame is consumed: it names the producer owed a
+    // successor.
     let source = frame.source();
     Ok(frame.present(|content| {
         match content {

@@ -48,10 +48,9 @@ impl VisibilityCommit {
         self.visibility
     }
 
-    /// The visibility, where the platform call applied the change before it
-    /// returned; otherwise the commit, whose acknowledgement is still to
-    /// come. A requester on a message loop's own thread asks this first: it
-    /// has nothing to wait for unless the backend deferred.
+    /// `Ok` with the visibility when the platform call applied the change
+    /// before it returned. Otherwise `Err` with the commit, whose
+    /// acknowledgement is still to come.
     pub fn applied(self) -> Result<Visibility, VisibilityCommit> {
         match self.ack {
             Ack::Immediate => Ok(self.visibility),

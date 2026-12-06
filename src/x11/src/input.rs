@@ -706,10 +706,6 @@ fn cursor_thread_body(screen_num: i32, window: u32, mut requests: UnboundedRecei
         cursor_handle,
     };
 
-    // Applying a cursor waits on the X server's replies, so this thread is
-    // its own; its body is one async loop on a private runtime, whose only
-    // wait is its requests. The loop ends once every sender is gone and the
-    // queue is empty.
     let runtime = match tokio::runtime::Builder::new_current_thread().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -768,10 +764,6 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
 }
 
 fn input_dispatch_thread_body(mut events: UnboundedReceiver<QueuedInputEvent>) {
-    // Dispatch calls synchronously into the platform and CEF, so this thread
-    // is its own; its body is one async loop on a private runtime, whose only
-    // wait is its events. The loop ends once every sender is gone and the
-    // queue is empty.
     let runtime = match tokio::runtime::Builder::new_current_thread().build() {
         Ok(rt) => rt,
         Err(e) => {

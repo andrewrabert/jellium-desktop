@@ -214,12 +214,8 @@ pub(crate) fn probe_scale(target: ProbeTarget) -> Result<Scale120, ScaleProbeErr
     select_scale(&collect_candidates()?, target)
 }
 
-/// [`probe_scale`] on a throwaway thread, waiting at most `timeout`. The probe
-/// round-trips on a second display connection, which can block indefinitely if
-/// the compositor stops responding; the caller must never do that inline (it
-/// would stall the root event loop), so the blocking part is isolated here and
-/// abandoned on timeout — the orphaned thread holds only its own private
-/// connection and exits with the process.
+/// [`probe_scale`] on a throwaway thread, waiting at most `timeout`. On
+/// timeout the thread is abandoned.
 pub(crate) async fn probe_scale_bounded(
     target: ProbeTarget,
     timeout: std::time::Duration,

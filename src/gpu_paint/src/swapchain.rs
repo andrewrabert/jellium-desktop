@@ -102,11 +102,11 @@ impl Swapchain {
 
     /// One acquire attempt, with no gate held.
     ///
-    /// A stale swapchain is reconfigured and retried once where this thread may
-    /// configure, and anything still without a texture — under
-    /// [`ConfigureSite::Owner`] that includes every stale outcome — comes back
-    /// as [`Acquired::Deferred`] rather than as a second attempt against the
-    /// same configuration.
+    /// Where this thread may configure, a stale swapchain is reconfigured and
+    /// the acquire retried once. An attempt that still has no texture returns
+    /// [`Acquired::Deferred`] instead of retrying against the same
+    /// configuration. Under [`ConfigureSite::Owner`] every stale outcome
+    /// returns `Deferred`.
     pub fn acquire(&mut self) -> Acquired {
         use wgpu::CurrentSurfaceTexture::*;
         let mut reconfigured = false;
@@ -184,8 +184,8 @@ impl Frame {
     /// Discharges this frame by acquiring the successor named here.
     ///
     /// The texture goes back to the swapchain first, so the successor is the
-    /// next one the compositor has to give — which, on a swapchain with none
-    /// this cycle, is the retry it owes instead.
+    /// next texture the compositor gives. A swapchain with no texture this
+    /// cycle returns [`Acquired::Deferred`], the retry it owes.
     pub fn supersede(self, successor: &mut Swapchain) -> Acquired {
         drop(self);
         successor.acquire()

@@ -11,10 +11,9 @@
 //!   * The fullscreen-transition state machine (begin/end + tolerance
 //!     gate for the paint path)
 //!
-//! All mutable state lives behind a single `Mutex` — mirrors the C++
-//! `surface_mtx` discipline. Coarse locking is intentional: the paint
-//! path holds the lock during commit/flush, and finer-grained locking
-//! would risk null-attach vs. commit ordering races.
+//! All mutable state lives behind a single `Mutex`. Coarse locking is
+//! intentional: the paint path holds the lock during commit/flush, and
+//! finer-grained locking would risk null-attach vs. commit ordering races.
 
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -292,7 +291,7 @@ impl PlatformSurface {
 }
 
 // =====================================================================
-// Wl-side state (one global, mutex-guarded — mirrors C++ surface_mtx)
+// Wl-side state (one global, mutex-guarded)
 // =====================================================================
 
 pub(crate) struct WlState {
@@ -435,9 +434,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for DispatchState {
 }
 
 // =====================================================================
-// Dispatch impls — all no-ops; events we'd care about (wl_buffer.release,
-// dmabuf format/modifier) are intentionally ignored to match the C++
-// implementation's behavior.
+// Dispatch impls — all no-ops; the events we would care about
+// (wl_buffer.release, dmabuf format/modifier) are intentionally ignored.
 // =====================================================================
 
 macro_rules! noop_dispatch {

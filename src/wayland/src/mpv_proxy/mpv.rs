@@ -310,10 +310,7 @@ impl MpvLoop {
     }
 
     fn settle(&mut self) {
-        // Reconcile before every wait, not only after dispatch: a size raised
-        // before the wake was published delivers no notification, so servicing
-        // it here is the only thing that keeps it from waiting out an
-        // otherwise-idle connection.
+        // A size raised before the wake was published is never notified.
         apply_window_size_mpv(&self.ctx, &mut self.seen_gen);
         let prepared = self
             .state

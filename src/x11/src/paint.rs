@@ -2,10 +2,8 @@
 //!
 //! [`resolve_and_store`] probes the X display's EGL, so it must run before
 //! [`crate::mpv_proxy::start`] repoints `DISPLAY`: the probe has to reach the
-//! real server, not the proxy. It is handed the app's GPU device, which the
-//! app opened before the mpv host's `prepare` for the same reason — see
-//! [`Surfaces::open`]. The result is stashed in [`RESOLVED`] and read by the
-//! platform from then on.
+//! real server, not the proxy. The result is stashed in [`RESOLVED`] and read
+//! by the platform from then on.
 
 use std::sync::OnceLock;
 
@@ -13,10 +11,7 @@ use jfn_gpu_paint::Surfaces;
 
 use crate::paint_override::X11PaintOverride;
 
-/// The paint tier resolved once at startup. `None` until [`resolve_and_store`]
-/// runs; [`crate::mpv_proxy::start`] asserts it is populated so a future
-/// reorder that starts the proxy first fails loudly instead of probing through
-/// the proxy.
+/// The paint tier, resolved once at startup by [`resolve_and_store`].
 static RESOLVED: OnceLock<PaintTier> = OnceLock::new();
 
 /// The app's compositor tier, resolved down the dmabuf → gpu → shm chain.
@@ -30,10 +25,8 @@ impl PaintTier {
     /// The SHM tier: software presents only.
     const SHM: Self = Self { use_dmabuf: false };
 
-    /// Resolve the paint preference down the dmabuf → gpu → shm chain, where
-    /// `--platform-paint` only picks the entry tier and an unusable tier
-    /// degrades to the next. `gpu` is the app's device, open on every tier, SHM
-    /// included: the shell overlay needs one whatever CEF's frames travel over.
+    /// Resolves the paint tier. `--platform-paint` picks the entry tier, and an
+    /// unusable tier degrades to the next: dmabuf → gpu → shm.
     fn resolve(gpu: &Surfaces) -> Self {
         use X11PaintOverride as Req;
         let requested = crate::paint_override::paint_override();
@@ -41,9 +34,8 @@ impl PaintTier {
         let want_dmabuf = matches!(requested, None | Some(Req::Dmabuf));
 
         let (tier, resolved) = if want_gpu {
-            // Two independent halves. `can_import_shared` proves only
-            // that our device can consume; CEF's producer must also
-            // work, and it is broken on NVIDIA proprietary X11.
+            // `can_import_shared` covers only our device; CEF's producer is
+            // broken on NVIDIA proprietary X11.
             let use_dmabuf = want_dmabuf && gpu.can_import_shared() && cef_dmabuf_producer_ok();
             if use_dmabuf {
                 tracing::info!("paint: dmabuf import");
