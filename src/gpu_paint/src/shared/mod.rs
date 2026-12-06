@@ -1,10 +1,10 @@
-//! Importing CEF's shared-texture frames, and the device selection that makes
+//! Importing shared-texture frames, and the device selection that makes
 //! importing possible at all.
 //!
 //! One implementation per platform behind one interface: a dmabuf on Linux, a
 //! shared NT handle on Windows, an `IOSurface` on macOS. What the platforms
-//! share is the shape — name the device CEF produces on, open a device that can
-//! take its buffers, and turn one frame into a `wgpu::Texture`.
+//! share is the shape — open a device that can take the producer's buffers,
+//! and turn one frame into a `wgpu::Texture`.
 
 #[cfg(target_os = "linux")]
 #[path = "vulkan.rs"]
@@ -18,10 +18,11 @@ mod backend;
 #[path = "metal.rs"]
 mod backend;
 
-pub use backend::ProducerId;
 #[cfg(windows)]
 pub(crate) use backend::adapter_luid;
-pub(crate) use backend::{Importer, acquire_barrier, adapter_matches, open_device};
+pub(crate) use backend::{Importer, acquire_barrier, open_device};
+#[cfg(target_os = "linux")]
+pub(crate) use backend::{RenderNode, adapter_matches};
 
 /// A shared-texture import that did not work.
 ///
@@ -45,7 +46,7 @@ pub(crate) struct Imported {
 
 /// A device opened for painting, plus whether it is capable of importing at
 /// all — the consumer half of the shared-texture question, before it is ANDed
-/// with whether this is the adapter CEF produces on.
+/// with whether this is the adapter the shared buffers are allocated on.
 pub(crate) struct Opened {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,

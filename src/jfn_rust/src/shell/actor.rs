@@ -207,6 +207,7 @@ impl Actor {
     pub fn spawn(
         surface: SurfaceHandle,
         channel: &Channel,
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
         platform: jfn_platform_abi::PlatformLease,
@@ -228,7 +229,9 @@ impl Actor {
                 let _exit = exit;
                 let _platform = platform;
                 let runtime = runtime;
-                runtime.block_on(run(surface, &mut rx, &wake_tx, metadata, actions, on_ready));
+                runtime.block_on(run(
+                    surface, &gpu, &mut rx, &wake_tx, metadata, actions, on_ready,
+                ));
             })?;
         Ok(Actor { tx, thread, exited })
     }
@@ -560,6 +563,7 @@ struct Loop {
 /// runtime: every wait of the loop is an await here.
 async fn run(
     surface: SurfaceHandle,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     rx: &mut UnboundedReceiver<Work>,
     wake_tx: &UnboundedSender<Work>,
     metadata: crate::shell::metadata::ApplicationMetadata,
@@ -575,7 +579,7 @@ async fn run(
             return;
         }
     };
-    let mut state = match Loop::start(surface, wake_tx, target, metadata, actions).await {
+    let mut state = match Loop::start(surface, gpu, wake_tx, target, metadata, actions).await {
         Ok(state) => state,
         Err(error) => {
             drop(on_ready.send(Err(error)));
@@ -605,8 +609,6 @@ pub enum TargetWaitError {
 pub enum LoopStartError {
     #[error("window target: {0}")]
     NoTarget(#[source] TargetWaitError),
-    #[error("GPU device unavailable")]
-    NoGpu,
     #[error("platform unavailable")]
     NoPlatform,
     #[error("window extent: {0}")]
@@ -621,12 +623,12 @@ impl Loop {
     /// Brings the swapchain up at the window's current extent.
     async fn start(
         surface: SurfaceHandle,
+        gpu: &Arc<jfn_gpu_paint::Surfaces>,
         wake_tx: &UnboundedSender<Work>,
         target: jfn_gpu_paint::WindowTarget,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
     ) -> Result<Loop, LoopStartError> {
-        let gpu = jfn_gpu_paint::surfaces().ok_or(LoopStartError::NoGpu)?;
         let (extent, web_top, basis) = initial_window()?;
         let wake = {
             let tx = wake_tx.clone();

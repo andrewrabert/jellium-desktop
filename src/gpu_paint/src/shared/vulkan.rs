@@ -1,4 +1,4 @@
-//! Vulkan dmabuf import for CEF accelerated-paint frames.
+//! Vulkan dmabuf import for shared-texture frames.
 
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
@@ -11,10 +11,10 @@ use crate::error::{Kind, SurfaceLost};
 use crate::shared::{ImportFailed, Imported, Opened};
 use crate::{DmabufFormat, SharedTexture};
 
-/// The DRM render node CEF produces its shared buffers on, as `(major, minor)`.
-pub type ProducerId = (i64, i64);
+/// A DRM render node, as `(major, minor)`.
+pub(crate) type RenderNode = (i64, i64);
 
-pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: ProducerId) -> bool {
+pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
     unsafe { adapter.as_hal::<vulkan::Api>() }
         .and_then(|hal| {
             drm_render_node(
@@ -255,7 +255,7 @@ unsafe fn format_importable(
     })
 }
 
-/// Import one CEF dmabuf frame as a sampled `wgpu::Texture`. The returned
+/// Import one dmabuf frame as a sampled `wgpu::Texture`. The returned
 /// raw `VkImage` handle must be passed to [`acquire_barrier`] before
 /// sampling.
 ///

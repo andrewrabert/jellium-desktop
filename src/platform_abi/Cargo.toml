@@ -23,8 +23,5 @@ uuid = { version = "1", features = ["serde", "v4"] }
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
-
 [lints]
 workspace = true

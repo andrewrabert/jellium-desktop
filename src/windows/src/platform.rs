@@ -251,7 +251,9 @@ async fn wait_for_hwnd() -> Option<HWND> {
     }
 }
 
-pub(crate) async fn win_init() -> Result<(), jfn_platform_abi::PlatformInitError> {
+pub(crate) async fn win_init(
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     let acquired = match win_ensure_hwnd() {
         Some(hwnd) => Some(hwnd),
         None => wait_for_hwnd().await,
@@ -269,7 +271,7 @@ pub(crate) async fn win_init() -> Result<(), jfn_platform_abi::PlatformInitError
     crate::window::republish()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window sample", e))?;
 
-    crate::render::init(hwnd_from_raw(hwnd_raw)).await?;
+    crate::render::init(hwnd_from_raw(hwnd_raw), gpu)?;
 
     crate::window::start_notifier()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("Windows window notifier", e))?;

@@ -1,5 +1,7 @@
 //! The DirectComposition objects and the process's wgpu device.
 
+use std::sync::Arc;
+
 use jfn_gpu_paint::Surfaces;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectComposition::{
@@ -7,8 +9,9 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
-/// The DComp device, the HWND composition target, and the root visual every
-/// surface parents into.
+/// The DComp device, the HWND composition target, the root visual every
+/// surface parents into, and the process's wgpu device every layer's
+/// swapchain is built on.
 ///
 /// Stays on the original tier-1 `DCompositionCreateDevice`: this app's
 /// target hardware (confirmed on an actual TV machine, not just an RDP test
@@ -24,10 +27,11 @@ pub(crate) struct Devices {
     // attaching `root` to a new one — see `rebind`'s own comment.
     _target: Option<IDCompositionTarget>,
     root: IDCompositionVisual,
+    gpu: Arc<Surfaces>,
 }
 
 impl Devices {
-    pub(crate) fn create(hwnd: HWND) -> windows_core::Result<Devices> {
+    pub(crate) fn create(hwnd: HWND, gpu: Arc<Surfaces>) -> windows_core::Result<Devices> {
         unsafe {
             let device: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
             let target = device.CreateTargetForHwnd(hwnd, false)?;
@@ -38,6 +42,7 @@ impl Devices {
                 device,
                 _target: Some(target),
                 root,
+                gpu,
             })
         }
     }
@@ -92,6 +97,12 @@ impl Devices {
         &self.root
     }
 
+    /// The process's wgpu device. Chromium's GPU process is pinned to its
+    /// adapter on the command line, so no frame ever has to name it.
+    pub(crate) fn paint_device(&self) -> &Arc<Surfaces> {
+        &self.gpu
+    }
+
     pub(crate) fn new_visual(&self) -> windows_core::Result<IDCompositionVisual> {
         unsafe { self.device.CreateVisual() }
     }
@@ -116,14 +127,4 @@ impl Devices {
             tracing::error!(target: "platform", "DirectComposition WaitForCommitCompletion failed: {e:?}");
         }
     }
-}
-
-/// The process's wgpu device, opened on first use on the adapter this app
-/// picked. Chromium's GPU process is pinned to the same adapter on the command
-/// line, so no frame ever has to name it.
-///
-/// The caller is whichever thread reaches for the device first; it has no
-/// runtime to await on, and the open does not wait.
-pub(crate) fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init_now(None)
 }

@@ -17,6 +17,9 @@ pub use jfn_platform_abi::{
 
 pub struct X11Platform {
     mpv_host: crate::mpv_host::X11MpvHost,
+    /// The process's GPU device, handed over by [`Platform::init`]; every
+    /// surface allocated after that presents with it.
+    gpu: std::sync::OnceLock<std::sync::Arc<jfn_gpu_paint::Surfaces>>,
 }
 
 impl Platform for X11Platform {
@@ -45,9 +48,16 @@ impl Platform for X11Platform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
         rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
+            self.gpu.set(gpu).map_err(|_| {
+                jfn_platform_abi::PlatformInitError::backend(
+                    "X11 GPU device installation",
+                    "already initialized",
+                )
+            })?;
             crate::lifecycle::init()?;
             jfn_linux_util::dbus::start(rt);
             Ok(())
@@ -79,7 +89,13 @@ impl Platform for X11Platform {
         initial: Visibility,
         _placement: jfn_platform_abi::SurfacePlacement,
     ) -> SurfaceHandle {
-        surface::alloc_surface(initial).to_handle()
+        // Surfaces exist from platform init on; before it there is nothing to
+        // present one with.
+        let Some(gpu) = self.gpu.get() else {
+            tracing::error!(target: "Platform", "surface allocated before platform init");
+            return SurfaceHandle::NONE;
+        };
+        surface::alloc_surface(initial, std::sync::Arc::clone(gpu)).to_handle()
     }
 
     fn free_surface(&self, s: SurfaceHandle) {
@@ -271,5 +287,6 @@ impl Platform for X11Platform {
 pub fn make_x11_platform(rt: &tokio::runtime::Handle) -> Box<dyn Platform> {
     Box::new(X11Platform {
         mpv_host: crate::mpv_host::X11MpvHost::new(rt),
+        gpu: std::sync::OnceLock::new(),
     })
 }

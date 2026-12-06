@@ -11,6 +11,8 @@
 //! [`crate::Surface`] uses, so two swapchains on the same window system are
 //! configured identically.
 
+use std::sync::Arc;
+
 use crate::FrameSize;
 use crate::context::{FORMAT, Surfaces};
 use crate::error::{Kind, SurfaceLost};
@@ -18,8 +20,8 @@ use crate::painter::{ConfigureSite, PresentPolicy, create_surface, pick_alpha_mo
 use crate::types::{Deferred, Presented, WindowTarget};
 
 /// A swapchain on one window, presented to by its caller.
-pub struct Swapchain<'ctx> {
-    ctx: &'ctx Surfaces,
+pub struct Swapchain {
+    ctx: Arc<Surfaces>,
     // 'static is a lie wgpu accepts via `create_surface_unsafe`; the caller
     // guarantees the window outlives this swapchain, exactly as for
     // `crate::Surface`.
@@ -28,9 +30,9 @@ pub struct Swapchain<'ctx> {
     configure_site: ConfigureSite,
 }
 
-impl<'ctx> Swapchain<'ctx> {
+impl Swapchain {
     pub(crate) fn new(
-        ctx: &'ctx Surfaces,
+        ctx: Arc<Surfaces>,
         target: WindowTarget,
         size: FrameSize,
     ) -> Result<Self, SurfaceLost> {
@@ -105,7 +107,7 @@ impl<'ctx> Swapchain<'ctx> {
     /// [`ConfigureSite::Owner`] that includes every stale outcome — comes back
     /// as [`Acquired::Deferred`] rather than as a second attempt against the
     /// same configuration.
-    pub fn acquire(&mut self) -> Acquired<'ctx> {
+    pub fn acquire(&mut self) -> Acquired {
         use wgpu::CurrentSurfaceTexture::*;
         let mut reconfigured = false;
         loop {
@@ -137,7 +139,7 @@ impl<'ctx> Swapchain<'ctx> {
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
             return Acquired::Frame(Frame {
-                ctx: self.ctx,
+                ctx: Arc::clone(&self.ctx),
                 texture,
                 view,
             });
@@ -150,13 +152,13 @@ impl<'ctx> Swapchain<'ctx> {
 /// It has no `Drop` of its own: the only ways to consume it are
 /// [`Frame::present`] and [`Frame::supersede`].
 #[must_use = "a frame is presented or superseded, never dropped"]
-pub struct Frame<'ctx> {
-    ctx: &'ctx Surfaces,
+pub struct Frame {
+    ctx: Arc<Surfaces>,
     texture: wgpu::SurfaceTexture,
     view: wgpu::TextureView,
 }
 
-impl<'ctx> Frame<'ctx> {
+impl Frame {
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
@@ -184,7 +186,7 @@ impl<'ctx> Frame<'ctx> {
     /// The texture goes back to the swapchain first, so the successor is the
     /// next one the compositor has to give — which, on a swapchain with none
     /// this cycle, is the retry it owes instead.
-    pub fn supersede(self, successor: &mut Swapchain<'ctx>) -> Acquired<'ctx> {
+    pub fn supersede(self, successor: &mut Swapchain) -> Acquired {
         drop(self);
         successor.acquire()
     }
@@ -194,7 +196,7 @@ impl<'ctx> Frame<'ctx> {
 /// swapchain owes the caller. Neither arm can be read as a frame that reached
 /// the screen.
 #[must_use = "each arm carries an obligation"]
-pub enum Acquired<'ctx> {
-    Frame(Frame<'ctx>),
+pub enum Acquired {
+    Frame(Frame),
     Deferred(Deferred),
 }

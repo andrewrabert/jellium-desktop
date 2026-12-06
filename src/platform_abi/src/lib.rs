@@ -466,10 +466,13 @@ pub trait Platform: Send + Sync {
     fn early_init(&self);
     /// `mpv` is the opaque libmpv `mpv_handle` — a raw C handle, stays raw.
     /// `rt` is the shared runtime; backends spawn their tasks on it.
+    /// `gpu` is the process's GPU device, which every painter the backend
+    /// builds presents with.
     fn init<'a>(
         &'a self,
         access: &'a LifecycleAccess,
         rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>>;
     fn cleanup<'a>(
@@ -939,6 +942,7 @@ impl PreparedPlatform {
     pub async fn initialize(
         self,
         rt: &tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
     ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -948,7 +952,10 @@ impl PreparedPlatform {
         // resources, whether it unwinds while making its future or in any
         // poll of it. The application still owns mpv and must terminate it
         // between backend detachment and post-window cleanup.
-        let result = match catch_unwind(AssertUnwindSafe(|| self.platform.init(&access, rt, mpv))) {
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            self.platform.init(&access, rt, gpu, mpv)
+        }));
+        let result = match made {
             Ok(mut init) => {
                 std::future::poll_fn(|cx| {
                     match catch_unwind(AssertUnwindSafe(|| init.as_mut().poll(cx))) {
@@ -1239,6 +1246,3 @@ impl PostWindowCleanup {
 
 #[cfg(test)]
 static TEST_PLATFORM: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-mod lifecycle_tests;

@@ -13,13 +13,14 @@ parking_lot.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 
 # wgpu-hal is pinned to wgpu's exact build so the hal types are identical to
 # the ones wgpu links; every shared-texture import reaches the backend device
 # through them. One backend per platform — the same single choice the adapter
 # probe makes.
 [target.'cfg(target_os = "linux")'.dependencies]
+khronos-egl = { version = "6", features = ["dynamic"] }
+libloading = "0.9"
 nix.workspace = true
 raw-window-handle = "0.6"
 wgpu-hal = { version = "=30.0.2", features = ["vulkan"] }

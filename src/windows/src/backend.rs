@@ -221,9 +221,10 @@ impl Platform for WindowsPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
         _rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
-        Box::pin(win_init())
+        Box::pin(win_init(gpu))
     }
 
     fn cleanup<'a>(

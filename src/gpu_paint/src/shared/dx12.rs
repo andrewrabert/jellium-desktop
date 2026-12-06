@@ -1,4 +1,4 @@
-//! D3D12 shared-handle import for CEF accelerated-paint frames.
+//! D3D12 shared-handle import for shared-texture frames.
 
 use wgpu_hal::dx12;
 use windows::Win32::Foundation::{HANDLE, LUID};
@@ -11,34 +11,22 @@ use crate::SharedTexture;
 use crate::error::SurfaceLost;
 use crate::shared::{ImportFailed, Imported, Opened};
 
-/// An adapter LUID, packed into one integer so it compares by value.
-pub type ProducerId = i64;
-
-/// The adapter this device opened on, packed high:low. Chromium is pinned to
-/// it on the command line, so no frame ever has to name it.
-pub(crate) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<ProducerId> {
+/// The LUID of the adapter this device opened on, packed high:low into one
+/// integer. A producer pinned to the same adapter never has to name it in a
+/// frame.
+pub(crate) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<i64> {
     unsafe { adapter.as_hal::<dx12::Api>() }
         .and_then(|hal| unsafe { hal.raw_adapter().GetDesc1() }.ok())
         .map(|desc| pack_luid(desc.AdapterLuid))
 }
 
-pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: ProducerId) -> bool {
-    let luid = unsafe { adapter.as_hal::<dx12::Api>() }
-        .and_then(|hal| unsafe { hal.raw_adapter().GetDesc1() }.ok())
-        .map(|desc| pack_luid(desc.AdapterLuid));
-    tracing::info!(
-        "gpu_paint: candidate adapter LUID {luid:#018x?} (want {want:#018x})",
-        luid = luid,
-    );
-    luid == Some(want)
-}
-
-const fn pack_luid(luid: LUID) -> ProducerId {
+const fn pack_luid(luid: LUID) -> i64 {
     ((luid.HighPart as i64) << 32) | (luid.LowPart as i64)
 }
 
 /// D3D12 can always open a shared handle; whether the *frame* opens is a
-/// per-import question and whether this is CEF's adapter is the caller's.
+/// per-import question and whether this is the producer's adapter is the
+/// caller's.
 pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter.request_device(&device_descriptor(adapter)).await?;
     Ok(Opened {
@@ -61,8 +49,8 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
     }
 }
 
-/// Stateless: the handle is CEF's and is only valid inside the paint callback,
-/// so nothing survives the frame.
+/// Stateless: the handle is the producer's and is only valid inside its paint
+/// callback, so nothing survives the frame.
 pub(crate) struct Importer;
 
 impl Importer {
@@ -82,9 +70,9 @@ impl Importer {
         let hal_device =
             unsafe { device.as_hal::<dx12::Api>() }.ok_or(ImportFailed("not a D3D12 device"))?;
 
-        // CEF owns this handle and reclaims it when the paint callback
-        // returns — `OpenSharedHandle` does not take it, and closing it here
-        // would pull the texture out of CEF's pool.
+        // The producer owns this handle and reclaims it when the paint
+        // callback returns — `OpenSharedHandle` does not take it, and closing
+        // it here would pull the texture out of the producer's pool.
         let mut resource: Option<ID3D12Resource> = None;
         unsafe {
             hal_device
@@ -97,8 +85,8 @@ impl Importer {
         })?;
         let resource = resource.ok_or(ImportFailed("OpenSharedHandle returned null"))?;
 
-        // The resource states its own extent and format; CEF's coded size
-        // describes the frame, not necessarily this allocation.
+        // The resource states its own extent and format; the frame's coded
+        // size describes the frame, not necessarily this allocation.
         let desc = unsafe { resource.GetDesc() };
         let format = wgpu_format(desc.Format).ok_or_else(|| {
             tracing::warn!("gpu_paint: shared texture format {:?}", desc.Format);

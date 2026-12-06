@@ -19,8 +19,11 @@ use jfn_playback::shutdown::jfn_shutting_down;
 /// Reserve a surface id and its content actor, then ask the geometry thread to
 /// create the window at `initial`. Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
-pub fn alloc_surface(initial: Visibility) -> SurfaceId {
-    let actor = OverlayActor::new();
+pub fn alloc_surface(
+    initial: Visibility,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+) -> SurfaceId {
+    let actor = OverlayActor::new(gpu);
     let id = registry().lock().insert(SurfaceRecord {
         actor,
         external: false,

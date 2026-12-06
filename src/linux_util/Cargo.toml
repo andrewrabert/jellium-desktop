@@ -18,6 +18,7 @@ cursor-icon = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive"] }
 drm-fourcc = "2"
 iced_graphics.workspace = true
+jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-mpv = { path = "../mpv" }
 jfn-platform-abi = { path = "../platform_abi" }

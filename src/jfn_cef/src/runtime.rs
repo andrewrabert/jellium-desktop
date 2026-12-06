@@ -419,10 +419,13 @@ impl BrowserCef {
     /// failure releases that lease after rollback; unwinding retains it until exit.
     ///
     /// `rt` is the shared runtime; CEF's UI thread blocks on it for the
-    /// acknowledgement of a commit it issued.
+    /// acknowledgement of a commit it issued. `gpu` is the process's GPU
+    /// device, which Chromium's GPU process is pinned to where the platform
+    /// names adapters.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
+        gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
         rt: &tokio::runtime::Handle,
         options: InitOptions,
     ) -> Result<InitializedCef, InitError> {
@@ -430,7 +433,8 @@ impl BrowserCef {
         // The guard pins platform dependencies if native startup unwinds before
         // it can report whether initialization or rollback completed.
         let mut pin = InitializationPin(Some(platform.lease()));
-        let result = crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), &options);
+        let result =
+            crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), gpu, &options);
         let lease = pin.0.take().ok_or(InitError::Native)?;
         result?;
         Ok(InitializedCef {

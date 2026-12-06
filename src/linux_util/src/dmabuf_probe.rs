@@ -12,7 +12,7 @@ use drm_fourcc::DrmFourcc;
 use libloading::Library;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
@@ -22,18 +22,14 @@ const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_NO_ERROR: c_uint = 0;
 const GBM_BO_USE_RENDERING: u32 = 0x0002;
 
-const EGL_PLATFORM_X11_KHR: egl::Enum = 0x31D5;
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
 const EGL_LINUX_DRM_FOURCC_EXT: egl::Int = 0x3271;
 const EGL_DMA_BUF_PLANE0_FD_EXT: egl::Int = 0x3272;
 const EGL_DMA_BUF_PLANE0_OFFSET_EXT: egl::Int = 0x3273;
 const EGL_DMA_BUF_PLANE0_PITCH_EXT: egl::Int = 0x3274;
-const EGL_DEVICE_EXT: egl::Int = 0x322C;
-const EGL_DRM_RENDER_NODE_FILE_EXT: egl::Int = 0x3377;
 
 type GbmDevice = c_void;
 type GbmBo = c_void;
-type X11Display = c_void;
 
 type FnGbmCreateDevice = unsafe extern "C" fn(c_int) -> *mut GbmDevice;
 type FnGbmDeviceDestroy = unsafe extern "C" fn(*mut GbmDevice);
@@ -42,17 +38,12 @@ type FnGbmBoDestroy = unsafe extern "C" fn(*mut GbmBo);
 type FnGbmBoGetFd = unsafe extern "C" fn(*mut GbmBo) -> c_int;
 type FnGbmBoGetStride = unsafe extern "C" fn(*mut GbmBo) -> u32;
 
-type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut X11Display;
-type FnXCloseDisplay = unsafe extern "C" fn(*mut X11Display) -> c_int;
-
 type FnGlGenTextures = unsafe extern "C" fn(c_int, *mut c_uint);
 type FnGlBindTexture = unsafe extern "C" fn(c_uint, c_uint);
 type FnGlDeleteTextures = unsafe extern "C" fn(c_int, *const c_uint);
 type FnGlGetError = unsafe extern "C" fn() -> c_uint;
 type FnGlEglImageTargetTexture2DOes = unsafe extern "C" fn(c_uint, *mut c_void);
 
-type FnEglGetPlatformDisplayExt =
-    unsafe extern "C" fn(egl::Enum, *mut c_void, *const egl::Int) -> egl::EGLDisplay;
 type FnEglCreateImageKhr = unsafe extern "C" fn(
     egl::EGLDisplay,
     *mut c_void,
@@ -61,9 +52,6 @@ type FnEglCreateImageKhr = unsafe extern "C" fn(
     *const egl::Int,
 ) -> *mut c_void;
 type FnEglDestroyImageKhr = unsafe extern "C" fn(egl::EGLDisplay, *mut c_void) -> c_uint;
-type FnEglQueryDisplayAttribExt =
-    unsafe extern "C" fn(egl::EGLDisplay, egl::Int, *mut isize) -> c_uint;
-type FnEglQueryDeviceStringExt = unsafe extern "C" fn(*mut c_void, egl::Int) -> *const c_char;
 
 /// Returns true if a GBM-allocated ARGB8888 dmabuf can be imported as an EGL
 /// image and bound to a GL texture on the EGL display CEF will use. The
@@ -103,7 +91,27 @@ pub unsafe fn jfn_wl_dmabuf_probe(
 fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
     let egl = egl::load()?;
 
-    let (display, owns_display, _x11_state) = acquire_display(&egl, ozone, wayland_egl_dpy)?;
+    // The X11 case owns its connection and the EGL display on it; dropping
+    // this terminates the display and closes the connection.
+    let x11;
+    let display = if ozone == "wayland" {
+        tracing::info!("dmabuf probe: testing on Wayland EGL display");
+        x11 = None;
+        // SAFETY: the caller guarantees a live EGL display for the Wayland
+        // case.
+        unsafe { egl::Display::from_ptr(wayland_egl_dpy) }
+    } else {
+        let opened = egl::X11Display::open(&egl)?;
+        let (major, minor) = opened.version();
+        tracing::info!(
+            "dmabuf probe: testing on X11 EGL display ({}.{})",
+            major,
+            minor
+        );
+        let display = opened.display();
+        x11 = Some(opened);
+        display
+    };
 
     let result = (|| -> Result<bool, String> {
         egl.bind_api(khronos_egl::OPENGL_ES_API)
@@ -159,9 +167,7 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
         gl_result
     })();
 
-    if owns_display {
-        let _ = egl.terminate(display);
-    }
+    drop(x11);
 
     match &result {
         Ok(true) => tracing::info!("dmabuf probe: GBM -> EGL -> GL import OK"),
@@ -169,78 +175,6 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
         Err(e) => tracing::warn!("dmabuf probe: {}", e),
     }
     result
-}
-
-struct X11Owned {
-    _lib: Library,
-    dpy: *mut X11Display,
-    close: FnXCloseDisplay,
-}
-
-impl Drop for X11Owned {
-    fn drop(&mut self) {
-        if !self.dpy.is_null() {
-            unsafe { (self.close)(self.dpy) };
-        }
-    }
-}
-
-fn acquire_display(
-    egl: &egl::Egl,
-    ozone: &str,
-    wayland_egl_dpy: *mut c_void,
-) -> Result<(egl::Display, bool, Option<X11Owned>), String> {
-    if ozone == "wayland" {
-        tracing::info!("dmabuf probe: testing on Wayland EGL display");
-        // SAFETY: the caller guarantees a live EGL display for the Wayland
-        // case.
-        let display = unsafe { egl::Display::from_ptr(wayland_egl_dpy) };
-        return Ok((display, false, None));
-    }
-
-    let lib = unsafe { Library::new("libX11.so.6") }
-        .map_err(|e| format!("libX11 not available: {}", e))?;
-    let open: libloading::Symbol<FnXOpenDisplay> = unsafe { lib.get(b"XOpenDisplay\0") }
-        .map_err(|e| format!("XOpenDisplay missing: {}", e))?;
-    let close: libloading::Symbol<FnXCloseDisplay> = unsafe { lib.get(b"XCloseDisplay\0") }
-        .map_err(|e| format!("XCloseDisplay missing: {}", e))?;
-    let close_fn: FnXCloseDisplay = *close;
-    let dpy = unsafe { open(ptr::null()) };
-    if dpy.is_null() {
-        return Err("XOpenDisplay failed (no XWayland?)".into());
-    }
-    let owned = X11Owned {
-        _lib: lib,
-        dpy,
-        close: close_fn,
-    };
-
-    let display = if let Some(fp) = egl.get_proc_address("eglGetPlatformDisplayEXT") {
-        let f: FnEglGetPlatformDisplayExt = unsafe { std::mem::transmute(fp) };
-        let raw = unsafe { f(EGL_PLATFORM_X11_KHR, dpy, ptr::null()) };
-        if raw.is_null() {
-            return Err("no EGL display for X11".into());
-        }
-        // SAFETY: `raw` is a non-null display just returned by EGL.
-        unsafe { egl::Display::from_ptr(raw) }
-    } else {
-        // SAFETY: `dpy` is a live Xlib display owned by `owned`.
-        let Some(display) = (unsafe { egl.get_display(dpy) }) else {
-            return Err("no EGL display for X11".into());
-        };
-        display
-    };
-
-    let (major, minor) = egl
-        .initialize(display)
-        .map_err(|e| format!("EGL init on X11 failed: {e}"))?;
-    tracing::info!(
-        "dmabuf probe: testing on X11 EGL display ({}.{})",
-        major,
-        minor
-    );
-
-    Ok((display, true, Some(owned)))
 }
 
 fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
@@ -386,29 +320,8 @@ impl GbmFns {
     }
 }
 
-fn find_drm_node_path(egl: &egl::Egl, display: egl::Display) -> Option<CString> {
-    let query_display_ptr = egl.get_proc_address("eglQueryDisplayAttribEXT")?;
-    let query_device_str_ptr = egl.get_proc_address("eglQueryDeviceStringEXT")?;
-    let query_display: FnEglQueryDisplayAttribExt =
-        unsafe { std::mem::transmute(query_display_ptr) };
-    let query_device_str: FnEglQueryDeviceStringExt =
-        unsafe { std::mem::transmute(query_device_str_ptr) };
-
-    let mut device_attrib: isize = 0;
-    let ok = unsafe { query_display(display.as_ptr(), EGL_DEVICE_EXT, &mut device_attrib) };
-    if ok == 0 || device_attrib == 0 {
-        return None;
-    }
-    let egl_device = device_attrib as *mut c_void;
-    let node_ptr = unsafe { query_device_str(egl_device, EGL_DRM_RENDER_NODE_FILE_EXT) };
-    if node_ptr.is_null() {
-        return None;
-    }
-    Some(unsafe { CStr::from_ptr(node_ptr) }.to_owned())
-}
-
 fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
-    let node = find_drm_node_path(egl, display)?;
+    let node = egl::render_node_path(egl, display)?;
     let fd = open(
         node.as_c_str(),
         OFlag::O_RDWR | OFlag::O_CLOEXEC,
@@ -417,46 +330,6 @@ fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
     .ok()?;
     tracing::info!("dmabuf probe using render node: {}", node.to_string_lossy());
     Some(fd)
-}
-
-/// # Safety
-/// Same contract as [`jfn_wl_dmabuf_probe`].
-pub unsafe fn cef_render_node(
-    ozone_platform: *const c_char,
-    wayland_egl_dpy: *mut c_void,
-) -> Option<(i64, i64)> {
-    let ozone = if ozone_platform.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(ozone_platform) }
-            .to_str()
-            .unwrap_or_default()
-    };
-    match render_node(ozone, wayland_egl_dpy) {
-        Ok(node) => node,
-        Err(msg) => {
-            tracing::warn!("cef render node: {}", msg);
-            None
-        }
-    }
-}
-
-fn render_node(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<Option<(i64, i64)>, String> {
-    let egl = egl::load()?;
-
-    let (display, owns_display, _x11_state) = acquire_display(&egl, ozone, wayland_egl_dpy)?;
-    let path = find_drm_node_path(&egl, display);
-    if owns_display {
-        let _ = egl.terminate(display);
-    }
-    Ok(path.as_deref().and_then(node_major_minor))
-}
-
-fn node_major_minor(path: &CStr) -> Option<(i64, i64)> {
-    let st = nix::sys::stat::stat(path).ok()?;
-    let major = nix::sys::stat::major(st.st_rdev);
-    let minor = nix::sys::stat::minor(st.st_rdev);
-    Some((major as i64, minor as i64))
 }
 
 fn open_legacy_node() -> Option<OwnedFd> {

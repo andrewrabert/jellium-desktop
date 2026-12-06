@@ -1,6 +1,6 @@
 // Full-screen blit. Three-vertex triangle covers the viewport with UVs
 // in [0,1]; fragment samples the OSD texture at nearest. No scaling —
-// CEF always rasterizes at the swapchain's device pixel size, so 1:1
+// the producer always rasterizes at the swapchain's device pixel size, so 1:1
 // sampling is both correct and forbids accidental stretching during
 // resize.
 

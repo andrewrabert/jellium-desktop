@@ -28,11 +28,14 @@ pub trait MpvHost: Send + Sync {
     /// position-critical setup (window-ownership proxies, env vars mpv
     /// reads during init) belongs here. `configured` is the user's explicit
     /// decoration preference; `None` leaves the choice to the platform.
+    /// `gpu` is the process's GPU device, already open: a host that decides
+    /// here how frames reach the screen asks it what it can take.
     /// An error means mpv cannot be hosted and startup must not go on.
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         _configured: Option<WindowDecorations>,
-    ) -> LocalBoxFuture<'_, Result<(), crate::PlatformInitError>> {
+        _gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), crate::PlatformInitError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 

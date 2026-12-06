@@ -110,8 +110,6 @@ pub enum ReadinessError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    #[error("shell has no usable GPU adapter")]
-    NoAdapter,
     #[error("shell surface allocation failed")]
     SurfaceAllocation,
     #[error("shell receiver has already been claimed")]
@@ -154,9 +152,10 @@ pub(crate) fn publish_no_overlay() {
     ));
 }
 
-/// Opens the process's wgpu device, allocates the shell overlay surface,
-/// claims it for direct presentation, installs the shell input sink, the about
-/// handler and the decorations listener, and spawns the render actor.
+/// Allocates the shell overlay surface, claims it for direct presentation,
+/// installs the shell input sink, the about handler and the decorations
+/// listener, and spawns the render actor, which draws on `gpu`, the process's
+/// GPU device.
 ///
 /// Returns ownership of the actor and surface, or a synchronous startup failure.
 /// The returned readiness receiver reports renderer startup independently of
@@ -164,6 +163,7 @@ pub(crate) fn publish_no_overlay() {
 /// Must run after `Platform::init` and before `CefInitialize`.
 pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
     metadata: metadata::ApplicationMetadata,
     actions: ApplicationActions,
 ) -> Result<(Shell, Readiness), StartError> {
@@ -171,10 +171,6 @@ pub async fn shell_start(
     CLAIMED
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
-    if jfn_gpu_paint::Surfaces::init(None).await.is_none() {
-        publish_no_overlay();
-        return Err(StartError::NoAdapter);
-    }
 
     let plat = platform.platform();
     let surface = plat.alloc_surface(Visibility::Hidden, SurfacePlacement::Window);
@@ -192,7 +188,7 @@ pub async fn shell_start(
     // The shell's teardown waits, so it is awaited here on every path that
     // does not hand the shell to the caller, an unwinding one included.
     let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        attach(&mut shell, platform, metadata, actions)
+        attach(&mut shell, platform, gpu, metadata, actions)
     }));
     let failed = match attached {
         Ok(Ok(readiness)) => return Ok((shell, readiness)),
@@ -212,6 +208,7 @@ pub async fn shell_start(
 fn attach(
     shell: &mut Shell,
     platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
     metadata: metadata::ApplicationMetadata,
     actions: ApplicationActions,
 ) -> Result<Readiness, StartError> {
@@ -230,6 +227,7 @@ fn attach(
     shell.actor = Some(Actor::spawn(
         surface,
         CHANNEL.get_or_init(Channel::new),
+        gpu,
         metadata,
         actions,
         platform.lease(),

@@ -31,10 +31,11 @@ fn metal_has_mac2_family() -> bool {
 pub struct MacosMpvHost;
 
 impl MpvHost for MacosMpvHost {
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         _configured: Option<WindowDecorations>,
-    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::PlatformInitError>> {
+        _gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         unsafe {
             // Used by mpv's macOS Cocoa Common to locate the bundle.
             let key = c"MPVBUNDLE";

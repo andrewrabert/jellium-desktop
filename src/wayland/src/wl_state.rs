@@ -318,7 +318,9 @@ pub(crate) struct WlState {
 
     pub was_fullscreen: bool,
 
-    pub gpu: Option<&'static Surfaces>,
+    /// The process's GPU device, held once the paint tier resolved to GPU
+    /// paint; `None` on the tiers whose frames never reach it.
+    pub gpu: Option<std::sync::Arc<Surfaces>>,
     /// When true, a software present routes through each surface's GPU paint
     /// worker (Vulkan WSI) instead of `wl_shm`.
     pub use_gpu_paint: bool,
@@ -754,7 +756,7 @@ impl WlState {
 }
 
 impl WlState {
-    pub(crate) fn install_gpu_paint(&mut self, gpu: &'static Surfaces) {
+    pub(crate) fn install_gpu_paint(&mut self, gpu: std::sync::Arc<Surfaces>) {
         self.gpu = Some(gpu);
         self.use_gpu_paint = true;
     }

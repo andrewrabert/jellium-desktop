@@ -488,7 +488,11 @@ impl jfn_platform_abi::MediaSink for NowPlayingSink {
     }
 }
 
-pub struct MacosPlatform;
+pub struct MacosPlatform {
+    /// The process's GPU device, handed over by [`Platform::init`]; every
+    /// surface allocated after that presents with it.
+    gpu: std::sync::OnceLock<std::sync::Arc<jfn_gpu_paint::Surfaces>>,
+}
 
 impl Platform for MacosPlatform {
     fn display(&self) -> DisplayBackend {
@@ -507,9 +511,18 @@ impl Platform for MacosPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
         _rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
-        Box::pin(async move { macos_init(mpv) })
+        Box::pin(async move {
+            self.gpu.set(gpu).map_err(|_| {
+                jfn_platform_abi::PlatformInitError::backend(
+                    "macOS GPU device installation",
+                    "already initialized",
+                )
+            })?;
+            macos_init(mpv)
+        })
     }
 
     fn cleanup<'a>(
@@ -568,7 +581,13 @@ impl Platform for MacosPlatform {
         initial: Visibility,
         _placement: jfn_platform_abi::SurfacePlacement,
     ) -> SurfaceHandle {
-        SurfaceHandle::from_ptr(macos_alloc_surface(initial))
+        // Surfaces exist from platform init on; before it there is nothing to
+        // present one with.
+        let Some(gpu) = self.gpu.get() else {
+            tracing::error!(target: "Platform", "surface allocated before platform init");
+            return SurfaceHandle::NONE;
+        };
+        SurfaceHandle::from_ptr(macos_alloc_surface(initial, std::sync::Arc::clone(gpu)))
     }
 
     fn free_surface(&self, s: SurfaceHandle) {
@@ -739,5 +758,7 @@ impl Platform for MacosPlatform {
 }
 
 pub fn make_macos_platform() -> Box<dyn Platform> {
-    Box::new(MacosPlatform)
+    Box::new(MacosPlatform {
+        gpu: std::sync::OnceLock::new(),
+    })
 }
