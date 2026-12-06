@@ -193,8 +193,8 @@ impl jfn_platform_abi::MediaSink for SmtcSink {
         jfn_windows_sink::jfn_windows_sink_start_for(hwnd.0 as isize);
     }
 
-    fn stop(&self) {
-        jfn_windows_sink::jfn_windows_sink_stop();
+    fn stop(&self) -> std::thread::Result<()> {
+        jfn_windows_sink::jfn_windows_sink_stop()
     }
 }
 
@@ -284,8 +284,9 @@ impl Platform for WindowsPlatform {
         s
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         crate::render::free(s);
+        Ok(())
     }
 
     fn surface_present<'a>(

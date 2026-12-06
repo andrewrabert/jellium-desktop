@@ -38,8 +38,8 @@ pub fn jfn_windows_sink_start_for(hwnd_raw: isize) {
     sink_core::run_sink("windows-sink", move || WindowsSink::new(hwnd_raw));
 }
 
-pub fn jfn_windows_sink_stop() {
-    sink_core::stop();
+pub fn jfn_windows_sink_stop() -> std::thread::Result<()> {
+    sink_core::stop()
 }
 
 #[derive(Default)]

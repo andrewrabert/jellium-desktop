@@ -51,22 +51,22 @@ impl EventLoop {
     }
 
     /// Signal the loop to exit and wake `mpv_wait_event` so the next
-    /// iteration observes the flag. Joins the thread.
-    pub fn stop(&mut self) {
-        if self.thread.is_none() {
-            return;
-        }
+    /// iteration observes the flag. Joins the thread; an error is its panic.
+    pub fn stop(&mut self) -> thread::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
         self.stop.store(true, Ordering::Release);
         self.handle.wakeup();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        thread.join()
     }
 }
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
-        self.stop();
+        if self.stop().is_err() {
+            tracing::error!(target: "mpv", "event thread panicked");
+        }
     }
 }
 

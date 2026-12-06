@@ -13,7 +13,8 @@ impl jfn_platform_abi::MediaSink for MprisSink {
         crate::dbus::mpris_subscribe_once(jfn_playback::ffi::subscribe_events);
     }
 
-    fn stop(&self) {
+    fn stop(&self) -> std::thread::Result<()> {
         crate::dbus::mpris(service::Work::Stop);
+        Ok(())
     }
 }

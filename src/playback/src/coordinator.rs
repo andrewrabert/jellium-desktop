@@ -130,20 +130,20 @@ impl PlaybackCoordinator {
     }
 
     /// Close the input queue and wait until the worker has drained it and
-    /// every batch it produced has been delivered.
-    pub async fn stop(&mut self) {
+    /// every batch it produced has been delivered. An error is the panic of
+    /// the worker or of the delivery thread.
+    pub async fn stop(&mut self) -> std::thread::Result<()> {
         self.close();
         let Some((worker, delivery)) = self.worker.take() else {
-            return;
+            return Ok(());
         };
-        if let Err(e) = worker.await {
-            eprintln!("[playback] coordinator worker failed: {e:?}");
-        }
+        let worker = worker
+            .await
+            .or_else(|e| e.try_into_panic().map_or(Ok(()), Err));
         // The worker held the only batch sender, so the delivery thread ends
         // once it has delivered what was queued.
-        if let Err(e) = delivery.join() {
-            eprintln!("[playback] coordinator delivery thread panicked: {e:?}");
-        }
+        let delivery = delivery.join();
+        worker.and(delivery)
     }
 
     /// Close the input queue: the worker drains what was accepted and ends,
@@ -461,7 +461,7 @@ mod tests {
         handle.enqueue(Input::FileLoaded);
         handle.enqueue(Input::Position(42));
         coord.start(rt.handle());
-        rt.block_on(coord.stop());
+        assert!(rt.block_on(coord.stop()).is_ok());
         assert_eq!(coord.snapshot().presence, PlayerPresence::Present);
         assert_eq!(coord.snapshot().position_us, 42);
         assert!(coord.shared.tx.lock().is_none());
@@ -497,6 +497,6 @@ mod tests {
         let s = coord.snapshot();
         assert_eq!(s.presence, PlayerPresence::Present);
         assert_eq!(s.phase, PlaybackPhase::Starting);
-        rt.block_on(coord.stop());
+        assert!(rt.block_on(coord.stop()).is_ok());
     }
 }

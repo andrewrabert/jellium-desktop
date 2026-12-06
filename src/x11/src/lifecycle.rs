@@ -444,27 +444,27 @@ pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
     Ok(())
 }
 
-pub async fn cleanup() {
+pub async fn cleanup() -> Result<(), jfn_platform_abi::DetachError> {
+    use jfn_platform_abi::DetachError;
     if let Some(selections) = crate::selection::selections() {
         selections.cleanup();
     }
     // Stop every surviving content actor (frees content GCs + SHM + GPU
     // resources on the content connection). Structure teardown (unmap/destroy)
     // rides on the geometry thread's shutdown + the top-level connection close.
-    {
-        let records: Vec<_> = crate::registry::registry()
-            .lock()
-            .drain()
-            .map(|(_, record)| record)
-            .collect();
-        for record in records {
-            record.actor.shutdown();
-        }
-    }
+    let records: Vec<_> = crate::registry::registry()
+        .lock()
+        .drain()
+        .map(|(_, record)| record)
+        .collect();
+    let actors: Vec<_> = records
+        .into_iter()
+        .map(|record| DetachError::joined("X11 overlay worker", record.actor.shutdown()))
+        .collect();
 
     jfn_linux_util::dbus::shutdown().await;
-    crate::geometry::cleanup();
-    crate::input_lifecycle::cleanup();
+    let geometry = DetachError::joined("X11 geometry", crate::geometry::cleanup());
+    let input = DetachError::joined("X11 input", crate::input_lifecycle::cleanup());
 
     if let Some(conn) = crate::x11_state::x11rb_conn() {
         if let Some(colormap) = crate::x11_state::paint().map(|p| p.colormap)
@@ -478,7 +478,8 @@ pub async fn cleanup() {
         }
     }
 
-    crate::mpv_proxy::stop().await;
+    let proxy = DetachError::joined("X11 proxy accept loop", crate::mpv_proxy::stop().await);
+    DetachError::first(actors.into_iter().chain([geometry, input, proxy]))
 }
 
 /// The primary screen's pixel extent, read on a short-lived connection to the

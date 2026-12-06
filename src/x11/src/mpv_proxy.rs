@@ -293,20 +293,23 @@ pub fn restore_real_display() {
 /// Stop accepting new connections, wait for the accept loop to end, and clean
 /// up the socket + temp auth files (via [`ProxyState`]'s `Drop`). Established
 /// relays drain on their own when mpv closes its connection.
-pub async fn stop() {
+/// An error is the accept loop's panic.
+pub async fn stop() -> thread::Result<()> {
     // Take out of the lock first, so the wait for the accept loop never runs
     // while holding the state mutex.
     let taken = state().lock().take();
     let Some(mut taken) = taken else {
-        return;
+        return Ok(());
     };
     taken.stop.notify_one();
-    if let Some(acceptor) = taken.acceptor.take()
-        && let Err(e) = acceptor.await
-    {
-        tracing::error!(target: "x11-proxy", "accept loop did not finish: {e}");
-    }
+    let acceptor = match taken.acceptor.take() {
+        Some(acceptor) => acceptor
+            .await
+            .or_else(|e| e.try_into_panic().map_or(Ok(()), Err)),
+        None => Ok(()),
+    };
     drop(taken);
+    acceptor
 }
 
 struct BoundListeners {

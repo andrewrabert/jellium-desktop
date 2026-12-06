@@ -490,20 +490,16 @@ pub fn settings_save_async() {
 
 /// Stop the background save worker after draining any pending write. Safe to
 /// call if the worker was never started; safe to call multiple times.
-pub fn settings_shutdown_save_worker() {
+pub fn settings_shutdown_save_worker() -> thread::Result<()> {
     let Some(w) = SAVE_WORKER.get() else {
-        return;
+        return Ok(());
     };
     if std::mem::replace(&mut w.pending.lock().stop, true) {
-        return;
+        return Ok(());
     }
     w.wake.notify_one();
     let handle = w.handle.lock().take();
-    if let Some(h) = handle
-        && let Err(e) = h.join()
-    {
-        eprintln!("[config] save worker panicked: {e:?}");
-    }
+    handle.map_or(Ok(()), JoinHandle::join)
 }
 
 macro_rules! string_accessors {

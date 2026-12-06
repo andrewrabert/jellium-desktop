@@ -79,33 +79,34 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn join(&mut self) {
+    /// An error is the panic of one of the three threads.
+    pub fn join(&mut self) -> std::thread::Result<()> {
         self.stop.notify_one();
         // The input thread is the producer for both channels, so it must be
         // gone before either sender drops — otherwise a queued event is lost.
-        if let Some(j) = self.join.take()
-            && let Err(e) = j.join()
-        {
-            eprintln!("[x11] input thread panicked: {e:?}");
-        }
+        let input = self
+            .join
+            .take()
+            .map_or(Ok(()), std::thread::JoinHandle::join);
         self.cursor = None;
         self.dispatch = None;
-        if let Some(j) = self.cursor_join.take()
-            && let Err(e) = j.join()
-        {
-            eprintln!("[x11] cursor thread panicked: {e:?}");
-        }
-        if let Some(j) = self.input_join.take()
-            && let Err(e) = j.join()
-        {
-            eprintln!("[x11] input dispatch thread panicked: {e:?}");
-        }
+        let cursor = self
+            .cursor_join
+            .take()
+            .map_or(Ok(()), std::thread::JoinHandle::join);
+        let dispatch = self
+            .input_join
+            .take()
+            .map_or(Ok(()), std::thread::JoinHandle::join);
+        input.and(cursor).and(dispatch)
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.join();
+        if self.join().is_err() {
+            eprintln!("[x11] an input thread panicked");
+        }
     }
 }
 

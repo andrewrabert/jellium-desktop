@@ -126,6 +126,8 @@ pub enum ShellShutdownError {
     Unterminated(ShutdownOutcome),
     #[error("shell overlay unstacking: {0}")]
     Unstacked(#[from] jfn_platform_abi::StackError),
+    #[error("shell overlay surface: {0}")]
+    Surface(#[from] jfn_platform_abi::DetachError),
 }
 /// The actor's sender, created before any thread exists, so work posted before
 /// the render thread starts is delivered when it does.
@@ -278,8 +280,13 @@ impl Shell {
             return Err(ShellShutdownError::Unterminated(result));
         }
         let unstacked = jfn_platform_abi::stack::vacate(Plane::ShellOverlay);
-        platform.platform().free_surface(self.surface);
-        Ok(unstacked?)
+        let freed = platform.platform().free_surface(self.surface);
+        // One error is returned; the second of two is reported here.
+        if let (Err(_), Err(freed)) = (&unstacked, &freed) {
+            tracing::error!("shell shutdown: {freed}");
+        }
+        unstacked?;
+        Ok(freed?)
     }
 
     /// Detaches the shell from the process; `None` once it already is.

@@ -483,7 +483,9 @@ pub trait Platform: Send + Sync {
     // Per-surface
     /// The surface starts in `initial`; no surface is born at a default.
     fn alloc_surface(&self, initial: Visibility, placement: SurfacePlacement) -> SurfaceHandle;
-    fn free_surface(&self, s: SurfaceHandle);
+    /// An error when a thread that served the surface panicked; the surface
+    /// is freed either way.
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), DetachError>;
     /// Presents `frame`, or hands it back undischarged when this surface has no
     /// commit stream for it.
     fn surface_present<'a>(
@@ -1128,6 +1130,22 @@ impl DetachError {
             operation,
             source: source.into(),
         }
+    }
+
+    /// A thread joined while detaching: an error when it panicked.
+    pub fn joined(thread: &'static str, joined: std::thread::Result<()>) -> Result<(), Self> {
+        joined.map_err(|_panic| Self::new(thread, "thread panicked"))
+    }
+
+    /// The first failure of `results`. Detaching reports one error, so each
+    /// later failure is logged here.
+    pub fn first(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
+        let mut failures = results.into_iter().filter_map(Result::err);
+        let first = failures.next();
+        for later in failures {
+            tracing::error!("{later}");
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 

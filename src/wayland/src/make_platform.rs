@@ -119,11 +119,7 @@ impl Platform for WaylandPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
-        Box::pin(async move {
-            crate::lifecycle::cleanup(self.rt())
-                .await
-                .map_err(|e| jfn_platform_abi::DetachError::new("Wayland menu shutdown", e))
-        })
+        Box::pin(async move { crate::lifecycle::cleanup(self.rt()).await })
     }
 
     fn post_window_cleanup(
@@ -145,11 +141,11 @@ impl Platform for WaylandPlatform {
         SurfaceHandle::from_ptr(wl_ops::alloc_surface(self.rt(), initial, placement) as *mut c_void)
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         wl_ops::free_surface(
             self.rt(),
             s.as_ptr() as *mut crate::wl_state::PlatformSurface,
-        );
+        )
     }
 
     fn surface_present<'a>(
