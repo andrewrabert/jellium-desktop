@@ -25,11 +25,8 @@ use jfn_platform_abi::{
     WindowDecorations,
 };
 
-use crate::input::jfn_input_windows_set_cursor;
-use crate::platform::{
-    win_clamp_window_geometry, win_cleanup, win_early_init, win_get_scale, win_init,
-    win_set_fullscreen, win_toggle_fullscreen,
-};
+use crate::host_window::{Command, HostWindow};
+use crate::platform::{win_clamp_window_geometry, win_early_init};
 
 fn win_pump() {}
 
@@ -46,8 +43,8 @@ wrap_task! {
 
 /// Tint the DWM titlebar so it matches the current theme color.
 /// rgb is 0x00RRGGBB; DWMWA_CAPTION_COLOR wants 0x00BBGGRR (COLORREF).
-fn win_set_theme_color(rgb: u32) {
-    let Some(hwnd) = crate::platform::win_hwnd() else {
+fn win_set_theme_color(window: &HostWindow, rgb: u32) {
+    let Ok(hwnd) = window.hwnd() else {
         return;
     };
     let r = (rgb >> 16) & 0xFF;
@@ -181,14 +178,15 @@ use jfn_platform_abi::{
     WindowGeometry, WindowPlacement, WindowPos,
 };
 
-/// SMTC-backed [`jfn_platform_abi::MediaSink`].
-struct SmtcSink;
-
-impl jfn_platform_abi::MediaSink for SmtcSink {
+/// SMTC-backed [`jfn_platform_abi::MediaSink`], bound to the host window.
+impl jfn_platform_abi::MediaSink for HostWindow {
     fn start(&self, _instance: &jfn_platform_abi::Instance) {
-        let Some(hwnd) = crate::platform::win_hwnd() else {
-            tracing::error!(target: "Media", "[SMTC] mpv window unresolved; SMTC not started");
-            return;
+        let hwnd = match self.hwnd() {
+            Ok(hwnd) => hwnd,
+            Err(e) => {
+                tracing::error!(target: "Media", "[SMTC] {e}; SMTC not started");
+                return;
+            }
         };
         jfn_windows_sink::jfn_windows_sink_start_for(hwnd.0 as isize);
     }
@@ -198,7 +196,11 @@ impl jfn_platform_abi::MediaSink for SmtcSink {
     }
 }
 
-pub struct WindowsPlatform;
+pub struct WindowsPlatform {
+    /// The app's top-level window; every window-facing trait object this
+    /// platform hands out borrows it.
+    window: HostWindow,
+}
 
 impl Platform for WindowsPlatform {
     fn display(&self) -> DisplayBackend {
@@ -220,11 +222,23 @@ impl Platform for WindowsPlatform {
     fn init<'a>(
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
-        _rt: &'a tokio::runtime::Handle,
+        rt: &'a tokio::runtime::Handle,
         gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
-        Box::pin(win_init(gpu))
+        Box::pin(async move {
+            use jfn_platform_abi::PlatformInitError as Error;
+            let hwnd = self
+                .window
+                .hwnd()
+                .map_err(|e| Error::backend("Windows host window", e))?;
+            crate::render::init(hwnd, gpu)?;
+            self.window
+                .start_notifier(rt)
+                .map_err(|e| Error::backend("Windows window notifier", e))?;
+            tracing::info!("Windows DirectComposition compositor initialized");
+            Ok(())
+        })
     }
 
     fn cleanup<'a>(
@@ -232,17 +246,18 @@ impl Platform for WindowsPlatform {
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
         Box::pin(async {
-            win_cleanup().map_err(|e| jfn_platform_abi::DetachError::new("Windows cleanup", e))
+            self.window.stop_notifier();
+            crate::render::cleanup();
+            Ok(())
         })
     }
 
-    // mpv's window is gone by the time this runs and the compositor devices
-    // are already released
+    // mpv has terminated, so its VO child is gone; the host window goes last
     fn post_window_cleanup(
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
     ) -> Result<(), jfn_platform_abi::HostReleaseError> {
-        Ok(())
+        self.window.destroy()
     }
 
     fn window_decoration_options(&self) -> jfn_platform_abi::DecorationOptions {
@@ -316,7 +331,7 @@ impl Platform for WindowsPlatform {
 
     fn menu_delivery(&self, kind: MenuKind) -> MenuDelivery<'_> {
         match kind {
-            MenuKind::ContextMenu => MenuDelivery::Host(&crate::menu::WinMenuHost),
+            MenuKind::ContextMenu => MenuDelivery::Host(&self.window),
             // CEF dismisses the OSR <select> popup within milliseconds of
             // OnPopupShow, before painting it, so a composited popup never
             // shows; the page menu sets the <select> directly
@@ -325,15 +340,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn osr_popup_surface(&self) -> &dyn jfn_platform_abi::OsrPopupSurface {
-        &crate::osr_popup::WinOsrPopup
+        &self.window
     }
 
     fn mpv_host(&self) -> &dyn jfn_platform_abi::MpvHost {
-        &crate::mpv_host::WindowsMpvHost
+        &self.window
     }
 
     fn media_session(&self) -> &dyn jfn_platform_abi::MediaSink {
-        &SmtcSink
+        &self.window
     }
 
     fn cef_paths(&self) -> std::io::Result<jfn_platform_abi::CefPaths> {
@@ -350,21 +365,19 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    // before `init` there is no composition target, and the rebind returns
-    // at once
-    fn on_window_handle_changed(&self, id: i64) -> LocalBoxFuture<'_, ()> {
-        Box::pin(crate::platform::win_on_window_handle_changed(id))
-    }
-
     fn set_fullscreen(&self, v: bool) {
-        win_set_fullscreen(v);
+        if self.window.post(Command::SetFullscreen(v)).is_err() {
+            tracing::error!(target: "platform", "set_fullscreen({v}): no window thread");
+        }
     }
 
     fn toggle_fullscreen(&self) {
-        win_toggle_fullscreen();
+        if self.window.post(Command::ToggleFullscreen).is_err() {
+            tracing::error!(target: "platform", "toggle_fullscreen: no window thread");
+        }
     }
 
-    // mpv's own WndProc settles the size; nothing here gates a frame
+    // the window thread settles the size; nothing here gates a frame
     fn resize_gate(&self) -> Option<&dyn jfn_platform_abi::ResizeGate> {
         None
     }
@@ -375,22 +388,22 @@ impl Platform for WindowsPlatform {
     }
 
     fn scale(&self) -> Result<jfn_platform_abi::Scale, jfn_platform_abi::WindowStateError> {
-        win_get_scale()
+        self.window.scale()
     }
 
     fn display_scale(&self, at: Option<WindowPos>) -> jfn_platform_abi::Scale {
         crate::scale::display_scale(at)
     }
 
-    // mpv creates the HWND; the Win32 sample of it is its live geometry
+    // the app creates the HWND; the Win32 sample of it is its live geometry
     fn window_owner(&self) -> jfn_platform_abi::WindowOwner<'_> {
-        jfn_platform_abi::WindowOwner::Mpv(&crate::window::WIN_WINDOW_SOURCE)
+        jfn_platform_abi::WindowOwner::App(&self.window)
     }
 
     fn window_position(
         &self,
     ) -> Result<Option<WindowPlacement>, jfn_platform_abi::WindowStateError> {
-        Ok(Some(crate::window::stored_window_placement()?))
+        Ok(Some(self.window.sample()?.placement))
     }
 
     fn clamp_window_geometry(
@@ -405,7 +418,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor(&self, shape: jfn_platform_abi::cursor::CursorShape) {
-        jfn_input_windows_set_cursor(shape.as_raw());
+        if self.window.post(Command::SetCursor(shape)).is_err() {
+            tracing::debug!(target: "platform", "cursor {shape:?}: no window thread");
+        }
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) {
@@ -413,7 +428,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_theme_color(&self, rgb: u32) {
-        win_set_theme_color(rgb);
+        win_set_theme_color(&self.window, rgb);
     }
 
     fn clipboard_read_text_async(&self, on_done: OnText) {
@@ -443,5 +458,7 @@ impl Platform for WindowsPlatform {
 }
 
 pub fn make_windows_platform() -> Box<dyn Platform> {
-    Box::new(WindowsPlatform)
+    Box::new(WindowsPlatform {
+        window: HostWindow::new(),
+    })
 }

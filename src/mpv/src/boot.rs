@@ -294,6 +294,10 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     if boot.wid != 0 {
         set("wid", &boot.wid.to_string())?;
     }
+    // The app's window owns input on Windows; mpv's embedded child takes no
+    // drops.
+    #[cfg(target_os = "windows")]
+    set("drag-and-drop", "no")?;
     if boot.force_window_position {
         set("force-window-position", "yes")?;
     }

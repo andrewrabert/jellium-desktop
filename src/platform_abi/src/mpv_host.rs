@@ -49,8 +49,10 @@ pub trait MpvHost: Send + Sync {
     }
 
     /// Native window ID mpv should embed into (its `wid` option), or `None`
-    /// when mpv creates its own window. Hosts that return `Some` must have
-    /// created the window in [`Self::ensure_host_window`], which runs first.
+    /// when mpv creates its own window. A returned ID is positive (`wid=0`
+    /// would embed into the desktop). Hosts that return `Some` must have
+    /// created the window in [`Self::prepare`] or
+    /// [`Self::ensure_host_window`], both of which run first.
     fn embed_wid(&self) -> Option<i64> {
         None
     }
@@ -74,7 +76,7 @@ pub trait MpvHost: Send + Sync {
 }
 
 /// All-default host for backends where mpv needs nothing from the
-/// platform (macOS / Windows: mpv owns its window outright).
+/// platform (macOS: mpv owns its window outright).
 pub struct DefaultMpvHost;
 
 impl MpvHost for DefaultMpvHost {
