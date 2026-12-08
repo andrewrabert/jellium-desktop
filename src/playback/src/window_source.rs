@@ -1,6 +1,6 @@
 //! The mpv-backed [`WindowSource`] macOS uses: live geometry comes from the
-//! ingest extent cell that mpv's property observations feed. Windows and X11
-//! have their own sources.
+//! ingest extent cell that mpv's property observations feed. Windows, X11 and
+//! Wayland own their windows and have their own sources.
 
 use jfn_platform_abi::{
     MpvCreatedWindow, WindowPlacement, WindowSource, WindowState, WindowStateError,

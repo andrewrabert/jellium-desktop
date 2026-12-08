@@ -544,7 +544,7 @@ pub trait Platform: Send + Sync {
 
     // Fullscreen
     /// Observed mpv native-window replacement. Hosts with an app-owned window
-    /// need no rebind; Windows attaches its overlay/input/media to mpv's HWND.
+    /// need no rebind.
     fn on_window_handle_changed(&self, _id: i64) -> LocalBoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }

@@ -1,7 +1,8 @@
 use jfn_platform_abi::geometry::{Bounds, ClampError, MpvScreen, ScreenName, TargetScreen};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use windows::core::BOOL;
 
@@ -26,6 +27,36 @@ impl Monitor {
 
     pub(crate) fn work_area(&self) -> RECT {
         self.info.monitorInfo.rcWork
+    }
+
+    pub(crate) fn monitor_rect(&self) -> RECT {
+        self.info.monitorInfo.rcMonitor
+    }
+
+    /// The monitor `screen` names: an index in `EnumDisplayMonitors` order,
+    /// or a device name. The primary monitor when `screen` is `None` or names
+    /// no connected monitor.
+    pub(crate) fn resolve(screen: Option<&MpvScreen>) -> Result<Monitor, ClampError> {
+        let handles = enumerate()?;
+        let named = match screen {
+            Some(MpvScreen::Index(index)) => handles.get(*index).copied(),
+            Some(MpvScreen::Name(name)) => {
+                let mut found = None;
+                for handle in &handles {
+                    let monitor = Monitor::of(*handle).map_err(|_| ClampError::MonitorInfo)?;
+                    if monitor.name().as_ref() == Some(name) {
+                        found = Some(*handle);
+                        break;
+                    }
+                }
+                found
+            }
+            None => None,
+        };
+        let handle = named.unwrap_or_else(|| unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        });
+        Monitor::of(handle).map_err(|_| ClampError::MonitorInfo)
     }
 
     fn work_bounds(&self) -> Bounds {
