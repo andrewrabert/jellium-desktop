@@ -5,18 +5,21 @@ use std::os::windows::ffi::OsStrExt;
 
 use cef::rc::Rc;
 use cef::{ImplTask, Task, ThreadId, WrapTask, post_task, wrap_task};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
     SetThreadExecutionState,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
@@ -50,13 +53,13 @@ fn win_set_theme_color(window: &HostWindow, rgb: u32) {
     let r = (rgb >> 16) & 0xFF;
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
-    let colorref: u32 = r | (g << 8) | (b << 16);
+    let colorref = COLORREF(r | (g << 8) | (b << 16));
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,
             std::ptr::from_ref(&colorref).cast(),
-            size_of::<u32>() as u32,
+            size_of::<COLORREF>() as u32,
         )
     };
 }
@@ -78,13 +81,19 @@ fn win_set_idle_inhibit(level: c_int) {
 /// none, or the handle could not be locked.
 unsafe fn win_clipboard_text() -> Option<String> {
     unsafe {
+        IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).ok()?;
         let handle = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok()?;
         let mem = HGLOBAL(handle.0);
-        let wide = PCWSTR::from_raw(GlobalLock(mem).cast::<u16>());
-        if wide.is_null() {
+        // The block's own size bounds the read; a block missing its
+        // terminator cannot run the read past its end.
+        let units = GlobalSize(mem) / std::mem::size_of::<u16>();
+        let data = GlobalLock(mem).cast::<u16>();
+        if data.is_null() {
             return None;
         }
-        let text = String::from_utf16_lossy(wide.as_wide());
+        let wide = std::slice::from_raw_parts(data, units);
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(units);
+        let text = String::from_utf16_lossy(&wide[..end]);
         let _ = GlobalUnlock(mem);
         Some(text)
     }
@@ -136,9 +145,12 @@ fn win_clipboard_read_text_async(on_done: OnText) {
 /// Places `text` on the clipboard as `CF_UNICODETEXT`. A hand-off the OS
 /// refused puts back the text the clipboard held, which the emptying required
 /// to take ownership had just removed.
-fn win_clipboard_write_text(text: &str) {
+/// `owner` is the host window: `EmptyClipboard` hands clipboard ownership to
+/// the window `OpenClipboard` named, and `SetClipboardData` fails when that
+/// owner is null.
+fn win_clipboard_write_text(owner: Option<windows::Win32::Foundation::HWND>, text: &str) {
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(owner).is_err() {
             return;
         }
         let previous = win_clipboard_text();
@@ -152,7 +164,7 @@ fn win_clipboard_write_text(text: &str) {
     }
 }
 
-/// Open an external URL via `ShellExecuteW(open)`.
+/// Open an external URL via `ShellExecuteExW(open)`; a failure is logged.
 fn win_open_external_url(url: &str) {
     if url.is_empty() {
         return;
@@ -161,16 +173,17 @@ fn win_open_external_url(url: &str) {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let _ = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR::from_raw(wurl.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR::from_raw(wurl.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+        tracing::error!(target: "platform", "ShellExecuteExW(open): {e}");
+    }
 }
 
 use jfn_platform_abi::{
@@ -436,7 +449,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn clipboard_write_text(&self, text: &str) {
-        win_clipboard_write_text(text);
+        win_clipboard_write_text(self.window.hwnd().ok(), text);
     }
 
     fn open_external_url(&self, url: &str) {

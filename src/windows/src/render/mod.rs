@@ -155,10 +155,10 @@ pub(crate) fn cleanup() {
     let Registry {
         devices, surfaces, ..
     } = &mut *st;
-    if let Some(devices) = devices.as_ref() {
-        for entry in surfaces.iter_mut() {
-            entry.unparent(devices.root());
-        }
+    if let Some(devices) = devices.as_ref()
+        && let Err(e) = unsafe { devices.root().RemoveAllVisuals() }
+    {
+        tracing::error!(target: "platform", "DirectComposition RemoveAllVisuals failed: {e:?}");
     }
     surfaces.clear();
     st.commit();

@@ -29,16 +29,16 @@ use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect, HCURSOR, HMENU, IsIconic,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HMENU, IsIconic,
     IsZoomed, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_STYLECHANGED, WNDCLASSEXW, WS_CAPTION,
-    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_STYLECHANGED, WNDCLASSEXW,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -61,7 +61,10 @@ pub(crate) enum Command {
     SetFullscreen(bool),
     ToggleFullscreen,
     SetCursor(CursorShape),
-    OpenMenu { handle: MenuHandle, pending: Pending },
+    OpenMenu {
+        handle: MenuHandle,
+        pending: Pending,
+    },
     EndMenu(MenuHandle),
     ShutdownMenus,
     Destroy,
@@ -155,14 +158,20 @@ impl HostWindow {
     }
 
     pub(crate) fn next_menu_handle(&self) -> MenuHandle {
-        let id = self.next_menu.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let id = self
+            .next_menu
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         MenuHandle::new(std::num::NonZeroU64::new(id).unwrap_or(std::num::NonZeroU64::MIN))
     }
 
     /// The latest sample the window thread published.
     pub(crate) fn sample(&self) -> Result<Sample, WindowStateError> {
         let live = self.live.get().ok_or(WindowStateError::NoWindow)?;
-        live.state.borrow().clone().ok_or(WindowStateError::NoWindow)
+        live.state
+            .borrow()
+            .clone()
+            .ok_or(WindowStateError::NoWindow)
     }
 
     /// The window's scale once it has been sampled, the system scale before.
@@ -211,23 +220,19 @@ impl HostWindow {
     }
 }
 
-/// Fullscreen's saved windowed placement.
-#[derive(Clone, Copy)]
-struct Restore {
-    rect: RECT,
-    maximized: bool,
-}
-
 /// Everything the WndProc needs. Owned by the window thread and reached
 /// through `GWLP_USERDATA`; every field is borrowed only briefly, because a
 /// menu's tracking loop re-enters the WndProc.
 pub(crate) struct WindowThreadState {
     pub(crate) pointer: RefCell<PointerFocus>,
     pub(crate) cursor: Cell<CursorShape>,
+    /// Whether a `TrackMouseEvent(TME_LEAVE)` request is outstanding.
+    pub(crate) leave_tracked: Cell<bool>,
     commands: RefCell<mpsc::UnboundedReceiver<Command>>,
     published: watch::Sender<Option<Sample>>,
     minimized: Cell<bool>,
-    placement: Cell<Option<Restore>>,
+    /// The windowed placement fullscreen replaced, maximized state included.
+    placement: Cell<Option<WINDOWPLACEMENT>>,
     pub(crate) menu: MenuState,
 }
 
@@ -302,22 +307,32 @@ impl WindowThreadState {
         }
     }
 
-    /// Enter: record maximized, un-minimize, restore if maximized, save the
-    /// windowed rect, drop the frame, cover the monitor. Leave: restore the
-    /// frame and the saved rect, then re-maximize if it was maximized.
+    /// Enter: record the windowed placement (maximized state included),
+    /// un-minimize, restore if maximized, drop the frame, cover the monitor.
+    /// Leave: restore the frame, then the saved placement, which re-maximizes
+    /// a window that was maximized.
     fn set_fullscreen(&self, hwnd: HWND, on: bool) -> windows::core::Result<()> {
-        let frame = (WS_CAPTION.0 | WS_THICKFRAME.0) as isize;
+        let frame = (WS_CAPTION | WS_THICKFRAME).0 as isize;
         if on {
-            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetWindowPlacement(hwnd, &mut placement) }?;
+            let maximized = unsafe { IsZoomed(hwnd) }.as_bool()
+                || placement.flags.contains(WPF_RESTORETOMAXIMIZED);
+            placement.showCmd = if maximized {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNORMAL.0 as u32
+            };
             if unsafe { IsIconic(hwnd) }.as_bool() {
                 let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
             }
             if unsafe { IsZoomed(hwnd) }.as_bool() {
                 let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
             }
-            let mut rect = RECT::default();
-            unsafe { GetWindowRect(hwnd, &mut rect) }?;
-            self.placement.set(Some(Restore { rect, maximized }));
+            self.placement.set(Some(placement));
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
             let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame) };
             let m = Monitor::of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?
@@ -336,25 +351,10 @@ impl WindowThreadState {
         }
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style | frame) };
-        let Some(restore) = self.placement.take() else {
+        let Some(placement) = self.placement.take() else {
             return Ok(());
         };
-        let r = restore.rect;
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-        }?;
-        if restore.maximized {
-            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-        }
-        Ok(())
+        unsafe { SetWindowPlacement(hwnd, &placement) }
     }
 }
 
@@ -367,9 +367,12 @@ unsafe fn user_data<'a>(hwnd: HWND) -> Option<&'a WindowThreadState> {
 /// rect offset by `boot.position()` from the work area of the monitor
 /// `boot.mpv_screen()` names, centred in that work area without a position.
 fn boot_rect(boot: &BootGeometry) -> Result<RECT, PlatformInitError> {
-    let work = Monitor::resolve(boot.mpv_screen())
-        .map_err(|e| PlatformInitError::backend("Windows boot monitor", e))?
-        .work_area();
+    let monitor = Monitor::resolve(boot.mpv_screen())
+        .map_err(|e| PlatformInitError::backend("Windows boot monitor", e))?;
+    let work = monitor.work_area();
+    let (mut dpi, mut dpi_y) = (0u32, 0u32);
+    unsafe { GetDpiForMonitor(monitor.handle(), MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }
+        .map_err(|e| PlatformInitError::backend("GetDpiForMonitor", e))?;
     let client = boot.physical();
     let mut outer = RECT {
         left: 0,
@@ -383,7 +386,7 @@ fn boot_rect(boot: &BootGeometry) -> Result<RECT, PlatformInitError> {
             WS_OVERLAPPEDWINDOW,
             false,
             WINDOW_EX_STYLE(0),
-            GetDpiForSystem(),
+            dpi,
         )
     }
     .map_err(|e| PlatformInitError::backend("AdjustWindowRectExForDpi", e))?;
@@ -461,6 +464,7 @@ fn run_window_thread(
     let state = Box::new(WindowThreadState {
         pointer: RefCell::new(PointerFocus::new()),
         cursor: Cell::new(CursorShape::Pointer),
+        leave_tracked: Cell::new(false),
         commands: RefCell::new(commands),
         published,
         minimized: Cell::new(false),

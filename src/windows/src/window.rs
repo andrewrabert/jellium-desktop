@@ -12,7 +12,7 @@ use windows::Win32::UI::HiDpi::{
     GetWindowDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, WS_CAPTION,
+    GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, WINDOW_STYLE, WS_CAPTION,
     WS_THICKFRAME,
 };
 
@@ -30,8 +30,8 @@ pub(crate) struct Sample {
 /// True when the window has neither `WS_CAPTION` nor `WS_THICKFRAME`: the
 /// style fullscreen leaves, and no windowed style this backend sets.
 pub(crate) fn is_fullscreen(hwnd: HWND) -> bool {
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    (style & WS_CAPTION.0) == 0 && (style & WS_THICKFRAME.0) == 0
+    let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+    (style & (WS_CAPTION | WS_THICKFRAME)).0 == 0
 }
 
 /// The window's current state, or `None` while its client area is empty
