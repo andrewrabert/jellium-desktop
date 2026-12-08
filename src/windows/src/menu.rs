@@ -16,9 +16,9 @@ use jfn_platform_abi::{
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    PostMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, TrackPopupMenuEx, WM_NULL,
 };
 use windows::core::PCWSTR;
 
@@ -217,7 +217,7 @@ fn track(
         let flags = if item.enabled {
             MF_STRING
         } else {
-            MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0)
+            MF_STRING | MF_GRAYED
         };
         let label = wide(&item.label);
         unsafe {
@@ -241,9 +241,8 @@ fn track(
 
     window.menu.cancelled.set(false);
     window.menu.tracking.set(true);
-    let flags =
-        TPM_RETURNCMD.0 | TPM_NONOTIFY.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0 | TPM_RIGHTBUTTON.0;
-    let picked = unsafe { TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, None) };
+    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON;
+    let picked = unsafe { TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None) };
     window.menu.tracking.set(false);
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }?;
     Ok((picked.0 != NO_COMMAND).then_some(picked.0))

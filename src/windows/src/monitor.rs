@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::BOOL;
 
 pub(crate) struct Monitor {
+    handle: HMONITOR,
     info: MONITORINFOEXW,
 }
 
@@ -16,7 +17,11 @@ impl Monitor {
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         unsafe { GetMonitorInfoW(handle, std::ptr::from_mut(&mut info).cast::<MONITORINFO>()) }
             .ok()?;
-        Ok(Monitor { info })
+        Ok(Monitor { handle, info })
+    }
+
+    pub(crate) fn handle(&self) -> HMONITOR {
+        self.handle
     }
 
     pub(crate) fn name(&self) -> Option<ScreenName> {
