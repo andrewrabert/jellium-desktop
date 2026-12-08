@@ -139,9 +139,8 @@ mod harness {
 
     /// Consumer-thread join handle for the currently running sink, if any.
     /// `stop()` joins this before returning so a caller that immediately
-    /// calls `run_sink()` again (e.g. `win_on_window_handle_changed`
-    /// rebinding SMTC to a new mpv HWND) never has the old and new
-    /// consumer threads' native transport teardown/init overlap.
+    /// calls `run_sink()` again never has the old and new consumer
+    /// threads' native transport teardown/init overlap.
     static CONSUMER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
     /// Start the process-wide media sink. `build` constructs the platform

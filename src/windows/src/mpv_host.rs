@@ -1,23 +1,31 @@
-//! Windows [`MpvHost`]: pre-create environment only.
+//! Windows [`MpvHost`]: the app creates the top-level window before mpv
+//! starts, and mpv embeds into it through `wid`.
 
 use jfn_platform_abi::{LocalBoxFuture, MpvHost, WindowDecorations};
 
-pub(crate) struct WindowsMpvHost;
+use crate::host_window::HostWindow;
 
-impl MpvHost for WindowsMpvHost {
+impl MpvHost for HostWindow {
+    /// Creates the host window at the seeded boot geometry. A failure stops
+    /// startup.
     fn prepare<'a>(
         &'a self,
         _configured: Option<WindowDecorations>,
         _gpu: &'a jfn_gpu_paint::Surfaces,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
-        unsafe {
-            std::env::set_var("MPV_WINDOW_ICON", "IDI_ICON1");
-        }
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(self.create())
     }
 
-    /// Windows publishes no exact logical size; mpv's `osd-dimensions` is the
-    /// authority here.
+    fn host_ready(&self) -> bool {
+        self.hwnd().is_ok()
+    }
+
+    fn embed_wid(&self) -> Option<i64> {
+        self.wid()
+    }
+
+    // osd-dimensions is not observed on Windows; the host window's own sample
+    // is the size authority
     fn logical_content_size(&self) -> Option<jfn_platform_abi::LogicalSize> {
         None
     }

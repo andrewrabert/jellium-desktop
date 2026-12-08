@@ -6,7 +6,7 @@
 //!
 //! Public entry points:
 //!   * `jfn_windows_sink_start_for(hwnd)` — start the sink (SMTC binds to the
-//!     mpv window via GetForWindow).
+//!     app's top-level window via GetForWindow).
 //!   * `jfn_windows_sink_stop()` — stop the sink and block until its
 //!     consumer thread has actually exited.
 
@@ -32,8 +32,8 @@ use windows::Win32::Security::Cryptography::{CRYPT_STRING_BASE64, CryptStringToB
 use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RoGetActivationFactory};
 use windows::core::HSTRING;
 
-/// Start the sink. `hwnd_raw` is the HWND of the mpv window — required
-/// to bind SMTC via ISystemMediaTransportControlsInterop::GetForWindow.
+/// Start the sink. `hwnd_raw` is the HWND of the app's top-level window —
+/// required to bind SMTC via ISystemMediaTransportControlsInterop::GetForWindow.
 pub fn jfn_windows_sink_start_for(hwnd_raw: isize) {
     sink_core::run_sink("windows-sink", move || WindowsSink::new(hwnd_raw));
 }

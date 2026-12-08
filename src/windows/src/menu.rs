@@ -1,39 +1,33 @@
-//! Windows menus — native Win32 popups tracked on the input thread.
+//! Windows menus: native Win32 popups tracked on the host window's thread.
 //!
 //! `TrackPopupMenuEx` blocks its caller for the whole life of the menu, so a
-//! request is parked here and handed to the input thread through a posted
-//! message; the CEF UI thread that opened it returns immediately.
+//! request travels to the window thread on the window's command channel; the
+//! CEF UI thread that opened it returns immediately. Tracking state lives on
+//! the window thread, in [`MenuState`].
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, c_int};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use jfn_platform_abi::{
     MENU_DISMISSED, MenuHandle, MenuHideError, MenuHost, MenuItem, MenuOpenError, MenuRequest,
-    MenuSelection, MenuShutdownError, Unrepresentable, WindowStateError, menu_has_selectable,
+    MenuSelection, MenuShutdownError, Unrepresentable, menu_has_selectable,
 };
-use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, WM_APP, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    PostMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, TrackPopupMenuEx, WM_NULL,
 };
 use windows::core::PCWSTR;
 
-use crate::input::input_hwnd;
-use crate::platform::win_get_scale;
-
-/// Asks the input thread to track the parked request.
-pub(crate) const WM_JFN_MENU_TRACK: u32 = WM_APP + 0x100;
-
-/// Asks the input thread to end the menu it is tracking.
-pub(crate) const WM_JFN_MENU_END: u32 = WM_APP + 0x101;
+use crate::host_window::{Command, HostWindow, WindowThreadState};
 
 const NO_COMMAND: c_int = 0;
 
-struct Pending {
+/// A menu request on its way to, or parked on, the window thread.
+pub(crate) struct Pending {
     items: Vec<MenuItem>,
     /// Anchor in logical (view) coordinates.
     x: c_int,
@@ -41,86 +35,117 @@ struct Pending {
     on_selected: MenuSelection,
 }
 
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-
-static TRACKING: AtomicBool = AtomicBool::new(false);
-
-static CANCELLED: AtomicBool = AtomicBool::new(false);
-
-static CURRENT: Mutex<Option<MenuHandle>> = Mutex::new(None);
-
-static NEXT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn next_handle() -> MenuHandle {
-    let id = NEXT_HANDLE.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    MenuHandle::new(std::num::NonZeroU64::new(id).unwrap_or(std::num::NonZeroU64::MIN))
+/// The window thread's menu state. A menu's tracking loop re-enters the
+/// WndProc, so each field is touched only briefly.
+pub(crate) struct MenuState {
+    current: Cell<Option<MenuHandle>>,
+    pending: RefCell<Option<Pending>>,
+    tracking: Cell<bool>,
+    cancelled: Cell<bool>,
 }
 
-pub(crate) struct WinMenuHost;
+impl MenuState {
+    pub(crate) fn new() -> MenuState {
+        MenuState {
+            current: Cell::new(None),
+            pending: RefCell::new(None),
+            tracking: Cell::new(false),
+            cancelled: Cell::new(false),
+        }
+    }
+}
 
-impl MenuHost for WinMenuHost {
+impl MenuHost for HostWindow {
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError> {
         if !menu_has_selectable(&req.items) {
             req.on_selected.resolve(MENU_DISMISSED);
             return Err(MenuOpenError::NothingSelectable);
         }
-        let Some(hwnd) = input_hwnd() else {
+        if self.hwnd().is_err() {
             req.on_selected.resolve(MENU_DISMISSED);
             return Err(MenuOpenError::NoWindow);
-        };
-        let handle = next_handle();
-        *CURRENT.lock() = Some(handle);
+        }
+        let handle = self.next_menu_handle();
         let (x, y) = req.anchor.floor();
-        let displaced = PENDING.lock().replace(Pending {
+        let pending = Pending {
             items: req.items,
             x,
             y,
             on_selected: req.on_selected,
-        });
-        if let Some(prev) = displaced {
-            prev.on_selected.resolve(MENU_DISMISSED);
-        }
-        if unsafe { PostMessageW(Some(hwnd), WM_JFN_MENU_TRACK, WPARAM(0), LPARAM(0)) }.is_err() {
-            let mut current = CURRENT.lock();
-            if *current == Some(handle) {
-                *current = None;
+        };
+        match self.post(Command::OpenMenu { handle, pending }) {
+            Ok(()) => Ok(handle),
+            Err(Command::OpenMenu { pending, .. }) => {
+                pending.on_selected.resolve(MENU_DISMISSED);
+                Err(MenuOpenError::Undeliverable)
             }
-            drop(current);
-            let parked = PENDING.lock().take();
-            if let Some(parked) = parked {
-                parked.on_selected.resolve(MENU_DISMISSED);
-            }
-            return Err(MenuOpenError::Undeliverable);
+            Err(_) => Err(MenuOpenError::Undeliverable),
         }
-        Ok(handle)
     }
 
     fn hide(&self, handle: MenuHandle) -> Result<(), MenuHideError> {
-        if *CURRENT.lock() != Some(handle) {
+        if self.hwnd().is_err() {
             return Ok(());
         }
-        CANCELLED.store(true, Ordering::Release);
-        let pending = PENDING.lock().take();
-        if let Some(pending) = pending {
-            pending.on_selected.resolve(MENU_DISMISSED);
-        }
-        post_end().map_err(|_| MenuHideError::Undeliverable)
+        self.post(Command::EndMenu(handle))
+            .map_err(|_| MenuHideError::Undeliverable)
     }
 
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
-        let pending = PENDING.lock().take();
-        if let Some(pending) = pending {
-            pending.on_selected.resolve(MENU_DISMISSED);
+        if self.hwnd().is_err() {
+            return Ok(());
         }
-        post_end().map_err(|_| MenuShutdownError::Undeliverable)
+        self.post(Command::ShutdownMenus)
+            .map_err(|_| MenuShutdownError::Undeliverable)
     }
 }
 
-fn post_end() -> windows::core::Result<()> {
-    let Some(hwnd) = input_hwnd() else {
-        return Ok(());
-    };
-    unsafe { PostMessageW(Some(hwnd), WM_JFN_MENU_END, WPARAM(0), LPARAM(0)) }
+/// Window thread: makes `pending` the current request. While a menu is
+/// tracking, the request is parked and the tracked menu ended; the frame that
+/// is tracking picks the parked request up once its menu returns.
+pub(crate) fn open(window: &WindowThreadState, hwnd: HWND, handle: MenuHandle, pending: Pending) {
+    let menu = &window.menu;
+    menu.current.set(Some(handle));
+    let displaced = menu.pending.borrow_mut().replace(pending);
+    if let Some(prev) = displaced {
+        prev.on_selected.resolve(MENU_DISMISSED);
+    }
+    if menu.tracking.get() {
+        if let Err(e) = unsafe { EndMenu() } {
+            tracing::error!(target: "platform", "context menu: EndMenu: {e}");
+        }
+        return;
+    }
+    loop {
+        let next = menu.pending.borrow_mut().take();
+        let Some(pending) = next else {
+            return;
+        };
+        if let Err(e) = track_pending(window, hwnd, pending) {
+            tracing::error!(target: "platform", "context menu: {e}");
+        }
+    }
+}
+
+/// Window thread: dismisses the request `handle` names, or every request
+/// when `handle` is `None` (shutdown).
+pub(crate) fn end(window: &WindowThreadState, handle: Option<MenuHandle>) {
+    let menu = &window.menu;
+    if handle.is_some() && menu.current.get() != handle {
+        return;
+    }
+    if handle.is_some() {
+        menu.cancelled.set(true);
+    }
+    let parked = menu.pending.borrow_mut().take();
+    if let Some(parked) = parked {
+        parked.on_selected.resolve(MENU_DISMISSED);
+    }
+    if menu.tracking.get()
+        && let Err(e) = unsafe { EndMenu() }
+    {
+        tracing::error!(target: "platform", "context menu: EndMenu: {e}");
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -133,8 +158,6 @@ fn wide(s: &str) -> Vec<u16> {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MenuTrackError {
     #[error(transparent)]
-    Scale(#[from] WindowStateError),
-    #[error(transparent)]
     Anchor(#[from] Unrepresentable),
     #[error(transparent)]
     Win32(#[from] windows::core::Error),
@@ -145,25 +168,11 @@ pub(crate) enum MenuTrackError {
     },
 }
 
-pub(crate) fn on_input_message(hwnd: HWND, msg: u32) -> Result<(), MenuTrackError> {
-    let tracking = TRACKING.load(Ordering::Acquire);
-    if msg == WM_JFN_MENU_END {
-        if tracking {
-            unsafe { EndMenu() }?;
-        }
-        return Ok(());
-    }
-    if msg != WM_JFN_MENU_TRACK {
-        return Ok(());
-    }
-    if tracking {
-        unsafe { EndMenu() }?;
-        unsafe { PostMessageW(Some(hwnd), WM_JFN_MENU_TRACK, WPARAM(0), LPARAM(0)) }?;
-        return Ok(());
-    }
-    let Some(pending) = PENDING.lock().take() else {
-        return Ok(());
-    };
+fn track_pending(
+    window: &WindowThreadState,
+    hwnd: HWND,
+    pending: Pending,
+) -> Result<(), MenuTrackError> {
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
         Err(source) => {
@@ -172,9 +181,9 @@ pub(crate) fn on_input_message(hwnd: HWND, msg: u32) -> Result<(), MenuTrackErro
         }
     };
 
-    let tracked = track(hwnd, menu, &pending);
+    let tracked = track(window, hwnd, menu, &pending);
     let destroyed = unsafe { DestroyMenu(menu) };
-    let cancelled = CANCELLED.swap(false, Ordering::AcqRel);
+    let cancelled = window.menu.cancelled.replace(false);
     let picked = match tracked.as_ref() {
         Ok(Some(picked)) if !cancelled => *picked,
         _ => MENU_DISMISSED,
@@ -191,7 +200,12 @@ pub(crate) fn on_input_message(hwnd: HWND, msg: u32) -> Result<(), MenuTrackErro
     }
 }
 
-fn track(hwnd: HWND, menu: HMENU, pending: &Pending) -> Result<Option<c_int>, MenuTrackError> {
+fn track(
+    window: &WindowThreadState,
+    hwnd: HWND,
+    menu: HMENU,
+    pending: &Pending,
+) -> Result<Option<c_int>, MenuTrackError> {
     for item in &pending.items {
         if item.separator {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }?;
@@ -203,7 +217,7 @@ fn track(hwnd: HWND, menu: HMENU, pending: &Pending) -> Result<Option<c_int>, Me
         let flags = if item.enabled {
             MF_STRING
         } else {
-            MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0)
+            MF_STRING | MF_GRAYED
         };
         let label = wide(&item.label);
         unsafe {
@@ -216,23 +230,20 @@ fn track(hwnd: HWND, menu: HMENU, pending: &Pending) -> Result<Option<c_int>, Me
         }?;
     }
 
-    let scale = win_get_scale()?;
+    let scale = window.scale();
     let mut pt = POINT {
         x: scale.to_physical(pending.x)?,
         y: scale.to_physical(pending.y)?,
     };
     unsafe { ClientToScreen(hwnd, &mut pt) }.ok()?;
 
-    if let Some(toplevel) = crate::platform::win_hwnd() {
-        let _ = unsafe { SetForegroundWindow(toplevel) };
-    }
+    let _ = unsafe { SetForegroundWindow(hwnd) };
 
-    CANCELLED.store(false, Ordering::Release);
-    TRACKING.store(true, Ordering::Release);
-    let flags =
-        TPM_RETURNCMD.0 | TPM_NONOTIFY.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0 | TPM_RIGHTBUTTON.0;
-    let picked = unsafe { TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, None) };
-    TRACKING.store(false, Ordering::Release);
+    window.menu.cancelled.set(false);
+    window.menu.tracking.set(true);
+    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON;
+    let picked = unsafe { TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None) };
+    window.menu.tracking.set(false);
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }?;
     Ok((picked.0 != NO_COMMAND).then_some(picked.0))
 }

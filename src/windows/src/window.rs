@@ -1,106 +1,42 @@
-use std::thread::JoinHandle;
+//! Sampling the host window: the extent, placement and mode Win32 reports
+//! for it, and the [`WindowSource`] that reads the latest sample.
 
 use jfn_platform_abi::{
-    MpvCreatedWindow, PhysicalSize, Scale, WindowExtent, WindowPlacement, WindowPos, WindowSource,
-    WindowState, WindowStateError, notify_window_changed,
+    AppCreatedWindow, BootGeometry, PhysicalSize, WindowExtent, WindowPlacement, WindowPos,
+    WindowSource, WindowState, WindowStateError,
 };
-use parking_lot::Mutex;
-use tokio::sync::Notify;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
     GetWindowDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsZoomed};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, WINDOW_STYLE, WS_CAPTION,
+    WS_THICKFRAME,
+};
 
+use crate::host_window::HostWindow;
 use crate::monitor::Monitor;
 use crate::scale::ClientExtentError;
 
-struct Sample {
-    state: WindowState,
-    placement: WindowPlacement,
+/// One sample of the window, as published on the host window's `watch`.
+#[derive(Clone)]
+pub(crate) struct Sample {
+    pub(crate) state: WindowState,
+    pub(crate) placement: WindowPlacement,
 }
 
-enum Stored {
-    Unsampled,
-    Sampled(Sample),
+/// True when the window has neither `WS_CAPTION` nor `WS_THICKFRAME`: the
+/// style fullscreen leaves, and no windowed style this backend sets.
+pub(crate) fn is_fullscreen(hwnd: HWND) -> bool {
+    let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+    (style & (WS_CAPTION | WS_THICKFRAME)).0 == 0
 }
 
-static WINDOW_STATE: Mutex<Stored> = Mutex::new(Stored::Unsampled);
-
-struct NotifyState {
-    dirty: bool,
-    stop: bool,
-}
-
-static NOTIFY: Mutex<NotifyState> = Mutex::new(NotifyState {
-    dirty: false,
-    stop: false,
-});
-static NOTIFY_WAKE: Notify = Notify::const_new();
-static NOTIFIER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-
-/// Start the notifier thread. Idempotent; runs until [`stop_notifier`].
-///
-/// `Notify::notify_one` stores a permit when the thread is not
-/// waiting, so a wake-up raised while it is inside `notify_window_changed` is
-/// not lost; `NotifyState::dirty` coalesces any number of them into one call.
-pub(crate) fn start_notifier() -> std::io::Result<()> {
-    let mut slot = NOTIFIER.lock();
-    if slot.is_some() {
-        return Ok(());
-    }
-    {
-        let mut st = NOTIFY.lock();
-        st.dirty = false;
-        st.stop = false;
-    }
-    let rt = tokio::runtime::Builder::new_current_thread().build()?;
-    let handle = std::thread::Builder::new()
-        .name("jfn-window-notify".into())
-        .spawn(move || rt.block_on(run_notifier()))?;
-    *slot = Some(handle);
-    Ok(())
-}
-
-async fn run_notifier() {
-    loop {
-        let dirty = {
-            let mut st = NOTIFY.lock();
-            if st.stop {
-                return;
-            }
-            std::mem::take(&mut st.dirty)
-        };
-        if dirty {
-            notify_window_changed();
-        } else {
-            NOTIFY_WAKE.notified().await;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the window-changed notifier thread panicked")]
-pub(crate) struct NotifierPanicked;
-
-/// Stop and join the notifier thread. Pending dirtiness is dropped; the
-/// process is tearing down.
-pub(crate) fn stop_notifier() -> Result<(), NotifierPanicked> {
-    let handle = NOTIFIER.lock().take();
-    let Some(handle) = handle else {
-        return Ok(());
-    };
-    NOTIFY.lock().stop = true;
-    NOTIFY_WAKE.notify_one();
-    handle.join().map_err(|_| NotifierPanicked)
-}
-
-pub(crate) fn sample() -> Result<Option<PhysicalSize>, WindowStateError> {
-    let Some(hwnd) = crate::platform::win_ensure_hwnd() else {
-        return Ok(None);
-    };
+/// The window's current state, or `None` while its client area is empty
+/// (minimized, or not yet sized).
+pub(crate) fn sample(hwnd: HWND) -> Result<Option<Sample>, WindowStateError> {
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) }.map_err(|_| ClientExtentError::ClientRect)?;
     let client = PhysicalSize {
@@ -112,7 +48,7 @@ pub(crate) fn sample() -> Result<Option<PhysicalSize>, WindowStateError> {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let extent = crate::scale::extent(client, dpi)?;
-    let fullscreen = crate::platform::win_is_fullscreen();
+    let fullscreen = is_fullscreen(hwnd);
     let placement = window_placement(hwnd)?;
     let state = WindowState {
         extent,
@@ -122,19 +58,12 @@ pub(crate) fn sample() -> Result<Option<PhysicalSize>, WindowStateError> {
         web_top: 0,
         basis: jfn_platform_abi::WindowBasis::FIXED,
     };
-    let previous = std::mem::replace(
-        &mut *WINDOW_STATE.lock(),
-        Stored::Sampled(Sample { state, placement }),
-    );
-    if !matches!(previous, Stored::Sampled(p) if p.state.extent == extent) {
-        log_sample(hwnd, dpi, extent);
-    }
-    Ok(Some(client))
+    Ok(Some(Sample { state, placement }))
 }
 
 /// Window position relative to the monitor's working area (excludes the
-/// taskbar), in physical pixels. Matches mpv's `--geometry +X+Y` coordinate
-/// system on Windows (`vo_calc_window_geometry` uses the working area).
+/// taskbar), in physical pixels: the coordinate system the boot geometry's
+/// position uses.
 fn window_placement(hwnd: HWND) -> Result<WindowPlacement, WindowStateError> {
     let mut wr = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut wr) }.map_err(|_| WindowStateError::WindowRect)?;
@@ -153,7 +82,8 @@ fn window_placement(hwnd: HWND) -> Result<WindowPlacement, WindowStateError> {
 /// The client size, the client origin in screen coordinates, the window rect,
 /// the DPI the extent was built from, and the DPI awareness of both the window
 /// and this thread.
-fn log_sample(hwnd: HWND, dpi: u32, extent: WindowExtent) {
+pub(crate) fn log_sample(hwnd: HWND, extent: WindowExtent) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
     let physical = extent.physical();
     let logical = extent.logical();
     let mut origin = POINT::default();
@@ -174,66 +104,20 @@ fn log_sample(hwnd: HWND, dpi: u32, extent: WindowExtent) {
     );
 }
 
-pub(crate) fn republish() -> Result<Option<PhysicalSize>, WindowStateError> {
-    let Some(client) = sample()? else {
-        return Ok(None);
-    };
-    notify_window_changed();
-    Ok(Some(client))
-}
-
-pub(crate) fn publish_deferred() -> Result<Option<PhysicalSize>, WindowStateError> {
-    let Some(client) = sample()? else {
-        return Ok(None);
-    };
-    NOTIFY.lock().dirty = true;
-    NOTIFY_WAKE.notify_one();
-    Ok(Some(client))
-}
-
-pub(crate) fn stored_window_state() -> Result<WindowState, WindowStateError> {
-    read_stored(|stored| stored.state)
-}
-
-pub(crate) fn stored_window_placement() -> Result<WindowPlacement, WindowStateError> {
-    read_stored(|stored| stored.placement.clone())
-}
-
-fn read_stored<T>(read: impl Fn(&Sample) -> T) -> Result<T, WindowStateError> {
-    if let Stored::Sampled(stored) = &*WINDOW_STATE.lock() {
-        return Ok(read(stored));
-    }
-    sample()?;
-    match &*WINDOW_STATE.lock() {
-        Stored::Sampled(stored) => Ok(read(stored)),
-        Stored::Unsampled => Err(WindowStateError::NoWindow),
-    }
-}
-
-pub(crate) fn client_extent() -> Result<WindowExtent, WindowStateError> {
-    Ok(stored_window_state()?.extent)
-}
-
-pub(crate) fn client_scale() -> Result<Scale, WindowStateError> {
-    Ok(client_extent()?.scale())
-}
-
-pub(crate) fn clear() {
-    *WINDOW_STATE.lock() = Stored::Unsampled;
-}
-
-pub(crate) struct WinWindowSource;
-
-pub(crate) static WIN_WINDOW_SOURCE: WinWindowSource = WinWindowSource;
-
-impl WindowSource for WinWindowSource {
+impl WindowSource for HostWindow {
     fn window_state(&self) -> Result<WindowState, WindowStateError> {
-        stored_window_state()
+        Ok(self.sample()?.state)
     }
 
     fn window_placement(&self) -> Result<Option<WindowPlacement>, WindowStateError> {
-        Ok(Some(stored_window_placement()?))
+        Ok(Some(self.sample()?.placement))
     }
 }
 
-impl MpvCreatedWindow for WinWindowSource {}
+impl AppCreatedWindow for HostWindow {
+    /// `MpvHost::prepare` creates the window at this geometry, so the seed
+    /// must land before it runs.
+    fn seed_boot_geometry(&self, g: &BootGeometry) {
+        self.seed(g);
+    }
+}

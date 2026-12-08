@@ -1,7 +1,8 @@
 //! DirectComposition presenter.
 //!
 //! Every frame CEF produces is presented 1:1 under a composition visual whose
-//! target is the mpv HWND. The renderer holds no size state: a mis-sized frame
+//! target is the app's top-level HWND, composed above its child windows (mpv's
+//! embedded VO window among them). The renderer holds no size state: a mis-sized frame
 //! is corrected by the next paint after the window-changed wakeup resizes CEF.
 //!
 //! Threading. Every visual-tree call, swapchain build and present happens under
@@ -124,7 +125,8 @@ unsafe impl Send for Registry {}
 
 static STATE: Mutex<Registry> = Mutex::new(Registry::new());
 
-/// Build the DComp device, HWND target, and root visual, and take the
+/// Build the DComp device, the target for the top-level `hwnd` (composed
+/// above its child windows), and root visual, and take the
 /// process's wgpu device `gpu` for every layer's swapchain. Partial device
 /// state is dropped on failure; errors retain the native operation's cause.
 pub(crate) fn init(
@@ -146,25 +148,17 @@ pub(crate) fn init(
     Ok(())
 }
 
-#[allow(clippy::await_holding_lock)] // the guard spans the retry by design
-pub(crate) async fn rebind(hwnd: HWND) -> windows_core::Result<()> {
-    if let Some(devices) = STATE.lock().devices.as_mut() {
-        devices.rebind(hwnd).await?;
-    }
-    Ok(())
-}
-
-/// Drop every remaining surface, then the devices. Runs after the WndProc
-/// hook is unhooked and the input thread is joined.
+/// Drop every remaining surface, then the devices. Runs after the
+/// window-changed notifier has stopped; the window itself outlives this.
 pub(crate) fn cleanup() {
     let mut st = STATE.lock();
     let Registry {
         devices, surfaces, ..
     } = &mut *st;
-    if let Some(devices) = devices.as_ref() {
-        for entry in surfaces.iter_mut() {
-            entry.unparent(devices.root());
-        }
+    if let Some(devices) = devices.as_ref()
+        && let Err(e) = unsafe { devices.root().RemoveAllVisuals() }
+    {
+        tracing::error!(target: "platform", "DirectComposition RemoveAllVisuals failed: {e:?}");
     }
     surfaces.clear();
     st.commit();
@@ -209,7 +203,8 @@ pub(crate) fn free(h: SurfaceHandle) {
 /// Apply the whole z-order to the root's children, bottom-to-top. Live
 /// surfaces `ordered` does not name keep their relative order above those it
 /// does, so every live surface stays parented. Video needs no placing: the
-/// composition target is mpv's own HWND, so every visual is above it.
+/// composition target composes above the top-level window's children, mpv's
+/// VO window among them, so every visual is above it.
 pub(crate) fn apply_stack(ordered: &[SurfaceHandle]) -> windows::core::Result<()> {
     let mut st = STATE.lock();
     let Registry {
@@ -349,9 +344,13 @@ pub(crate) enum PopupPlaceError {
 }
 
 /// Place the popup visual at `x`, `y` — logical pixels inside the owning
-/// surface. The popup shows itself with its first frame.
-pub(crate) fn popup_show(h: SurfaceHandle, x: c_int, y: c_int) -> Result<(), PopupPlaceError> {
-    let scale = crate::platform::win_get_scale()?;
+/// surface, at the window's `scale`. The popup shows itself with its first frame.
+pub(crate) fn popup_show(
+    h: SurfaceHandle,
+    scale: jfn_platform_abi::Scale,
+    x: c_int,
+    y: c_int,
+) -> Result<(), PopupPlaceError> {
     let px = scale.to_physical(x)?;
     let py = scale.to_physical(y)?;
     let mut st = STATE.lock();

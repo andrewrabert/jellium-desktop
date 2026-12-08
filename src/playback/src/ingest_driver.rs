@@ -202,15 +202,16 @@ pub fn jfn_playback_set_display_hz(hz: f64) {
 // Property observation + sync seed
 // ---------------------------------------------------------------------
 
-/// Display-backend discriminant.
-///   0 = Wayland, 1 = X11, 2 = Other (macOS/Windows)
-pub const BACKEND_WAYLAND: u8 = 0;
-pub const BACKEND_X11: u8 = 1;
+/// Display-backend discriminants: `plat().display() as u8`, from
+/// [`jfn_platform_abi::DisplayBackend`].
+pub const BACKEND_WAYLAND: u8 = jfn_platform_abi::DisplayBackend::Wayland as u8;
+pub const BACKEND_X11: u8 = jfn_platform_abi::DisplayBackend::X11 as u8;
+pub const BACKEND_WINDOWS: u8 = jfn_platform_abi::DisplayBackend::Windows as u8;
 
 /// Register the property observations whose IDs are dispatched by the
 /// ingest layer. Backend selection skips `osd-dimensions`, `fullscreen`,
-/// and `window-maximized` on Wayland and X11 — the app owns the toplevel
-/// there, so the host window feeds dims and mode through the native
+/// `window-maximized` and `window-id` on Wayland, X11 and Windows — the
+/// app owns the toplevel there, so the host window feeds dims and mode through the native
 /// [`jfn_platform_abi::WindowSource`] (via `notify_window_changed` →
 /// `jfn_playback_reconcile_window_mode`) instead, and mpv's own properties
 /// either never change (mode) or describe an embedded child, not the
@@ -258,7 +259,7 @@ pub fn jfn_playback_observe_mpv_properties(backend: u8) -> bool {
     ];
 
     for &(id, name, fmt) in pairs {
-        if matches!(backend, BACKEND_WAYLAND | BACKEND_X11)
+        if matches!(backend, BACKEND_WAYLAND | BACKEND_X11 | BACKEND_WINDOWS)
             && matches!(id, OSD_DIMS | FULLSCREEN | WINDOW_MAX | WINDOW_ID)
         {
             continue;
