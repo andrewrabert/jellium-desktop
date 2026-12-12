@@ -102,7 +102,7 @@ mod tests {
     fn empty_has_no_main() {
         let s: SurfaceStack<usize> = SurfaceStack::new();
         assert!(!s.is_main(h(1)));
-        assert!(s.stack().is_empty());
+        assert_eq!(s.stack(), []);
     }
 
     // ---- macOS model ------------------------------------------------
@@ -144,7 +144,7 @@ mod tests {
         s.deregister(h(1));
         assert!(!s.is_main(h(1)));
         assert!(!s.is_main(h(2)));
-        assert!(s.stack().is_empty());
+        assert_eq!(s.stack(), []);
         assert_eq!(s.live(), &[h(2)]);
     }
 

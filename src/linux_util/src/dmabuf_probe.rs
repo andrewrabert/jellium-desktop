@@ -5,7 +5,7 @@
 //!
 //! libEGL, libX11, and libgbm are all dlopened so the binary keeps no link
 //! dependency on them (the X11 case only fires when CEF runs under
-//! `--ozone-platform=x11` over XWayland).
+//! `--ozone-platform=x11` over `XWayland`).
 
 use crate::egl;
 use drm_fourcc::DrmFourcc;
@@ -56,7 +56,7 @@ type FnEglDestroyImageKhr = unsafe extern "C" fn(egl::EGLDisplay, *mut c_void) -
 /// Returns true if a GBM-allocated ARGB8888 dmabuf can be imported as an EGL
 /// image and bound to a GL texture on the EGL display CEF will use. The
 /// `ozone_platform` selects which display type to test (`"wayland"` uses the
-/// passed `wayland_egl_dpy`; anything else opens an XWayland display).
+/// passed `wayland_egl_dpy`; anything else opens an `XWayland` display).
 ///
 /// When libgbm or the DRM render node is unavailable the probe returns true
 /// (assume supported) — same fallback the C++ version used, so the platform
@@ -195,27 +195,18 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     let create_image = get_gl::<FnEglCreateImageKhr>(egl, "eglCreateImageKHR")?;
     let destroy_image = get_gl::<FnEglDestroyImageKhr>(egl, "eglDestroyImageKHR")?;
 
-    let gbm_lib = match unsafe { Library::new("libgbm.so.1") } {
-        Ok(l) => l,
-        Err(_) => {
-            tracing::warn!("dmabuf probe: libgbm not available, assuming supported");
-            return Ok(true);
-        }
+    let Ok(gbm_lib) = (unsafe { Library::new("libgbm.so.1") }) else {
+        tracing::warn!("dmabuf probe: libgbm not available, assuming supported");
+        return Ok(true);
     };
-    let gbm = match GbmFns::load(&gbm_lib) {
-        Some(g) => g,
-        None => {
-            tracing::warn!("dmabuf probe: libgbm missing symbols, assuming supported");
-            return Ok(true);
-        }
+    let Some(gbm) = GbmFns::load(&gbm_lib) else {
+        tracing::warn!("dmabuf probe: libgbm missing symbols, assuming supported");
+        return Ok(true);
     };
 
-    let drm_fd = match find_drm_node(egl, display).or_else(open_legacy_node) {
-        Some(fd) => fd,
-        None => {
-            tracing::warn!("dmabuf probe: no DRM render node, assuming supported");
-            return Ok(true);
-        }
+    let Some(drm_fd) = find_drm_node(egl, display).or_else(open_legacy_node) else {
+        tracing::warn!("dmabuf probe: no DRM render node, assuming supported");
+        return Ok(true);
     };
 
     let device = unsafe { (gbm.create_device)(drm_fd.as_raw_fd()) };
@@ -254,7 +245,7 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
             EGL_DMA_BUF_PLANE0_OFFSET_EXT,
             0,
             EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            stride as egl::Int,
+            stride.cast_signed(),
             khronos_egl::NONE,
         ];
         let image = unsafe {
@@ -275,7 +266,7 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
         } else {
             let mut tex: c_uint = 0;
             unsafe {
-                gen_tex(1, &mut tex);
+                gen_tex(1, &raw mut tex);
                 bind_tex(GL_TEXTURE_2D, tex);
                 img_target(GL_TEXTURE_2D, image);
                 let err = get_err();
@@ -286,7 +277,7 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                         err
                     );
                 }
-                del_tex(1, &tex);
+                del_tex(1, &raw const tex);
                 destroy_image(display.as_ptr(), image);
                 Ok(ok)
             }
@@ -349,7 +340,7 @@ fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
 
 fn open_legacy_node() -> Option<OwnedFd> {
     (128..136).find_map(|i| {
-        let path = format!("/dev/dri/renderD{}", i);
+        let path = format!("/dev/dri/renderD{i}");
         open(
             path.as_str(),
             OFlag::O_RDWR | OFlag::O_CLOEXEC,
@@ -362,5 +353,5 @@ fn open_legacy_node() -> Option<OwnedFd> {
 fn get_gl<T>(egl: &egl::Egl, name: &str) -> Result<T, String> {
     egl.get_proc_address(name)
         .map(|p| unsafe { std::mem::transmute_copy::<extern "system" fn(), T>(&p) })
-        .ok_or_else(|| format!("missing {}", name))
+        .ok_or_else(|| format!("missing {name}"))
 }

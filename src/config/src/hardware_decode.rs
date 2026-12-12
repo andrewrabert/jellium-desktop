@@ -19,6 +19,7 @@ const CURRENT_OS: TargetOs = TargetOs::Windows;
 #[cfg(target_os = "macos")]
 const CURRENT_OS: TargetOs = TargetOs::Macos;
 
+#[must_use]
 pub fn hwdec_options() -> &'static [&'static str] {
     match CURRENT_OS {
         TargetOs::Linux => &["auto", "no", "vaapi", "nvdec", "vulkan"],
@@ -33,6 +34,7 @@ pub struct Hwdec(&'static str);
 
 impl Hwdec {
     /// The mpv `hwdec` option value.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         self.0
     }

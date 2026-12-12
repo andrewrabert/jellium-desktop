@@ -97,6 +97,7 @@ impl iced_core::widget::text::Catalog for Theme {
 
 /// [`FIELD`] fill, a two-pixel border that is [`ACCENT`] while focused and
 /// [`FIELD`] otherwise, [`TEXT`] value, [`ACCENT`] selection.
+#[must_use]
 pub fn field_style(focused: bool) -> crate::shell::field::Style {
     crate::shell::field::Style {
         background: iced_core::Background::Color(FIELD),
@@ -116,6 +117,7 @@ pub fn field_style(focused: bool) -> crate::shell::field::Style {
 
 /// The focus indicator shared by Settings actions, checkboxes, and selects.
 /// It overlays their existing state without replacing its fill or text style.
+#[must_use]
 pub fn control_focus_border() -> iced_core::Border {
     iced_core::Border {
         color: ACCENT,
@@ -217,9 +219,8 @@ impl iced_widget::checkbox::Catalog for Theme {
     ) -> iced_widget::checkbox::Style {
         use iced_widget::checkbox::Status;
         let (checked, highlighted) = match status {
-            Status::Active { is_checked } => (is_checked, false),
             Status::Hovered { is_checked } => (is_checked, true),
-            Status::Disabled { is_checked } => (is_checked, false),
+            Status::Active { is_checked } | Status::Disabled { is_checked } => (is_checked, false),
         };
         iced_widget::checkbox::Style {
             background: iced_core::Background::Color(if checked { ACCENT } else { FIELD }),

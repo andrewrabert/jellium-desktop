@@ -44,6 +44,7 @@ pub struct SharedTexture {
 #[cfg(target_os = "linux")]
 impl SharedTexture {
     /// `planes` must already own their fds — see the module docs.
+    #[must_use]
     pub fn new(
         coded: FrameSize,
         visible_rect: FrameSize,
@@ -60,26 +61,32 @@ impl SharedTexture {
         }
     }
 
+    #[must_use]
     pub fn coded(&self) -> FrameSize {
         self.coded
     }
 
+    #[must_use]
     pub fn format(&self) -> DmabufFormat {
         self.format
     }
 
+    #[must_use]
     pub fn modifier(&self) -> u64 {
         self.modifier
     }
 
+    #[must_use]
     pub fn planes(&self) -> &[DmabufPlane] {
         &self.planes
     }
 
+    #[must_use]
     pub fn visible_rect(&self) -> FrameSize {
         self.visible_rect
     }
 
+    #[must_use]
     pub fn visible(&self) -> FrameSize {
         visible_or_coded(self.visible_rect, self.coded)
     }

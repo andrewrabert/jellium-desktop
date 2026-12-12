@@ -68,6 +68,7 @@ impl Stack {
         }
     }
 
+    #[must_use]
     pub fn occupied(&self) -> bool {
         !self.views.is_empty()
     }
@@ -104,6 +105,7 @@ impl Stack {
         self.overlay_mut()
     }
 
+    #[must_use]
     pub fn active_settings_tab(&self) -> Option<Tab> {
         self.views.iter().find_map(|view| match view {
             View::SettingsOverlay(overlay) => Some(overlay.active()),
@@ -177,8 +179,7 @@ impl Stack {
             (Screen::Gone, Some(at)) => {
                 self.views.remove(at);
             }
-            (Screen::Gone, None) => {}
-            (_, Some(_)) => {}
+            (Screen::Gone, None) | (_, Some(_)) => {}
             (_, None) => self.views.insert(0, View::Connect(Connect::new())),
         }
     }
@@ -207,6 +208,7 @@ impl Stack {
     }
 
     /// Every view's deadline, not just the top one's.
+    #[must_use]
     pub fn deadline(&self, screen: &Screen) -> Deadline {
         self.views
             .iter()
@@ -217,6 +219,7 @@ impl Stack {
     }
 
     /// The stable identity of the currently rendered top modal.
+    #[must_use]
     pub fn identity(&self) -> Option<Identity> {
         match self.top() {
             Some(View::Connect(_)) => Some(Identity::Connect),
@@ -226,6 +229,7 @@ impl Stack {
     }
 
     /// The focus target to use only when the top modal identity changes.
+    #[must_use]
     pub fn initial_focus(&self, screen: &Screen) -> Option<Id> {
         match self.top() {
             Some(View::Connect(connect)) => connect.focus_target(screen),

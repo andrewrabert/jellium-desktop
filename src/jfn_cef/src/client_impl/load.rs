@@ -31,8 +31,8 @@ wrap_load_handler! {
             failed_url: Option<&CefString>,
         ) {
             let code: sys::cef_errorcode_t = error_code.into();
-            let text = error_text.map(|s| s.to_string()).unwrap_or_default();
-            let url = failed_url.map(|s| s.to_string()).unwrap_or_default();
+            let text = error_text.map_or_default(std::string::ToString::to_string);
+            let url = failed_url.map_or_default(std::string::ToString::to_string);
             let is_main = frame.is_some_and(|f| f.is_main() == 1);
             self.inner.on_load_error(is_main, code as c_int, &text, &url);
         }

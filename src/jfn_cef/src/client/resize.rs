@@ -46,8 +46,9 @@ impl Inner {
         let now = now_ns();
         // A display that reports no refresh spaces nothing: the resize applies
         // on the spot rather than wait out an interval this process invented.
-        let period_ns = jfn_gpu_paint::refresh_interval()
-            .map_or(0, |period| period.as_nanos().min(i64::MAX as u128) as i64);
+        let period_ns = jfn_gpu_paint::refresh_interval().map_or(0, |period| {
+            i64::try_from(period.as_nanos()).unwrap_or(i64::MAX)
+        });
         let last = self.last_was_resized_ns.load(Ordering::Acquire);
         self.paint_scheduler.during_resize(self, || {
             if now - last >= period_ns {

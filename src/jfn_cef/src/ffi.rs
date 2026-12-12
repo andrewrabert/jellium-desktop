@@ -1,6 +1,8 @@
 //! CEF process bootstrap.
 
-use cef::*;
+#[cfg(not(windows))]
+use cef::MainArgs;
+use cef::{CefString, Settings, api_hash, args, execute_process, initialize, shutdown, sys};
 #[cfg(not(windows))]
 use std::ffi::CString;
 #[cfg(not(windows))]
@@ -90,11 +92,11 @@ fn platform_switches(
                 ));
             }
         }
-    };
+    }
     c.pending_switches
 }
 
-/// Builds CefSettings and calls `CefInitialize` once for the browser owner.
+/// Builds `CefSettings` and calls `CefInitialize` once for the browser owner.
 pub(crate) fn jfn_cef_initialize(
     _runtime: &crate::LoadedCef,
     platform: &dyn jfn_platform_abi::Platform,
@@ -211,13 +213,14 @@ fn browser_main_args() -> MainArgs {
             .next()
             .unwrap_or_else(|| "jellium-desktop".to_string());
         let cstr = CString::new(program).unwrap_or_default();
-        let cstr_ptr = cstr.as_ptr() as *mut c_char;
+        let cstr_ptr = cstr.as_ptr().cast_mut();
         // Keep the backing buffer alive for the process lifetime.
         Box::leak(Box::new(cstr));
         let argv_vec: Vec<*mut c_char> = vec![cstr_ptr];
         let leaked: &'static mut Vec<*mut c_char> = Box::leak(Box::new(argv_vec));
         CleanArgv {
-            argc: leaked.len() as c_int,
+            // `argv_vec` holds exactly the program name.
+            argc: 1,
             argv: leaked.as_mut_ptr(),
         }
     });

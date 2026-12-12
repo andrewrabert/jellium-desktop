@@ -1,4 +1,4 @@
-//! Idle-inhibit sink. Watches phase + media_type transitions and drives
+//! Idle-inhibit sink. Watches phase + `media_type` transitions and drives
 //! the platform idle-inhibit level via the registered callback wired to
 //! `g_platform.set_idle_inhibit`.
 

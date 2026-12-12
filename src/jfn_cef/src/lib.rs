@@ -1,5 +1,9 @@
 //! CEF process bootstrap + App handlers.
 
+// The `cef` crate's `wrap_*!` macros transmute reference to reference in the
+// code they expand here; nothing in this crate writes such a transmute.
+#![warn(clippy::transmute_ptr_to_ptr)]
+
 mod app;
 mod app_menu;
 mod business_common;

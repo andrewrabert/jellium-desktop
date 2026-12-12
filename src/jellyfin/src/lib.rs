@@ -1,4 +1,4 @@
-//! Jellyfin DeviceProfile JSON builder.
+//! Jellyfin `DeviceProfile` JSON builder.
 //!
 //! Jellyfin source pinned to commit 2c62d40 (matches the
 //! `third_party/jellyfin` submodule). Profile-vs-stream matching is
@@ -8,7 +8,7 @@
 //!
 //! Match logic:
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.Model/Extensions/ContainerHelper.cs#L82-L107>
-//! Subtitle match in StreamBuilder:
+//! Subtitle match in `StreamBuilder`:
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.Model/Dlna/StreamBuilder.cs#L1476>
 //! Container normalization at probe time (NormalizeFormat):
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.MediaEncoding/Probing/ProbeResultNormalizer.cs#L270-L315>
@@ -178,7 +178,53 @@ fn preferred_csv(preferred: &[&str], available: &[String]) -> String {
         .join(",")
 }
 
-/// Build the DeviceProfile JSON.
+/// What the server should produce when a transcode is unavoidable. The order
+/// of each VideoCodec/AudioCodec CSV is the server's preference order.
+fn transcoding_profiles<'a>(
+    force_transcode: bool,
+    video_csv: &'a str,
+    audio_csv_mp4: &'a str,
+    audio_csv_ts: &'a str,
+) -> Vec<TranscodingProfile<'a>> {
+    let mut transcoding: Vec<TranscodingProfile> = vec![TranscodingProfile {
+        container: None,
+        profile_type: ProfileType::Audio,
+        protocol: None,
+        audio_codec: None,
+        video_codec: None,
+        max_audio_channels: None,
+    }];
+    if !force_transcode {
+        transcoding.push(TranscodingProfile {
+            container: Some(TRANSCODE_CONTAINER_MP4),
+            profile_type: ProfileType::Video,
+            protocol: Some(TRANSCODE_PROTOCOL),
+            audio_codec: Some(audio_csv_mp4),
+            video_codec: Some(video_csv),
+            max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
+        });
+    }
+    transcoding.push(TranscodingProfile {
+        container: Some(TRANSCODE_CONTAINER),
+        profile_type: ProfileType::Video,
+        protocol: Some(TRANSCODE_PROTOCOL),
+        audio_codec: Some(audio_csv_ts),
+        video_codec: Some(video_csv),
+        max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
+    });
+    transcoding.push(TranscodingProfile {
+        container: Some("jpeg"),
+        profile_type: ProfileType::Photo,
+        protocol: None,
+        audio_codec: None,
+        video_codec: None,
+        max_audio_channels: None,
+    });
+    transcoding
+}
+
+/// Build the `DeviceProfile` JSON.
+#[must_use]
 pub fn build_device_profile(
     decoders: &[Codec],
     demuxers: &[String],
@@ -197,15 +243,10 @@ pub fn build_device_profile(
         }
     }
 
-    let video_csv = if force_transcode {
-        String::new()
+    let (video_csv, audio_csv) = if force_transcode {
+        (String::new(), String::new())
     } else {
-        video_codecs.join(",")
-    };
-    let audio_csv = if force_transcode {
-        String::new()
-    } else {
-        audio_codecs.join(",")
+        (video_codecs.join(","), audio_codecs.join(","))
     };
 
     let containers = expand_with_renames(demuxers, CONTAINER_RENAMES);
@@ -252,55 +293,26 @@ pub fn build_device_profile(
     });
 
     // mpv handles both Embed and External natively, so no need to distinguish.
-    let mut sub_profiles: Vec<SubtitleProfile> = Vec::new();
-    for fmt in &subtitle_names {
-        sub_profiles.push(SubtitleProfile {
-            format: fmt,
-            method: SubtitleDeliveryMethod::Embed,
-        });
-        sub_profiles.push(SubtitleProfile {
-            format: fmt,
-            method: SubtitleDeliveryMethod::External,
-        });
-    }
+    let sub_profiles: Vec<SubtitleProfile> = subtitle_names
+        .iter()
+        .flat_map(|fmt| {
+            [
+                SubtitleDeliveryMethod::Embed,
+                SubtitleDeliveryMethod::External,
+            ]
+            .map(|method| SubtitleProfile {
+                format: fmt,
+                method,
+            })
+        })
+        .collect();
 
-    // TranscodingProfiles: describes what server should produce when a
-    // transcode is unavoidable. Order of VideoCodec/AudioCodec is the
-    // server's preference order.
-    let mut transcoding: Vec<TranscodingProfile> = vec![TranscodingProfile {
-        container: None,
-        profile_type: ProfileType::Audio,
-        protocol: None,
-        audio_codec: None,
-        video_codec: None,
-        max_audio_channels: None,
-    }];
-    if !force_transcode {
-        transcoding.push(TranscodingProfile {
-            container: Some(TRANSCODE_CONTAINER_MP4),
-            profile_type: ProfileType::Video,
-            protocol: Some(TRANSCODE_PROTOCOL),
-            audio_codec: Some(&transcode_audio_csv_mp4),
-            video_codec: Some(&transcode_video_csv),
-            max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
-        });
-    }
-    transcoding.push(TranscodingProfile {
-        container: Some(TRANSCODE_CONTAINER),
-        profile_type: ProfileType::Video,
-        protocol: Some(TRANSCODE_PROTOCOL),
-        audio_codec: Some(&transcode_audio_csv_ts),
-        video_codec: Some(&transcode_video_csv),
-        max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
-    });
-    transcoding.push(TranscodingProfile {
-        container: Some("jpeg"),
-        profile_type: ProfileType::Photo,
-        protocol: None,
-        audio_codec: None,
-        video_codec: None,
-        max_audio_channels: None,
-    });
+    let transcoding = transcoding_profiles(
+        force_transcode,
+        &transcode_video_csv,
+        &transcode_audio_csv_mp4,
+        &transcode_audio_csv_ts,
+    );
 
     let profile = DeviceProfile {
         name: device_name,
@@ -331,6 +343,7 @@ const WEB_PATH_SEGMENT: &str = "/web";
 /// and prepend `http://` when no scheme is present.
 ///
 /// Non-ASCII input never panics: the prefix comparison is `get`-guarded.
+#[must_use]
 pub fn normalize_input(user_input: &str) -> String {
     let trimmed = user_input.trim();
     let cased = LOWERCASE_SCHEMES
@@ -359,6 +372,7 @@ pub fn normalize_input(user_input: &str) -> String {
 ///
 /// The result is a prefix slice of `url`: no percent-encoding, no punycode,
 /// no default-port stripping, no case folding of host or path.
+#[must_use]
 pub fn extract_base_url(url: &str) -> &str {
     let lower = url.to_ascii_lowercase();
     if let Some(pos) = lower.rfind(WEB_PATH_SEGMENT) {
@@ -381,6 +395,7 @@ pub fn extract_base_url(url: &str) -> &str {
 /// `https://host/jellyfin2/web` is not a page of `https://host/jellyfin`, and a
 /// document with no base at all — `about:blank`, an empty URL, a
 /// `chrome-error:` page — is a page of nothing.
+#[must_use]
 pub fn is_page_of(base: &str, url: &str) -> bool {
     if base.is_empty() {
         return false;
@@ -400,8 +415,7 @@ pub fn is_valid_public_info(body: &[u8]) -> bool {
     let Some(o) = v.as_object() else { return false };
     o.get("Id")
         .and_then(Value::as_str)
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
+        .is_some_and(|s| !s.is_empty())
 }
 
 // ---- tests ----
@@ -481,7 +495,7 @@ mod tests {
         assert!(parts.contains(&"mkv"));
         // No duplicates.
         let mut sorted = parts.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), parts.len());
         Ok(())
@@ -785,7 +799,7 @@ mod tests {
     fn public_info_rejects_empty_or_missing_id() {
         assert!(!is_valid_public_info(br#"{"Id":""}"#));
         assert!(!is_valid_public_info(br#"{"ServerName":"x"}"#));
-        assert!(!is_valid_public_info(br#"{}"#));
+        assert!(!is_valid_public_info(br"{}"));
     }
 
     #[test]

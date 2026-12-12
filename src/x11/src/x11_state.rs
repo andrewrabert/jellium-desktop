@@ -107,7 +107,7 @@ pub struct HostServices {
     /// bottom of the stack; mpv embeds into it via `--wid`.
     pub video_host: u32,
     pub atoms: Atoms,
-    /// XSync counter advertised via `_NET_WM_SYNC_REQUEST_COUNTER`, or 0 when the
+    /// `XSync` counter advertised via `_NET_WM_SYNC_REQUEST_COUNTER`, or 0 when the
     /// full handshake could not be established (then the protocol is NOT
     /// advertised and resizes degrade to same-pass chase).
     pub sync_counter: u32,
@@ -241,5 +241,5 @@ pub fn x11rb_conn() -> Option<Arc<RustConnection>> {
 
 pub(crate) fn raw_xcb_connection() -> Option<NonNull<c_void>> {
     let conn = CONN.get()?;
-    NonNull::new(conn.get_raw_conn() as *mut c_void)
+    NonNull::new(conn.get_raw_conn().cast::<c_void>())
 }

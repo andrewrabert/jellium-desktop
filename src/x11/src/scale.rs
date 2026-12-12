@@ -59,9 +59,7 @@ fn probe() -> Option<Scale> {
 /// The scale X11 reports for the app window: the geometry thread's published
 /// scale once it has published one, else [`query_display_scale`].
 pub(crate) fn window_scale() -> Scale {
-    crate::x11_state::published_parent()
-        .map(|s| s.scale)
-        .unwrap_or_else(query_display_scale)
+    crate::x11_state::published_parent().map_or_else(query_display_scale, |s| s.scale)
 }
 
 /// The scale X11 reports for `at`.
@@ -81,7 +79,7 @@ pub(crate) fn display_scale(at: Option<WindowPos>) -> Scale {
 /// server reported.
 fn report(source: &str, raw: f64, scale: Scale) -> Scale {
     let unquantized = raw / BASE_DPI;
-    if unquantized == scale.as_f64() {
+    if unquantized.total_cmp(&scale.as_f64()).is_eq() {
         tracing::debug!(target: "x11::scale", "{source} {raw} DPI: scale {scale}");
     } else {
         tracing::debug!(

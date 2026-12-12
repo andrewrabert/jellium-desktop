@@ -15,16 +15,15 @@ use std::ffi::CString;
 /// Avoids the prior `CString::new(x).unwrap_or_default()` pattern that
 /// silently handed `""` to downstream consumers (e.g. mpv).
 pub(crate) fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
-    match CString::new(s) {
-        Ok(c) => Some(c),
-        Err(_) => {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Warn,
-                &format!("{label}: interior NUL in JS string; dropping IPC"),
-            );
-            None
-        }
+    if let Ok(c) = CString::new(s) {
+        Some(c)
+    } else {
+        jfn_logging::log(
+            jfn_logging::Category::Cef,
+            jfn_logging::Level::Warn,
+            &format!("{label}: interior NUL in JS string; dropping IPC"),
+        );
+        None
     }
 }
 
@@ -33,7 +32,7 @@ pub(crate) fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
 /// `setSettingValue` IPC dispatch. Superset of the keys the overlay and the
 /// main web UI send today — both UIs share this single source of truth so
 /// new keys land in one place.
-pub(crate) fn apply_setting_value(_section: &str, key: &str, value: Option<&str>) {
+pub(crate) fn apply_setting_value(section: &str, key: &str, value: Option<&str>) {
     if key == "windowDecorations" {
         jfn_config::set_window_decorations(value);
         jfn_config::settings_save_async();
@@ -43,7 +42,7 @@ pub(crate) fn apply_setting_value(_section: &str, key: &str, value: Option<&str>
         jfn_logging::log(
             jfn_logging::Category::Cef,
             jfn_logging::Level::Warn,
-            &format!("Null value for setting key: {_section}.{key}"),
+            &format!("Null value for setting key: {section}.{key}"),
         );
         return;
     };
@@ -53,7 +52,7 @@ pub(crate) fn apply_setting_value(_section: &str, key: &str, value: Option<&str>
             Err(e) => jfn_logging::log(
                 jfn_logging::Category::Cef,
                 jfn_logging::Level::Warn,
-                &format!("Ignoring setting {_section}.{key}: {e}"),
+                &format!("Ignoring setting {section}.{key}: {e}"),
             ),
         },
         "audioPassthrough" => jfn_config::set_audio_passthrough(value),
@@ -69,7 +68,7 @@ pub(crate) fn apply_setting_value(_section: &str, key: &str, value: Option<&str>
         _ => jfn_logging::log(
             jfn_logging::Category::Cef,
             jfn_logging::Level::Warn,
-            &format!("Unknown setting key: {_section}.{key}"),
+            &format!("Unknown setting key: {section}.{key}"),
         ),
     }
     jfn_config::settings_save_async();

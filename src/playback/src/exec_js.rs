@@ -1,4 +1,4 @@
-//! Reverse-FFI exec_js callback. C++ installs a single global handler;
+//! Reverse-FFI `exec_js` callback. C++ installs a single global handler;
 //! the embedded web view.
 
 use parking_lot::Mutex;
@@ -22,7 +22,7 @@ pub(crate) fn call(js: &str) {
     }
 }
 
-/// Install / clear the exec_js callback. `cb == None` clears.
+/// Install / clear the `exec_js` callback. `cb == None` clears.
 pub fn jfn_playback_set_web_exec_js_handler(cb: Option<ExecJsCb>) {
     *slot().lock() = cb;
 }

@@ -6,8 +6,16 @@ use jfn_platform_abi::cursor::CursorShape;
 
 /// The named cursor a fixed CEF shape maps to; unmapped shapes fall back to
 /// the default arrow.
+#[must_use]
 pub fn icon_for(shape: CursorShape) -> CursorIcon {
-    use CursorShape::*;
+    use CursorShape::{
+        Alias, Cell, ColumnResize, ContextMenu, Copy, Cross, EastResize, EastWestResize, Grab,
+        Grabbing, Hand, Help, IBeam, MiddlePanning, MiddlePanningHorizontal, MiddlePanningVertical,
+        Move, NoDrop, NorthEastResize, NorthEastSouthWestResize, NorthResize, NorthSouthResize,
+        NorthWestResize, NorthWestSouthEastResize, NotAllowed, Progress, RowResize,
+        SouthEastResize, SouthResize, SouthWestResize, VerticalText, Wait, WestResize, ZoomIn,
+        ZoomOut,
+    };
     match shape {
         Cross => CursorIcon::Crosshair,
         Hand => CursorIcon::Pointer,

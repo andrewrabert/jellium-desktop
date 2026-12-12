@@ -543,12 +543,10 @@ define_class!(
                 field.undo
             } else if action == objc2::sel!(redo:) {
                 field.redo
-            } else if action == objc2::sel!(cut:) {
-                field.cut
-            } else if action == objc2::sel!(copy:) {
-                field.copy
+            } else if action == objc2::sel!(cut:) || action == objc2::sel!(copy:) {
+                field.text == jfn_input::FieldText::Selected
             } else if action == objc2::sel!(selectAll:) {
-                field.select_all
+                field.text != jfn_input::FieldText::Empty
             } else {
                 true
             };

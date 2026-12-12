@@ -12,7 +12,7 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let Some(b) = browser else { return };
-            self.inner.handle_on_after_created(b.clone());
+            self.inner.handle_on_after_created(b);
         }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.inner.handle_on_before_close();
@@ -33,8 +33,8 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut c_int>,
         ) -> c_int {
-            let url = target_url.map(|s| s.to_string()).unwrap_or_default();
-            if self.inner.on_before_popup(&url) { 1 } else { 0 }
+            let url = target_url.map_or_default(std::string::ToString::to_string);
+            i32::from(crate::client::Inner::on_before_popup(&url))
         }
     }
 }

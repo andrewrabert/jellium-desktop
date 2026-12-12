@@ -39,7 +39,7 @@ impl Inner {
         }
         let pending = self.take_pending_menu_callback();
         // Ids below USER_FIRST are CEF built-in commands; only cont() executes them.
-        if id >= 0 && id < MenuId::USER_FIRST.get_raw() as c_int {
+        if u32::try_from(id).is_ok_and(|id| id < MenuId::USER_FIRST.get_raw()) {
             if let Some(cb) = pending {
                 cb.cont(id, EventFlags::default());
             }
@@ -75,7 +75,7 @@ impl Inner {
 
     pub(crate) fn invoke_message_handler(&self, message: BrowserMessage) -> bool {
         let g = self.message_handler.lock();
-        g.as_ref().map(|f| f(message)).unwrap_or(false)
+        g.as_ref().is_some_and(|f| f(message))
     }
 
     pub(crate) fn has_context_menu_builder(&self) -> bool {
@@ -91,7 +91,7 @@ impl Inner {
 
     fn invoke_context_menu_dispatcher(&self, command_id: c_int) -> bool {
         let g = self.context_menu_dispatcher.lock();
-        g.as_ref().map(|f| f(command_id)).unwrap_or(false)
+        g.as_ref().is_some_and(|f| f(command_id))
     }
 }
 

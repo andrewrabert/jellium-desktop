@@ -5,7 +5,6 @@
 //! (`NSScreen.visibleFrame * scale` vs `SPI_GETWORKAREA`). That query stays
 //! platform-side and hands the resolved [`Bounds`] in, so the shared logic
 //! is testable on any host.
-
 use std::cmp::Ordering;
 use std::ffi::c_int;
 use std::num::NonZeroU64;
@@ -57,6 +56,7 @@ impl Scale {
     };
 
     /// `numerator / denominator`, reduced by their greatest common divisor.
+    #[must_use]
     pub const fn from_nonzero_ratio(numerator: NonZeroU64, denominator: NonZeroU64) -> Scale {
         let g = gcd(numerator.get(), denominator.get());
         Scale {
@@ -67,6 +67,7 @@ impl Scale {
 
     /// `numerator / denominator`, reduced by their greatest common divisor.
     /// `None` for a zero numerator.
+    #[must_use]
     pub fn from_ratio(numerator: u64, denominator: NonZeroU64) -> Option<Scale> {
         Some(Scale::from_nonzero_ratio(
             NonZeroU64::new(numerator)?,
@@ -77,6 +78,7 @@ impl Scale {
     /// The exact value of `value`, which is a dyadic rational. `None` when
     /// `value` is not finite and greater than zero, or when its exact
     /// numerator or denominator exceeds `u64`.
+    #[must_use]
     pub fn from_f64(value: f64) -> Option<Scale> {
         if !value.is_finite() || value <= 0.0 {
             return None;
@@ -91,7 +93,7 @@ impl Scale {
         };
         let shift = mantissa.trailing_zeros();
         mantissa >>= shift;
-        exponent += shift as i32;
+        exponent += i32::try_from(shift).ok()?;
         if exponent >= 0 {
             let factor = 1u64.checked_shl(u32::try_from(exponent).ok()?)?;
             Scale::from_ratio(mantissa.checked_mul(factor)?, NonZeroU64::MIN)
@@ -102,14 +104,18 @@ impl Scale {
         }
     }
 
+    #[must_use]
     pub fn as_f32(self) -> f32 {
         self.as_f64() as f32
     }
 
+    #[must_use]
     pub fn as_f64(self) -> f64 {
         self.numerator.get() as f64 / self.denominator.get() as f64
     }
 
+    /// # Errors
+    /// Fails when the scaled value does not fit a [`c_int`].
     pub fn to_physical(self, logical: c_int) -> Result<c_int, Unrepresentable> {
         let num = i128::from(logical) * i128::from(self.numerator.get());
         c_int::try_from(div_round_half_up(num, i128::from(self.denominator.get()))).map_err(|_| {
@@ -120,6 +126,8 @@ impl Scale {
         })
     }
 
+    /// # Errors
+    /// Fails when the scaled value does not fit a [`c_int`].
     pub fn to_logical(self, physical: c_int) -> Result<c_int, Unrepresentable> {
         let num = i128::from(physical) * i128::from(self.denominator.get());
         c_int::try_from(div_round_half_up(num, i128::from(self.numerator.get()))).map_err(|_| {
@@ -139,6 +147,9 @@ pub enum PointsToPixelsError {
     DoesNotFit { points: f64, scale: Scale },
 }
 
+/// # Errors
+/// Fails when `points` is not finite, or its rounded pixel count at
+/// `scale` does not fit a [`c_int`].
 pub fn points_to_pixels(scale: Scale, points: f64) -> Result<c_int, PointsToPixelsError> {
     if !points.is_finite() {
         return Err(PointsToPixelsError::NonFinite { points, scale });
@@ -229,6 +240,8 @@ pub struct PhysicalSize {
 }
 
 impl LogicalSize {
+    /// # Errors
+    /// Fails when an axis does not fit a [`c_int`] at `scale`.
     pub fn to_physical(self, scale: Scale) -> Result<PhysicalSize, Unrepresentable> {
         Ok(PhysicalSize {
             w: scale.to_physical(self.w)?,
@@ -238,6 +251,8 @@ impl LogicalSize {
 }
 
 impl PhysicalSize {
+    /// # Errors
+    /// Fails when an axis does not fit a [`c_int`] at `scale`.
     pub fn to_logical(self, scale: Scale) -> Result<LogicalSize, Unrepresentable> {
         Ok(LogicalSize {
             w: scale.to_logical(self.w)?,
@@ -267,6 +282,7 @@ impl LogicalPoint {
     ///
     /// Each axis is truncated toward zero and saturates at the [`c_int`]
     /// bounds; a non-finite axis names zero.
+    #[must_use]
     pub fn from_view(x: f64, y: f64) -> LogicalPoint {
         LogicalPoint {
             x: view_axis(x),
@@ -282,18 +298,22 @@ pub struct WindowPoint {
 }
 
 impl WindowPoint {
+    #[must_use]
     pub fn from_window(x: f64, y: f64) -> WindowPoint {
         WindowPoint { x, y }
     }
 
+    #[must_use]
     pub fn x(self) -> f64 {
         self.x
     }
 
+    #[must_use]
     pub fn y(self) -> f64 {
         self.y
     }
 
+    #[must_use]
     pub fn floor(self) -> (c_int, c_int) {
         (floor_axis(self.x), floor_axis(self.y))
     }
@@ -306,18 +326,22 @@ pub struct WebPoint {
 }
 
 impl WebPoint {
+    #[must_use]
     pub fn from_view(x: f64, y: f64) -> WebPoint {
         WebPoint { x, y }
     }
 
+    #[must_use]
     pub fn x(self) -> f64 {
         self.x
     }
 
+    #[must_use]
     pub fn y(self) -> f64 {
         self.y
     }
 
+    #[must_use]
     pub fn floor(self) -> (c_int, c_int) {
         (floor_axis(self.x), floor_axis(self.y))
     }
@@ -333,11 +357,13 @@ pub struct WindowBasis(u64);
 impl WindowBasis {
     pub const FIXED: WindowBasis = WindowBasis(0);
 
+    #[must_use]
     pub fn next(self) -> WindowBasis {
         WindowBasis(self.0.wrapping_add(1))
     }
 }
 
+#[must_use]
 pub fn web_top(
     decorations: crate::EffectiveDecorations,
     fullscreen: bool,
@@ -375,6 +401,8 @@ pub struct WindowExtent {
 }
 
 impl WindowExtent {
+    /// # Errors
+    /// Fails when an axis of `physical` or `logical` is below two pixels.
     pub fn new(
         physical: PhysicalSize,
         scale: Scale,
@@ -390,14 +418,17 @@ impl WindowExtent {
         })
     }
 
+    #[must_use]
     pub fn logical(&self) -> LogicalSize {
         self.logical
     }
 
+    #[must_use]
     pub fn physical(&self) -> PhysicalSize {
         self.physical
     }
 
+    #[must_use]
     pub fn scale(&self) -> Scale {
         self.scale
     }
@@ -408,6 +439,7 @@ impl WindowExtent {
     /// logical:physical pair, so the last physical row or column is the last
     /// logical one at every scale — including a producer's exact logical
     /// size, which division by [`WindowExtent::scale`] cannot reproduce.
+    #[must_use]
     pub fn to_logical_point(&self, p: PhysicalPoint) -> LogicalPoint {
         LogicalPoint {
             x: map_axis(p.x, self.logical.w, self.physical.w),
@@ -425,7 +457,7 @@ impl WindowExtent {
 fn map_axis(v: c_int, logical: c_int, physical: c_int) -> c_int {
     let num = i128::from(v) * i128::from(logical - 1);
     let mapped = div_round_half_up(num, i128::from(physical - 1));
-    mapped.clamp(i128::from(c_int::MIN), i128::from(c_int::MAX)) as c_int
+    c_int::try_from(mapped).unwrap_or(if mapped < 0 { c_int::MIN } else { c_int::MAX })
 }
 
 /// Fully-resolved boot geometry: one typed value computed once from saved
@@ -446,6 +478,7 @@ impl BootGeometry {
     /// single already-clamped [`WindowGeometry`], so they cannot disagree with
     /// each other or be set independently of the clamp. `scale` is the factor
     /// that produced `clamped` from `logical`.
+    #[must_use]
     pub fn from_clamped(
         logical: LogicalSize,
         scale: Scale,
@@ -464,14 +497,17 @@ impl BootGeometry {
         }
     }
 
+    #[must_use]
     pub fn logical(&self) -> LogicalSize {
         self.logical
     }
 
+    #[must_use]
     pub fn physical(&self) -> PhysicalSize {
         self.physical
     }
 
+    #[must_use]
     pub fn scale(&self) -> Scale {
         self.scale
     }
@@ -484,19 +520,22 @@ impl BootGeometry {
         self.placement.as_ref().and_then(MpvPlacement::screen)
     }
 
+    #[must_use]
     pub fn maximized(&self) -> bool {
         self.maximized
     }
 
     /// mpv `--geometry`: `"<W>x<H>"` or `"<W>x<H>+<X>+<Y>"`, physical pixels.
+    #[must_use]
     pub fn mpv_geometry_string(&self) -> String {
-        let mut s = format!("{}x{}", self.physical.w, self.physical.h);
-        if let Some(p) = self.position() {
-            s.push_str(&format!("+{}+{}", p.x, p.y));
+        let (w, h) = (self.physical.w, self.physical.h);
+        match self.position() {
+            Some(p) => format!("{w}x{h}+{}+{}", p.x, p.y),
+            None => format!("{w}x{h}"),
         }
-        s
     }
 
+    #[must_use]
     pub fn force_position(&self) -> bool {
         self.placement.is_some()
     }
@@ -506,10 +545,12 @@ impl BootGeometry {
 pub struct ScreenName(String);
 
 impl ScreenName {
+    #[must_use]
     pub fn new(name: String) -> Option<ScreenName> {
         (!name.is_empty()).then_some(ScreenName(name))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -522,14 +563,17 @@ pub struct WindowPlacement {
 }
 
 impl WindowPlacement {
+    #[must_use]
     pub fn new(screen: Option<ScreenName>, position: WindowPos) -> Self {
         Self { screen, position }
     }
 
+    #[must_use]
     pub fn screen(&self) -> Option<&ScreenName> {
         self.screen.as_ref()
     }
 
+    #[must_use]
     pub fn position(&self) -> WindowPos {
         self.position
     }
@@ -548,10 +592,12 @@ pub struct MpvPlacement {
 }
 
 impl MpvPlacement {
+    #[must_use]
     pub fn screen(&self) -> Option<&MpvScreen> {
         self.screen.as_ref()
     }
 
+    #[must_use]
     pub fn position(&self) -> WindowPos {
         self.position
     }
@@ -601,6 +647,7 @@ pub struct WindowGeometry {
 }
 
 impl WindowGeometry {
+    #[must_use]
     pub fn on_primary(&self) -> PlacedGeometry {
         PlacedGeometry {
             w: self.w,
@@ -646,6 +693,7 @@ pub(crate) fn mpv_reconcile_size(
 /// `g`'s size shrunk to fit `bounds`; its position is untouched.
 ///
 /// An axis whose bound is not positive is left alone.
+#[must_use]
 pub fn clamp_size_to_bounds(g: &WindowGeometry, bounds: Bounds) -> PlacedGeometry {
     PlacedGeometry {
         w: if bounds.w > 0 { g.w.min(bounds.w) } else { g.w },
@@ -654,6 +702,8 @@ pub fn clamp_size_to_bounds(g: &WindowGeometry, bounds: Bounds) -> PlacedGeometr
     }
 }
 
+/// # Errors
+/// Fails when `find` or `primary` fails.
 pub fn clamp_to_screen(
     g: &WindowGeometry,
     find: impl FnOnce(&ScreenName) -> Result<Option<TargetScreen>, ClampError>,
@@ -1051,15 +1101,11 @@ mod tests {
 
     const SECOND: Bounds = Bounds { w: 2560, h: 1440 };
 
-    fn second_screen(name: &ScreenName) -> Result<Option<TargetScreen>, ClampError> {
-        Ok((name.as_str() == "DISPLAY2").then_some(TargetScreen {
+    fn second_screen(name: &ScreenName) -> Option<TargetScreen> {
+        (name.as_str() == "DISPLAY2").then_some(TargetScreen {
             mpv: MpvScreen::Index(1),
             bounds: SECOND,
-        }))
-    }
-
-    fn primary() -> Result<Option<Bounds>, ClampError> {
-        Ok(Some(SCREEN))
+        })
     }
 
     fn refuse(_: &ScreenName) -> Result<Option<TargetScreen>, ClampError> {
@@ -1087,12 +1133,12 @@ mod tests {
     fn a_named_screen_bounds_the_clamp_and_names_the_mpv_screen() {
         let g = named("DISPLAY2", 800, 600, 1700, 800);
         assert_eq!(
-            clamp_to_screen(&g, second_screen, primary),
+            clamp_to_screen(&g, |n| Ok(second_screen(n)), || Ok(Some(SCREEN))),
             Ok(placed_on(Some(MpvScreen::Index(1)), 800, 600, 1700, 800))
         );
         let oversized = named("DISPLAY2", 3000, 2000, 100, 50);
         assert_eq!(
-            clamp_to_screen(&oversized, second_screen, primary),
+            clamp_to_screen(&oversized, |n| Ok(second_screen(n)), || Ok(Some(SCREEN))),
             Ok(placed_on(Some(MpvScreen::Index(1)), 2560, 1440, 0, 0))
         );
     }
@@ -1101,7 +1147,7 @@ mod tests {
     fn a_vanished_screen_clamps_on_the_primary_with_no_mpv_screen() {
         let g = named("DISPLAY3", 800, 600, 1700, 800);
         assert_eq!(
-            clamp_to_screen(&g, second_screen, primary),
+            clamp_to_screen(&g, |n| Ok(second_screen(n)), || Ok(Some(SCREEN))),
             Ok(placed_on(None, 800, 600, 1920 - 800, 1080 - 600))
         );
     }
@@ -1109,11 +1155,11 @@ mod tests {
     #[test]
     fn a_position_with_no_screen_looks_none_up() {
         assert_eq!(
-            clamp_to_screen(&placed(800, 600, 1700, 800), refuse, primary),
+            clamp_to_screen(&placed(800, 600, 1700, 800), refuse, || Ok(Some(SCREEN))),
             Ok(placed_on(None, 800, 600, 1920 - 800, 1080 - 600))
         );
         assert_eq!(
-            clamp_to_screen(&unplaced(800, 600), refuse, primary),
+            clamp_to_screen(&unplaced(800, 600), refuse, || Ok(Some(SCREEN))),
             Ok(placed_on(
                 None,
                 800,
@@ -1127,7 +1173,9 @@ mod tests {
     #[test]
     fn a_failed_screen_lookup_fails_the_clamp() {
         assert_eq!(
-            clamp_to_screen(&named("DISPLAY2", 800, 600, 100, 50), refuse, primary),
+            clamp_to_screen(&named("DISPLAY2", 800, 600, 100, 50), refuse, || Ok(Some(
+                SCREEN
+            ))),
             Err(ClampError::Monitors)
         );
     }
@@ -1136,7 +1184,7 @@ mod tests {
     fn no_primary_leaves_an_unmatched_geometry_as_saved() {
         let g = named("DISPLAY3", 3000, 2000, 1700, 800);
         assert_eq!(
-            clamp_to_screen(&g, second_screen, || Ok(None)),
+            clamp_to_screen(&g, |n| Ok(second_screen(n)), || Ok(None)),
             Ok(g.on_primary())
         );
     }

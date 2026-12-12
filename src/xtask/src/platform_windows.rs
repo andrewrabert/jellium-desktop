@@ -46,7 +46,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         &prefix.join("jellium-desktop.exe"),
     )?;
     if args.cef_path.is_none() {
-        let cef = cef::discover(&args.external_cef)?;
+        let cef = cef::discover(args.external_cef.as_ref())?;
         xfs::copy_glob(&cef.dir, prefix, &["*.dll", "*.bin", "*.json"])?;
         xfs::copy_glob(&cef.dir, prefix, &["*.pak", "*.dat"])?;
         xfs::copy_dir_recursive(&cef.dir.join("locales"), &prefix.join("locales"))?;

@@ -6,18 +6,22 @@ pub struct ChromeInputs {
     pub osd_visible: bool,
 }
 
+#[must_use]
 pub fn titlebar_interactive(inputs: ChromeInputs) -> bool {
     !inputs.video_active || inputs.osd_visible
 }
 
+#[must_use]
 pub fn titlebar_shown(web_top: c_int, inputs: ChromeInputs) -> bool {
     web_top > 0 && titlebar_interactive(inputs)
 }
 
+#[must_use]
 pub fn overlay_visible(modal_occupied: bool, titlebar_shown: bool) -> bool {
     modal_occupied || titlebar_shown
 }
 
+#[must_use]
 pub fn shell_state(inputs: ChromeInputs, modal_open: bool) -> jfn_input::ShellState {
     jfn_input::ShellState {
         modal_open,

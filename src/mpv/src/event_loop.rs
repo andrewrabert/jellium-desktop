@@ -30,6 +30,9 @@ impl EventLoop {
     /// [`UnboundedReceiver`] for typed events. The wakeup callback on
     /// `handle` is left untouched — `mpv_wait_event(-1)` blocks until libmpv
     /// has something to deliver.
+    ///
+    /// # Errors
+    /// The I/O error from spawning the drain thread.
     pub fn spawn(handle: Arc<Handle>) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
         let (tx, rx) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -38,7 +41,7 @@ impl EventLoop {
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("jfn-mpv-events".into())
-                .spawn(move || drain(handle, stop, tx))?
+                .spawn(move || drain(&handle, &stop, &tx))?
         };
         Ok((
             Self {
@@ -52,6 +55,9 @@ impl EventLoop {
 
     /// Signal the loop to exit and wake `mpv_wait_event` so the next
     /// iteration observes the flag. Joins the thread; an error is its panic.
+    ///
+    /// # Errors
+    /// The drain thread's panic payload when it panicked.
     pub fn stop(&mut self) -> thread::Result<()> {
         let Some(thread) = self.thread.take() else {
             return Ok(());
@@ -70,7 +76,7 @@ impl Drop for EventLoop {
     }
 }
 
-fn drain(handle: Arc<Handle>, stop: Arc<AtomicBool>, tx: UnboundedSender<Event>) {
+fn drain(handle: &Handle, stop: &AtomicBool, tx: &UnboundedSender<Event>) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -78,7 +84,7 @@ fn drain(handle: Arc<Handle>, stop: Arc<AtomicBool>, tx: UnboundedSender<Event>)
         let event = handle.wait_event(-1.0);
         match event {
             // Timeout sentinel; spurious wakeup (e.g. from `Handle::wakeup`).
-            Event::None => continue,
+            Event::None => {}
             // Log messages go straight to tracing; consumers never see them.
             Event::LogMessage(ref m) => crate::log::forward_to_tracing(m),
             Event::Shutdown => {

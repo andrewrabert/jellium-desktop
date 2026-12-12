@@ -72,6 +72,12 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 #[must_use = "the application must choose how to handle renderer readiness"]
 pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
+    /// Waits, at most `timeout`, for the renderer to report that it can present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadinessError`] when the renderer failed to start, the
+    /// report channel closed, or the timeout elapsed.
     pub async fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
@@ -161,6 +167,11 @@ pub(crate) fn publish_no_overlay() {
 /// The returned readiness receiver reports renderer startup independently of
 /// surface and thread acquisition. The application chooses its failure policy.
 /// Must run after `Platform::init` and before `CefInitialize`.
+///
+/// # Errors
+///
+/// Returns a [`StartError`] when startup was already claimed or the surface,
+/// the input sink or the render actor cannot be set up.
 pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
@@ -253,6 +264,12 @@ fn attach(
 }
 
 impl Shell {
+    /// Stops the render actor and releases the shell surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ShellShutdownError`] when the render actor or the surface
+    /// release fails.
     pub async fn shutdown(mut self) -> Result<(), ShellShutdownError> {
         let Some(platform) = self.close() else {
             return Ok(());
@@ -341,6 +358,11 @@ pub enum FontWarmupError {
     Panicked,
 }
 impl FontWarmup {
+    /// Waits for the font warmup worker to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FontWarmupError`] when the worker could not start or panicked.
     pub fn join(mut self) -> Result<(), FontWarmupError> {
         self.finish()
     }
@@ -408,6 +430,11 @@ pub fn shell_warm_fonts() -> FontWarmup {
     }
 }
 
+/// Waits until font warmup has finished.
+///
+/// # Errors
+///
+/// Returns a [`FontWarmupError`] when the worker could not start or panicked.
 pub async fn wait_fonts_ready() -> Result<(), FontWarmupError> {
     let mut ready = fonts_ready().subscribe();
     let result = match ready.wait_for(Option::is_some).await {
@@ -495,7 +522,7 @@ mod font_tests {
                 |result| {
                     assert!(sender.send(result).is_ok());
                 },
-            )
+            );
         }));
         assert!(result.is_err());
         assert!(matches!(

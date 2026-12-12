@@ -74,7 +74,7 @@ pub(super) fn post_paste_js(inner: Arc<Inner>, text: String) -> Result<(), UiTas
         .unwrap_or(Ok(()))
 }
 
-/// The reply slot of the one close task: sent from TID_UI, never blocking.
+/// The reply slot of the one close task: sent from `TID_UI`, never blocking.
 type CloseDelivered = Arc<Mutex<Option<oneshot::Sender<()>>>>;
 
 wrap_task! {
@@ -99,7 +99,7 @@ wrap_task! {
     }
 }
 
-/// Posts the one browser-close task onto TID_UI and waits for its outcome. If
+/// Posts the one browser-close task onto `TID_UI` and waits for its outcome. If
 /// the post is rejected, this returns before ownership transfers. If CEF
 /// accepts the task and then cancels it, the dropped reply sender reports that.
 /// If the task is delivered, this waits for the client's owner channel to

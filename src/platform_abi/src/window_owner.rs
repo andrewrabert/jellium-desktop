@@ -43,6 +43,7 @@ pub enum WindowOwner<'src> {
 
 impl<'src> WindowOwner<'src> {
     /// The live geometry authority for the app window.
+    #[must_use]
     pub fn source(&self) -> &'src dyn WindowSource {
         match self {
             WindowOwner::App(w) => *w,
@@ -54,6 +55,7 @@ impl<'src> WindowOwner<'src> {
     ///
     /// Seeds nothing where mpv creates the window, answering the options it
     /// is started with.
+    #[must_use]
     pub fn apply_boot_geometry(&self, g: &BootGeometry) -> Option<MpvBootWindow> {
         match self {
             WindowOwner::App(w) => {
@@ -69,6 +71,9 @@ impl<'src> WindowOwner<'src> {
         }
     }
 
+    /// # Errors
+    /// Fails when the saved logical size does not fit a [`c_int`] at
+    /// `reported`.
     pub fn reconcile_mpv_size(
         &self,
         reported: Scale,

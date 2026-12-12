@@ -29,6 +29,7 @@ pub enum MenuPoint {
 }
 
 /// Content input addressed to a particular menu lifetime.
+#[derive(Clone, Copy)]
 pub enum MenuInputEvent {
     Pointer { at: MenuPoint, press: bool },
     Key(u32),
@@ -52,6 +53,8 @@ pub struct SoftwareMenu {
 }
 
 impl SoftwareMenu {
+    /// # Errors
+    /// Fails when the menu render runtime or thread cannot be created.
     pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
         let emitter = Emitter::new(surface);
         // Shaping and painting block, so they keep their own thread; its body
@@ -78,6 +81,8 @@ impl SoftwareMenu {
         })
     }
 
+    /// # Errors
+    /// Fails when the menu cannot be opened.
     pub fn open_triggered(
         &self,
         req: MenuRequest,
@@ -542,7 +547,12 @@ fn scroll_active_into_view(laid: &mut Laid, active: c_int) {
     if laid.view_ph >= laid.content.h {
         return;
     }
-    let Some(r) = laid.layout.rows.iter().find(|r| r.item as i32 == active) else {
+    let Some(r) = laid
+        .layout
+        .rows
+        .iter()
+        .find(|r| i32::try_from(r.item).is_ok_and(|item| item == active))
+    else {
         return;
     };
     if r.y < laid.scroll {
@@ -735,13 +745,12 @@ async fn run(emitter: &Emitter) {
         match job {
             Job::Shape { id, items, width } => {
                 let metrics = emitter.surface.metrics();
-                let layout =
-                    render::layout(&mut fonts, &items, metrics.scale).and_then(|mut layout| {
-                        if width > 0 {
-                            layout.width = metrics.scale.to_physical(width)?;
-                        }
-                        Ok(layout)
-                    });
+                let layout = render::layout(&items, metrics.scale).and_then(|mut layout| {
+                    if width > 0 {
+                        layout.width = metrics.scale.to_physical(width)?;
+                    }
+                    Ok(layout)
+                });
                 emitter.update(|s| on_layout(s, &*emitter.surface, id, layout, metrics));
             }
             Job::Paint {

@@ -39,8 +39,12 @@ pub enum WindowStateError {
 }
 
 pub trait WindowSource: Send + Sync {
+    /// # Errors
+    /// Fails when the window does not exist yet or its state is incoherent.
     fn window_state(&self) -> Result<WindowState, WindowStateError>;
 
+    /// # Errors
+    /// Fails when [`WindowSource::window_state`] fails.
     fn window_placement(&self) -> Result<Option<WindowPlacement>, WindowStateError> {
         Ok(self
             .window_state()?

@@ -275,14 +275,11 @@ impl LayerMailbox {
         deadline: Instant,
         ready: impl Fn(&LayerState) -> bool,
     ) -> Option<MutexGuard<'_, LayerState>> {
-        match tokio::time::timeout_at(deadline.into(), self.wait(&ready)).await {
-            Ok(state) => Some(state),
-            // The timeout is only decisive once the predicate has been asked
-            // again under the lock: a wake and the deadline can land together.
-            Err(_) => {
-                let state = self.state.lock();
-                ready(&state).then_some(state)
-            }
+        if let Ok(state) = tokio::time::timeout_at(deadline.into(), self.wait(&ready)).await {
+            Some(state)
+        } else {
+            let state = self.state.lock();
+            ready(&state).then_some(state)
         }
     }
 }
@@ -396,8 +393,8 @@ impl LayerActor {
             s.enqueue_gpu(GpuPayload {
                 pixels: frame.pixels.to_vec(),
                 dirty,
-                width: frame.width as u32,
-                height: frame.height as u32,
+                width: frame.width.cast_unsigned(),
+                height: frame.height.cast_unsigned(),
                 stride: frame.stride as u32,
             });
             s.source = Some(source);
@@ -684,7 +681,7 @@ impl Runner {
                     false
                 }
                 Err(err) => {
-                    self.on_present_error(err);
+                    self.on_present_error(&err);
                     false
                 }
             },
@@ -744,7 +741,7 @@ impl Runner {
         true
     }
 
-    fn on_present_error(&mut self, err: PresentError) {
+    fn on_present_error(&mut self, err: &PresentError) {
         let degraded = err.is_degrading();
         if degraded {
             let old = degrade(&mut self.backend, &self.gpu_failed);
@@ -767,9 +764,13 @@ impl Runner {
         match frame {
             PendingFrame::Gpu(p) => match (&self.backend, self.gpu.is_some()) {
                 (Backend::Gpu { .. }, true) => self.present_gpu(layer, vps, p),
-                _ => {
-                    self.present_pixels_shm(layer, vps, &p.pixels, p.width as i32, p.height as i32)
-                }
+                _ => self.present_pixels_shm(
+                    layer,
+                    vps,
+                    &p.pixels,
+                    p.width.cast_signed(),
+                    p.height.cast_signed(),
+                ),
             },
             PendingFrame::Shm(p) => {
                 if matches!(self.backend, Backend::Gpu { .. }) {
@@ -813,7 +814,13 @@ impl Runner {
         p: &GpuPayload,
     ) -> Result<Committed, PresentError> {
         let (Backend::Gpu { painter }, Some(gpu)) = (&mut self.backend, self.gpu.as_ref()) else {
-            return self.present_pixels_shm(layer, vps, &p.pixels, p.width as i32, p.height as i32);
+            return self.present_pixels_shm(
+                layer,
+                vps,
+                &p.pixels,
+                p.width.cast_signed(),
+                p.height.cast_signed(),
+            );
         };
         if painter.is_none() {
             let Some(target) = layer.window_target() else {
@@ -821,8 +828,8 @@ impl Runner {
                     layer,
                     vps,
                     &p.pixels,
-                    p.width as i32,
-                    p.height as i32,
+                    p.width.cast_signed(),
+                    p.height.cast_signed(),
                 );
             };
             // This path only ever carries CPU pixels; Wayland's shared frames
@@ -831,15 +838,21 @@ impl Runner {
                 .new_surface(
                     target,
                     PhysicalSize {
-                        w: p.width as i32,
-                        h: p.height as i32,
+                        w: p.width.cast_signed(),
+                        h: p.height.cast_signed(),
                     },
                 )
                 .map_err(|e| PresentError::Gpu(PresentFailed::from(e)))?;
             *painter = Some(Box::new(new));
         }
         let Some(painter) = painter.as_mut() else {
-            return self.present_pixels_shm(layer, vps, &p.pixels, p.width as i32, p.height as i32);
+            return self.present_pixels_shm(
+                layer,
+                vps,
+                &p.pixels,
+                p.width.cast_signed(),
+                p.height.cast_signed(),
+            );
         };
         painter.resize(PhysicalSize {
             w: vps.pw.max(1),
@@ -847,8 +860,8 @@ impl Runner {
         });
         let pixel_frame = Pixels {
             size: PhysicalSize {
-                w: p.width as i32,
-                h: p.height as i32,
+                w: p.width.cast_signed(),
+                h: p.height.cast_signed(),
             },
             stride: p.stride,
             bgra: &p.pixels,
@@ -857,9 +870,9 @@ impl Runner {
         // Set the viewport source inside the present closure, not here: a
         // dropped frame must not leave a source pending ahead of the next
         // buffer. Clamped to min(buffer, physical) to stay within bounds.
-        let src_w = (p.width as i32).min(vps.pw);
-        let src_h = (p.height as i32).min(vps.ph);
-        painter.present_pixels(pixel_frame, || {
+        let src_w = p.width.cast_signed().min(vps.pw);
+        let src_h = p.height.cast_signed().min(vps.ph);
+        painter.present_pixels(&pixel_frame, || {
             layer.set_viewport(src_w, src_h, vps.lw, vps.lh);
         })?;
         Ok(Committed::issued())
@@ -882,7 +895,7 @@ impl Runner {
         let Some(buf) = draw_from_pixels(pool, &shadow.pixels, width, height) else {
             return Err(PresentError::ShmAlloc);
         };
-        layer.present(FrameCommit::new(
+        layer.present(&FrameCommit::new(
             FrameBuffer::Shm(&buf),
             width,
             height,
@@ -908,7 +921,7 @@ impl Runner {
         let (cw, ch) = (frame.coded().w, frame.coded().h);
         match pos {
             DmabufLease::Pooled => {
-                layer.present(FrameCommit::new(
+                layer.present(&FrameCommit::new(
                     FrameBuffer::Dmabuf(&self.dmabuf_pool[0].buf),
                     cw,
                     ch,
@@ -920,7 +933,7 @@ impl Runner {
                 self.set_current(None);
             }
             DmabufLease::OneShot(buf) => {
-                layer.present(FrameCommit::new(
+                layer.present(&FrameCommit::new(
                     FrameBuffer::Dmabuf(&buf),
                     cw,
                     ch,
@@ -950,7 +963,7 @@ impl Runner {
                     w: frame.coded().w,
                     h: frame.coded().h,
                 },
-            )?;
+            );
             return Some(DmabufLease::OneShot(buf));
         };
 
@@ -984,7 +997,7 @@ impl Runner {
                 w: frame.coded().w,
                 h: frame.coded().h,
             },
-        )?;
+        );
         self.dmabuf_pool.insert(
             0,
             DmabufBuf {
@@ -1048,18 +1061,19 @@ fn copy_dirty_rect(
         h: rh,
     } = rect.clamped(width, height)?;
 
-    let (Ok(rw_us), Ok(rx_us)) = (usize::try_from(rw), usize::try_from(rx)) else {
+    let (Ok(rect_width), Ok(rect_left)) = (usize::try_from(rw), usize::try_from(rx)) else {
         return None;
     };
-    let (Some(row_bytes), Some(rx_bytes)) = (rw_us.checked_mul(4), rx_us.checked_mul(4)) else {
+    let (Some(row_bytes), Some(rx_bytes)) = (rect_width.checked_mul(4), rect_left.checked_mul(4))
+    else {
         return None;
     };
     let mut out = Vec::with_capacity(row_bytes.saturating_mul(usize::try_from(rh).unwrap_or(0)));
     for row in ry..(ry + rh) {
-        let Ok(row_us) = usize::try_from(row) else {
+        let Ok(row_index) = usize::try_from(row) else {
             continue;
         };
-        let Some(off) = row_us
+        let Some(off) = row_index
             .checked_mul(src_stride)
             .and_then(|v| v.checked_add(rx_bytes))
         else {
@@ -1091,14 +1105,17 @@ fn apply_dirty_to_shadow(shadow: &mut [u8], width: i32, rects: &[ShmRect]) {
         return;
     };
     for rect in rects {
-        let (Ok(rw_us), Ok(rx_us)) = (usize::try_from(rect.w), usize::try_from(rect.x)) else {
+        let (Ok(rect_width), Ok(rect_left)) = (usize::try_from(rect.w), usize::try_from(rect.x))
+        else {
             continue;
         };
-        let (Some(row_bytes), Some(rx_bytes)) = (rw_us.checked_mul(4), rx_us.checked_mul(4)) else {
+        let (Some(row_bytes), Some(rx_bytes)) =
+            (rect_width.checked_mul(4), rect_left.checked_mul(4))
+        else {
             continue;
         };
         for row in 0..rect.h {
-            let Ok(row_us) = usize::try_from(row) else {
+            let Ok(row_index) = usize::try_from(row) else {
                 continue;
             };
             let Some(dst_row) = rect
@@ -1108,7 +1125,7 @@ fn apply_dirty_to_shadow(shadow: &mut [u8], width: i32, rects: &[ShmRect]) {
             else {
                 continue;
             };
-            let Some(src_off) = row_us.checked_mul(row_bytes) else {
+            let Some(src_off) = row_index.checked_mul(row_bytes) else {
                 continue;
             };
             let Some(dst_off) = dst_row

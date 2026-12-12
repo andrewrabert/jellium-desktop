@@ -68,7 +68,12 @@ pub struct PreparedManager {
     worker: Option<JoinHandle<Result<(), ManagerError>>>,
 }
 impl PreparedManager {
+    /// # Panics
+    ///
+    /// Panics if the manager's sender was already taken; `activate` consumes
+    /// the manager, so this does not happen.
     #[allow(clippy::expect_used)] // Each field is consumed exactly once here or in Drop.
+    #[must_use]
     pub fn activate(
         mut self,
         overlay: jfn_cef::WebOverlay,
@@ -99,6 +104,7 @@ impl PreparedManager {
 }
 /// A manager dropped unactivated drops its sender, which ends the task before
 /// it enters the loop; only [`PreparedManager::release`] waits for that end.
+#[must_use]
 pub fn jfn_manager_prepare(rt: &tokio::runtime::Handle) -> PreparedManager {
     let _ = manager();
     let (sender, receiver) = oneshot::channel();
@@ -132,6 +138,7 @@ pub struct BootShutdownWake {
     task: JoinHandle<()>,
 }
 impl BootShutdownWake {
+    #[must_use]
     pub fn start(rt: &tokio::runtime::Handle) -> Self {
         let manager = manager();
         let task = rt.spawn(async move {
@@ -217,10 +224,11 @@ async fn transition(
             Ok(ShuttingDown)
         }
         (Running, ManagerMsg::SetVisible(false)) => Ok(hide(overlay, true, state, Hidden)),
-        (Hidden, ManagerMsg::SetVisible(true)) => Ok(hide(overlay, false, state, Running)),
+        (Hidden, ManagerMsg::SetVisible(true)) | (Suspended, ManagerMsg::Resume) => {
+            Ok(hide(overlay, false, state, Running))
+        }
         (Running, ManagerMsg::Suspend) => Ok(hide(overlay, true, state, Suspended)),
         (Hidden, ManagerMsg::Suspend) => Ok(Suspended),
-        (Suspended, ManagerMsg::Resume) => Ok(hide(overlay, false, state, Running)),
         _ => Ok(state),
     }
 }

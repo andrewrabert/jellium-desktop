@@ -199,6 +199,7 @@ struct Write_ {
 }
 
 /// The pipe the input thread's loop found ready, by its token.
+#[derive(Clone, Copy)]
 pub(crate) enum PipeReady {
     Read(u64),
     Write(u64),
@@ -307,7 +308,7 @@ impl State {
                 };
                 let source = manager.create_copy_paste_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.clipboard_text = text.to_owned();
+                text.clone_into(&mut self.selection.clipboard_text);
                 self.selection.clipboard_source = Some(source);
             }
             Kind::Primary => {
@@ -319,7 +320,7 @@ impl State {
                 };
                 let source = manager.create_selection_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.primary_text = text.to_owned();
+                text.clone_into(&mut self.selection.primary_text);
                 self.selection.primary_source = Some(source);
             }
         }
@@ -403,7 +404,7 @@ impl State {
                 Ok(0) => break true,
                 Ok(n) => read.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     tracing::warn!(target: "Main", "selection: read: {e}");
                     break true;
@@ -466,7 +467,7 @@ impl State {
                 Ok(0) => break true,
                 Ok(n) => write.written += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     tracing::warn!(target: "Main", "selection: write: {e}");
                     break true;

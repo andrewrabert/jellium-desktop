@@ -5,10 +5,9 @@
 //! the [`Input`] vocabulary (the window-extent mirror for the
 //! geometry-save cache).
 //!
-//! Per-process state (fullscreen, window_max, display_hz)
+//! Per-process state (fullscreen, `window_max`, `display_hz`)
 //! lives in [`IngestState`] so multiple
 //! ingest calls observe the same change-suppression behavior.
-
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use jfn_mpv::{Event, ObserveId, PropertyValue};
@@ -170,17 +169,13 @@ fn end_file_input(reason: &jfn_mpv::EndFileReason) -> Input {
             reason: EndReason::Eof,
             error_message: String::new(),
         },
-        R::Stop | R::Quit => Input::EndFile {
+        R::Stop | R::Quit | R::Unknown(_) => Input::EndFile {
             reason: EndReason::Canceled,
             error_message: String::new(),
         },
         R::Error(e) => Input::EndFile {
             reason: EndReason::Error,
             error_message: e.to_string(),
-        },
-        R::Unknown(_) => Input::EndFile {
-            reason: EndReason::Canceled,
-            error_message: String::new(),
         },
     }
 }
@@ -191,18 +186,17 @@ fn digest_property<C: IngestCtx>(
     state: &IngestState,
     ctx: &C,
 ) -> Result<Vec<IngestOut>, IngestError> {
-    use observe_id::*;
+    use observe_id::{
+        CACHE_STATE, CORE_IDLE, DISPLAY_FPS, DURATION, FULLSCREEN, OSD_DIMS, PAUSE,
+        PAUSED_FOR_CACHE, SEEKING, SPEED, TIME_POS, VIDEO_FRAME_INFO, WINDOW_ID, WINDOW_MAX,
+    };
     Ok(match id {
         OSD_DIMS => digest_osd_dims(value, state, ctx)?,
-        PAUSE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::PauseChanged(f))])
-            .unwrap_or_default(),
+        PAUSE => as_flag(value).map_or_default(|f| vec![IngestOut::Input(Input::PauseChanged(f))]),
         TIME_POS => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Position((d * 1_000_000.0) as i64))])
-            .unwrap_or_default(),
+            .map_or_default(|d| vec![IngestOut::Input(Input::Position((d * 1_000_000.0) as i64))]),
         DURATION => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Duration((d * 1_000_000.0) as i64))])
-            .unwrap_or_default(),
+            .map_or_default(|d| vec![IngestOut::Input(Input::Duration((d * 1_000_000.0) as i64))]),
         FULLSCREEN => match as_flag(value) {
             Some(f) => {
                 state.fullscreen.store(f, Ordering::Relaxed);
@@ -213,18 +207,14 @@ fn digest_property<C: IngestCtx>(
             }
             None => Vec::new(),
         },
-        SPEED => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Speed(d))])
-            .unwrap_or_default(),
-        SEEKING => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::SeekingChanged(f))])
-            .unwrap_or_default(),
-        PAUSED_FOR_CACHE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::PausedForCache(f))])
-            .unwrap_or_default(),
-        CORE_IDLE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::CoreIdle(f))])
-            .unwrap_or_default(),
+        SPEED => as_double(value).map_or_default(|d| vec![IngestOut::Input(Input::Speed(d))]),
+        SEEKING => {
+            as_flag(value).map_or_default(|f| vec![IngestOut::Input(Input::SeekingChanged(f))])
+        }
+        PAUSED_FOR_CACHE => {
+            as_flag(value).map_or_default(|f| vec![IngestOut::Input(Input::PausedForCache(f))])
+        }
+        CORE_IDLE => as_flag(value).map_or_default(|f| vec![IngestOut::Input(Input::CoreIdle(f))]),
         VIDEO_FRAME_INFO => vec![IngestOut::Input(Input::VideoFrameAvailable(!matches!(
             value,
             PropertyValue::None
@@ -248,7 +238,7 @@ fn digest_property<C: IngestCtx>(
             let Some(fps) = as_double(value) else {
                 return Ok(Vec::new());
             };
-            if fps == state.display_hz() {
+            if fps.total_cmp(&state.display_hz()).is_eq() {
                 return Ok(Vec::new());
             }
             state.set_display_hz(fps);
@@ -267,8 +257,8 @@ fn digest_osd_dims<C: IngestCtx>(
     let PropertyValue::Node(node) = value else {
         return Ok(Vec::new());
     };
-    let w = node.get("w").and_then(|v| v.as_int()).unwrap_or(0);
-    let h = node.get("h").and_then(|v| v.as_int()).unwrap_or(0);
+    let w = node.get("w").and_then(jfn_mpv::Node::as_int).unwrap_or(0);
+    let h = node.get("h").and_then(jfn_mpv::Node::as_int).unwrap_or(0);
     if w <= 0 || h <= 0 {
         return Ok(Vec::new());
     }
@@ -309,9 +299,12 @@ fn digest_cache_state(value: &PropertyValue) -> Vec<IngestOut> {
     for range in arr.iter().take(MAX_BUFFERED_RANGES) {
         let start = range
             .get("start")
-            .and_then(|v| v.as_double())
+            .and_then(jfn_mpv::Node::as_double)
             .unwrap_or(0.0);
-        let end = range.get("end").and_then(|v| v.as_double()).unwrap_or(0.0);
+        let end = range
+            .get("end")
+            .and_then(jfn_mpv::Node::as_double)
+            .unwrap_or(0.0);
         ranges.push(PlaybackBufferedRange {
             start_ticks: (start * 10_000_000.0) as i64,
             end_ticks: (end * 10_000_000.0) as i64,

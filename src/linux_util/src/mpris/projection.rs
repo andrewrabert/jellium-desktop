@@ -1,12 +1,12 @@
 //! MPRIS Player projection rules — every derived-field rule behind the
-//! sink's property getters and PropertiesChanged diffs:
-//!   - PlaybackStatus from playback.phase
+//! sink's property getters and `PropertiesChanged` diffs:
+//!   - `PlaybackStatus` from playback.phase
 //!   - CanPlay/CanPause/CanSeek/CanControl from phase + duration
 //!   - Metadata cleared while phase==Stopped (caller substitutes empty
 //!     metadata when `metadata_active` is false)
 //!   - Rate locked to 0 while seeking|buffering|Starting
 //!
-//! Pass-through fields (volume, can_go_next, can_go_previous, metadata
+//! Pass-through fields (volume, `can_go_next`, `can_go_previous`, metadata
 //! itself) are NOT computed here — they live in the sink's Content and are
 //! answered verbatim by the sink's property getters. Change detection runs
 //! over the emitted property values, not over these fields.
@@ -26,25 +26,24 @@ pub struct ProjectInput {
     pub phase: PlaybackPhase,
     pub seeking: bool,
     pub buffering: bool,
-    /// Duration from MprisContent.metadata, not from PlaybackSnapshot. The
+    /// Duration from MprisContent.metadata, not from `PlaybackSnapshot`. The
     /// two diverge during track transitions: snapshot reflects mpv's current
-    /// stream, MprisContent reflects the metadata the JS UI most recently
+    /// stream, `MprisContent` reflects the metadata the JS UI most recently
     /// pushed.
     pub metadata_duration_us: i64,
-    /// MprisContent.pending_rate — applied verbatim when rolling.
+    /// `MprisContent.pending_rate` — applied verbatim when rolling.
     pub pending_rate: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MprisDerived {
     pub status: MprisStatus,
-    pub can_play: bool,
+    /// Media is loaded: `CanPlay` and `CanControl` follow it, and while it is
+    /// false the caller substitutes empty metadata so MPRIS clients see a
+    /// clean transport.
+    pub loaded: bool,
     pub can_pause: bool,
     pub can_seek: bool,
-    pub can_control: bool,
-    /// False -> caller substitutes empty metadata in the projected view so
-    /// MPRIS clients see a clean transport when nothing is loaded.
-    pub metadata_active: bool,
     pub rate: f64,
 }
 
@@ -75,11 +74,9 @@ pub fn project(input: &ProjectInput) -> MprisDerived {
     let rolling = input.phase == PlaybackPhase::Playing && !input.seeking && !input.buffering;
     MprisDerived {
         status: status_for(input.phase),
-        can_play: active,
+        loaded: active,
         can_pause,
         can_seek: active && input.metadata_duration_us > 0,
-        can_control: active,
-        metadata_active: active,
         rate: if rolling { input.pending_rate } else { 0.0 },
     }
 }
@@ -102,11 +99,9 @@ mod tests {
     fn stopped_defaults() {
         let v = project(&input(PlaybackPhase::Stopped));
         assert_eq!(v.status, MprisStatus::Stopped);
-        assert!(!v.can_play);
+        assert!(!v.loaded);
         assert!(!v.can_pause);
         assert!(!v.can_seek);
-        assert!(!v.can_control);
-        assert!(!v.metadata_active);
         assert_eq!(v.rate, 0.0);
     }
 
@@ -115,9 +110,8 @@ mod tests {
         let stopped = project(&input(PlaybackPhase::Stopped));
         let playing = project(&input(PlaybackPhase::Playing));
         assert_ne!(stopped.status, playing.status);
-        assert!(!stopped.can_play && playing.can_play);
+        assert!(!stopped.loaded && playing.loaded);
         assert!(!stopped.can_pause && playing.can_pause);
-        assert!(!stopped.can_control && playing.can_control);
         // duration still 0 -> CanSeek unchanged at false
         assert!(!stopped.can_seek && !playing.can_seek);
     }
@@ -138,7 +132,7 @@ mod tests {
         let mut i = input(PlaybackPhase::Stopped);
         i.metadata_duration_us = 60_000_000;
         let v = project(&i);
-        assert!(!v.metadata_active);
+        assert!(!v.loaded);
         assert!(!v.can_seek);
     }
 
@@ -151,10 +145,8 @@ mod tests {
         let b = project(&i);
         assert_ne!(a.status, b.status);
         assert!(a.can_pause && !b.can_pause);
-        assert!(a.can_play && b.can_play);
+        assert!(a.loaded && b.loaded);
         assert!(a.can_seek && b.can_seek);
-        assert!(a.can_control && b.can_control);
-        assert!(a.metadata_active && b.metadata_active);
     }
 
     #[test]
@@ -203,11 +195,9 @@ mod tests {
         i.phase = PlaybackPhase::Stopped;
         let b = project(&i);
         assert_ne!(a.status, b.status);
-        assert!(a.can_play && !b.can_play);
+        assert!(a.loaded && !b.loaded);
         assert!(a.can_pause && !b.can_pause);
         assert!(a.can_seek && !b.can_seek);
-        assert!(a.can_control && !b.can_control);
-        assert!(a.metadata_active && !b.metadata_active);
     }
 
     #[test]
@@ -217,11 +207,9 @@ mod tests {
         let v = project(&i);
         assert_eq!(v.status, MprisStatus::Playing);
         assert_eq!(v.rate, 0.0);
-        assert!(v.can_play);
+        assert!(v.loaded);
         assert!(v.can_pause);
         assert!(v.can_seek);
-        assert!(v.can_control);
-        assert!(v.metadata_active);
     }
 
     #[test]
@@ -240,10 +228,8 @@ mod tests {
     fn paused_phase_status() {
         let v = project(&input(PlaybackPhase::Paused));
         assert_eq!(v.status, MprisStatus::Paused);
-        assert!(v.can_play);
+        assert!(v.loaded);
         assert!(!v.can_pause);
-        assert!(v.can_control);
-        assert!(v.metadata_active);
         assert_eq!(v.rate, 0.0);
     }
 }

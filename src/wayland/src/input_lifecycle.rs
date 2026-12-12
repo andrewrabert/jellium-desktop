@@ -48,6 +48,6 @@ pub fn lifecycle_cleanup(rt: &'static crate::runtime::WlRuntime) -> std::thread:
 
 pub fn set_cursor_active(rt: &crate::runtime::WlRuntime, shape: CursorShape) {
     if let Some(input) = rt.input() {
-        input.set_cursor(shape.as_raw() as u32);
+        input.set_cursor(shape.as_raw().cast_unsigned());
     }
 }

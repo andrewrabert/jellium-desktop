@@ -225,12 +225,6 @@ fn run_mpv_state(
 
     let wake = Arc::new(Notify::new());
     *rt.proxy().mpv_wake.lock() = Some(Arc::clone(&wake));
-    struct WakeGuard(&'static WlRuntime);
-    impl Drop for WakeGuard {
-        fn drop(&mut self) {
-            self.0.proxy().mpv_wake.lock().take();
-        }
-    }
     let _wake_guard = WakeGuard(rt);
 
     let startup = MpvStartup {
@@ -383,13 +377,13 @@ struct MpvDisplayH {
     ctx: MpvCtx,
 }
 impl WlDisplayHandler for MpvDisplayH {
-    fn handle_get_registry(&mut self, slf: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
+    fn handle_get_registry(&mut self, receiver: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
         registry.set_handler(MpvRegistryH {
             ctx: self.ctx.clone(),
         });
         log_send(
             "wl_display.get_registry",
-            slf.try_send_get_registry(registry),
+            receiver.try_send_get_registry(registry),
         );
     }
 }
@@ -398,7 +392,7 @@ struct MpvRegistryH {
     ctx: MpvCtx,
 }
 impl WlRegistryHandler for MpvRegistryH {
-    fn handle_bind(&mut self, slf: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
+    fn handle_bind(&mut self, receiver: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
         match id.interface() {
             XdgWmBase::INTERFACE => {
                 id.downcast::<XdgWmBase>().set_handler(MpvWmBaseH {
@@ -417,7 +411,7 @@ impl WlRegistryHandler for MpvRegistryH {
             }
             _ => {}
         }
-        log_send("wl_registry.bind", slf.try_send_bind(name, id));
+        log_send("wl_registry.bind", receiver.try_send_bind(name, id));
     }
 }
 
@@ -425,21 +419,21 @@ struct ClientViewporterH;
 impl WpViewporterHandler for ClientViewporterH {
     fn handle_get_viewport(
         &mut self,
-        slf: &Rc<WpViewporter>,
+        receiver: &Rc<WpViewporter>,
         id: &Rc<WpViewport>,
         surface: &Rc<WlSurface>,
     ) {
         id.set_handler(ClientViewportH);
         log_send(
             "wp_viewporter.get_viewport",
-            slf.try_send_get_viewport(id, surface),
+            receiver.try_send_get_viewport(id, surface),
         );
     }
 }
 
 struct ClientViewportH;
 impl WpViewportHandler for ClientViewportH {
-    fn handle_set_destination(&mut self, slf: &Rc<WpViewport>, width: i32, height: i32) {
+    fn handle_set_destination(&mut self, receiver: &Rc<WpViewport>, width: i32, height: i32) {
         // Virtualizing mpv's shell means it can size a viewport before it has a
         // real geometry, emitting a transient set_destination(0,0) — an instant
         // protocol error that would kill the shared connection. Drop non-positive
@@ -454,7 +448,7 @@ impl WpViewportHandler for ClientViewportH {
         // so overriding this rect with the window size stretches the video.
         log_send(
             "wp_viewport.set_destination",
-            slf.try_send_set_destination(width, height),
+            receiver.try_send_set_destination(width, height),
         );
     }
 }
@@ -507,7 +501,7 @@ struct MpvSurfaceH {
     ctx: MpvCtx,
 }
 impl XdgSurfaceHandler for MpvSurfaceH {
-    fn handle_get_toplevel(&mut self, slf: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
+    fn handle_get_toplevel(&mut self, receiver: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
         id.set_forward_to_server(false);
         id.set_handler(MpvToplevelH {
             ctx: self.ctx.clone(),
@@ -515,7 +509,7 @@ impl XdgSurfaceHandler for MpvSurfaceH {
         self.ctx.with_shell(|sh| {
             sh.configurator = Some(MpvConfigurator {
                 toplevel: id.clone(),
-                xdg_surface: slf.clone(),
+                xdg_surface: receiver.clone(),
             });
         });
         // Configure now if the window size is already known (mpv connected after
@@ -528,7 +522,7 @@ impl XdgSurfaceHandler for MpvSurfaceH {
 }
 
 /// mpv blocks waiting for a configure in reply to its state-change request (e.g.
-/// unset_maximized from VOCTRL_SET_UNFS_WINDOW_SIZE). We never honor the request
+/// `unset_maximized` from `VOCTRL_SET_UNFS_WINDOW_SIZE`). We never honor the request
 /// — the host owns geometry — but must answer it, or mpv stalls on the dropped
 /// message.
 fn reassert_mpv_state(ctx: &MpvCtx) {
@@ -552,5 +546,14 @@ impl XdgToplevelHandler for MpvToplevelH {
     }
     fn handle_unset_fullscreen(&mut self, _slf: &Rc<XdgToplevel>) {
         reassert_mpv_state(&self.ctx);
+    }
+}
+
+/// Clears the published mpv wake handle when the mpv state loop exits.
+struct WakeGuard(&'static WlRuntime);
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.0.proxy().mpv_wake.lock().take();
     }
 }

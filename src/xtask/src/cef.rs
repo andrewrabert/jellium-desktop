@@ -40,7 +40,7 @@ pub fn ensure(root: &Path) -> Result<PathBuf> {
     Ok(cef_dir)
 }
 
-pub fn discover(external: &Option<PathBuf>) -> Result<Cef> {
+pub fn discover(external: Option<&PathBuf>) -> Result<Cef> {
     let version = version::cef_package_version()?;
     let root = match external {
         Some(dir) => dir.clone(),

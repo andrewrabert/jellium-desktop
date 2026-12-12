@@ -20,7 +20,7 @@ pub fn git_info() -> (Option<String>, bool) {
     (hash, dirty)
 }
 
-pub fn read() -> Result<Version> {
+pub fn read() -> Version {
     let raw = env!("CARGO_PKG_VERSION").to_string();
     let full = match (raw.contains('-'), git_info()) {
         (true, (Some(hash), dirty)) => {
@@ -29,7 +29,7 @@ pub fn read() -> Result<Version> {
         }
         _ => raw,
     };
-    Ok(Version { full })
+    Version { full }
 }
 
 pub fn cef_package_version() -> Result<String> {

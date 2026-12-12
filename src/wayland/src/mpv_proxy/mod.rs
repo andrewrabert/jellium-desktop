@@ -1,6 +1,6 @@
 //! Wayland proxy between mpv and the compositor.
 //!
-//! mpv connects here instead of the real compositor (via WAYLAND_DISPLAY env).
+//! mpv connects here instead of the real compositor (via `WAYLAND_DISPLAY` env).
 //! Messages forward in both directions; selected requests are intercepted.
 //!
 //! We don't use `SimpleProxy` because it builds each per-client `State` using
@@ -222,24 +222,24 @@ struct FracScaleMgrH;
 impl WpFractionalScaleManagerV1Handler for FracScaleMgrH {
     fn handle_get_fractional_scale(
         &mut self,
-        slf: &Rc<WpFractionalScaleManagerV1>,
+        receiver: &Rc<WpFractionalScaleManagerV1>,
         id: &Rc<WpFractionalScaleV1>,
         surface: &Rc<WlSurface>,
     ) {
         id.set_handler(FracScaleH);
         log_send(
             "wp_fractional_scale_manager_v1.get_fractional_scale",
-            slf.try_send_get_fractional_scale(id, surface),
+            receiver.try_send_get_fractional_scale(id, surface),
         );
     }
 }
 
 struct FracScaleH;
 impl WpFractionalScaleV1Handler for FracScaleH {
-    fn handle_preferred_scale(&mut self, slf: &Rc<WpFractionalScaleV1>, scale: u32) {
+    fn handle_preferred_scale(&mut self, receiver: &Rc<WpFractionalScaleV1>, scale: u32) {
         log_send(
             "wp_fractional_scale_v1.preferred_scale",
-            slf.try_send_preferred_scale(scale),
+            receiver.try_send_preferred_scale(scale),
         );
     }
 }

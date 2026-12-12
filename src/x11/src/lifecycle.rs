@@ -25,7 +25,7 @@ use crate::x11_state::{
 const WM_CLASS_VALUE: &[u8] = b"net.nullsum.JelliumDesktop\0net.nullsum.JelliumDesktop\0";
 const APP_TITLE: &[u8] = b"Jellium Desktop";
 
-/// Advertise the app top-level's identity and, when the full XSync handshake can
+/// Advertise the app top-level's identity and, when the full `XSync` handshake can
 /// be established, the `_NET_WM_SYNC_REQUEST` protocol. Returns the created sync
 /// counter id, or 0 if sync could not be set up (then the protocol is NOT
 /// advertised — a WM must never wait on a counter we would never set).
@@ -76,7 +76,7 @@ fn set_toplevel_identity(conn: &RustConnection, win: u32, atoms: &Atoms) -> u32 
     sync_counter
 }
 
-/// Create the resize-sync XSync counter and set `_NET_WM_SYNC_REQUEST_COUNTER`
+/// Create the resize-sync `XSync` counter and set `_NET_WM_SYNC_REQUEST_COUNTER`
 /// on the top-level. Returns 0 on any failure so the caller withholds the
 /// protocol advertisement.
 fn setup_sync_counter(conn: &RustConnection, win: u32, atoms: &Atoms) -> u32 {
@@ -122,7 +122,7 @@ fn setup_sync_counter(conn: &RustConnection, win: u32, atoms: &Atoms) -> u32 {
     counter
 }
 
-/// Find a 32-bit TrueColor visual.
+/// Find a 32-bit `TrueColor` visual.
 fn find_argb_visual(screen: &Screen) -> Option<u32> {
     screen
         .allowed_depths
@@ -137,8 +137,7 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> u32 {
     conn.intern_atom(false, name)
         .ok()
         .and_then(|cookie| cookie.reply().ok())
-        .map(|r| r.atom)
-        .unwrap_or(0)
+        .map_or(0, |r| r.atom)
 }
 
 static BOOT_GEOMETRY: Mutex<Option<BootGeometry>> = Mutex::new(None);
@@ -176,6 +175,105 @@ fn intern_atoms(conn: &RustConnection) -> Atoms {
     }
 }
 
+/// The app's WM toplevel and the video-host child mpv embeds into.
+struct HostWindows {
+    toplevel: u32,
+    video_host: u32,
+    sync_counter: u32,
+}
+
+/// Creates both host windows at the boot geometry and maps them; the error
+/// names the step that failed.
+fn create_host_windows(
+    conn: &RustConnection,
+    screen: &Screen,
+    atoms: &Atoms,
+    boot: &BootGeometry,
+) -> Result<HostWindows, &'static str> {
+    let (boot_w, boot_h) = (boot.physical().w.max(1), boot.physical().h.max(1));
+    let (boot_x, boot_y) = boot.position().map_or((0, 0), |p| (p.x, p.y));
+
+    let Ok(toplevel) = conn.generate_id() else {
+        return Err("failed to allocate top-level window id");
+    };
+    let win_aux = CreateWindowAux::new()
+        .background_pixel(screen.black_pixel)
+        .event_mask(EventMask::EXPOSURE);
+    if conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            toplevel,
+            screen.root,
+            boot_x as i16,
+            boot_y as i16,
+            boot_w as u16,
+            boot_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &win_aux,
+        )
+        .is_err()
+    {
+        return Err("failed to create top-level window");
+    }
+    let sync_counter = set_toplevel_identity(conn, toplevel, atoms);
+    if boot.position().is_some() {
+        // User-specified hints make the WM honor the restored position
+        // instead of applying its own placement policy.
+        let mut hints = WmSizeHints::new();
+        hints.position = Some((WmSizeHintsSpecification::UserSpecified, boot_x, boot_y));
+        hints.size = Some((WmSizeHintsSpecification::UserSpecified, boot_w, boot_h));
+        let _ = hints.set_normal_hints(conn, toplevel);
+    }
+
+    let Ok(video_host) = conn.generate_id() else {
+        return Err("failed to allocate video-host window id");
+    };
+    let host_aux = CreateWindowAux::new().background_pixel(screen.black_pixel);
+    if conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            video_host,
+            toplevel,
+            0,
+            0,
+            boot_w as u16,
+            boot_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &host_aux,
+        )
+        .is_err()
+    {
+        return Err("failed to create video-host window");
+    }
+
+    if boot.maximized() {
+        // Pre-map EWMH: the WM reads the initial `_NET_WM_STATE` when it maps
+        // the window; client messages only apply to already-mapped windows.
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            toplevel,
+            atoms.net_wm_state,
+            u32::from(AtomEnum::ATOM),
+            &[
+                atoms.net_wm_state_maximized_vert,
+                atoms.net_wm_state_maximized_horz,
+            ],
+        );
+    }
+    let _ = conn.map_window(video_host);
+    let _ = conn.map_window(toplevel);
+    let _ = conn.flush();
+    Ok(HostWindows {
+        toplevel,
+        video_host,
+        sync_counter,
+    })
+}
+
 /// Create the app-owned WM toplevel and the video-host child mpv embeds into
 /// (`--wid`), at the boot geometry, and start the geometry thread. Runs
 /// before mpv init — while the proxy has `DISPLAY` repointed — so every
@@ -196,105 +294,39 @@ pub(crate) fn ensure_host_window() -> bool {
     // polls: the WM delivers `WM_DELETE` (empty-mask SendEvent) only to the
     // creating client, so that client must be the one watching for the close.
     let display = crate::mpv_proxy::real_display();
-    let (geo_conn, screen_num) = match RustConnection::connect(display.as_deref()) {
-        Ok((conn, screen_num)) => (std::sync::Arc::new(conn), screen_num as i32),
+    let (geo_conn, screen_index) = match RustConnection::connect(display.as_deref()) {
+        Ok((conn, screen_index)) => (std::sync::Arc::new(conn), screen_index),
         Err(e) => {
             eprintln!("[x11] failed to connect top-level/geometry connection: {e:?}");
             return false;
         }
     };
-    let Some(screen) = geo_conn.setup().roots.get(screen_num as usize) else {
+    let Ok(screen_num) = i32::try_from(screen_index) else {
+        eprintln!("[x11] screen index {screen_index} out of range");
+        return false;
+    };
+    let Some(screen) = geo_conn.setup().roots.get(screen_index) else {
         eprintln!("[x11] no screen at index {screen_num}");
         return false;
     };
     let root = screen.root;
-    let black_pixel = screen.black_pixel;
     let atoms = intern_atoms(&geo_conn);
     let net_wm_state = atoms.net_wm_state;
     let scale = crate::scale::query_display_scale();
 
     let (boot_w, boot_h) = (boot.physical().w.max(1), boot.physical().h.max(1));
     let (boot_x, boot_y) = boot.position().map_or((0, 0), |p| (p.x, p.y));
-    let maximized = boot.maximized();
-
-    let Ok(toplevel) = geo_conn.generate_id() else {
-        eprintln!("[x11] failed to allocate top-level window id");
-        return false;
+    let HostWindows {
+        toplevel,
+        video_host,
+        sync_counter,
+    } = match create_host_windows(&geo_conn, screen, &atoms, &boot) {
+        Ok(windows) => windows,
+        Err(e) => {
+            eprintln!("[x11] {e}");
+            return false;
+        }
     };
-    let win_aux = CreateWindowAux::new()
-        .background_pixel(black_pixel)
-        .event_mask(EventMask::EXPOSURE);
-    if geo_conn
-        .create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            toplevel,
-            root,
-            boot_x as i16,
-            boot_y as i16,
-            boot_w as u16,
-            boot_h as u16,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &win_aux,
-        )
-        .is_err()
-    {
-        eprintln!("[x11] failed to create top-level window");
-        return false;
-    }
-    let sync_counter = set_toplevel_identity(&geo_conn, toplevel, &atoms);
-    if boot.position().is_some() {
-        // User-specified hints make the WM honor the restored position
-        // instead of applying its own placement policy.
-        let mut hints = WmSizeHints::new();
-        hints.position = Some((WmSizeHintsSpecification::UserSpecified, boot_x, boot_y));
-        hints.size = Some((WmSizeHintsSpecification::UserSpecified, boot_w, boot_h));
-        let _ = hints.set_normal_hints(geo_conn.as_ref(), toplevel);
-    }
-
-    let Ok(video_host) = geo_conn.generate_id() else {
-        eprintln!("[x11] failed to allocate video-host window id");
-        return false;
-    };
-    let host_aux = CreateWindowAux::new().background_pixel(black_pixel);
-    if geo_conn
-        .create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            video_host,
-            toplevel,
-            0,
-            0,
-            boot_w as u16,
-            boot_h as u16,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &host_aux,
-        )
-        .is_err()
-    {
-        eprintln!("[x11] failed to create video-host window");
-        return false;
-    }
-
-    if maximized {
-        // Pre-map EWMH: the WM reads the initial `_NET_WM_STATE` when it maps
-        // the window; client messages only apply to already-mapped windows.
-        let _ = geo_conn.change_property32(
-            PropMode::REPLACE,
-            toplevel,
-            atoms.net_wm_state,
-            u32::from(AtomEnum::ATOM),
-            &[
-                atoms.net_wm_state_maximized_vert,
-                atoms.net_wm_state_maximized_horz,
-            ],
-        );
-    }
-    let _ = geo_conn.map_window(video_host);
-    let _ = geo_conn.map_window(toplevel);
-    let _ = geo_conn.flush();
 
     let (parent_x, parent_y, pw, ph) = query_parent_geometry_x11rb(&geo_conn, toplevel, root)
         .unwrap_or((boot_x, boot_y, boot_w, boot_h));
@@ -350,7 +382,10 @@ pub(crate) fn cm_atom_name(screen_num: i32) -> String {
 
 fn compositor_present(conn: &RustConnection, screen_num: i32) -> bool {
     let atom = intern_atom(conn, cm_atom_name(screen_num).as_bytes());
-    match conn.get_selection_owner(atom).map(|c| c.reply()) {
+    match conn
+        .get_selection_owner(atom)
+        .map(x11rb::cookie::Cookie::reply)
+    {
         Ok(Ok(reply)) => reply.owner != x11rb::NONE,
         _ => true,
     }
@@ -368,10 +403,10 @@ pub(crate) fn query_parent_geometry_x11rb(
         .reply()
         .ok()?;
     Some((
-        trans.dst_x as i32,
-        trans.dst_y as i32,
-        geo.width as i32,
-        geo.height as i32,
+        i32::from(trans.dst_x),
+        i32::from(trans.dst_y),
+        i32::from(geo.width),
+        i32::from(geo.height),
     ))
 }
 
@@ -379,6 +414,13 @@ pub(crate) fn query_parent_geometry_x11rb(
 /// visual, completes the state seeded by [`ensure_host_window`], and starts
 /// the input thread. mpv is already up and embedded in the video host by the time this
 /// runs.
+///
+/// # Errors
+///
+/// Returns a backend error when the host window is missing, a connection,
+/// the screen, the ARGB visual, a required extension or the colormap cannot
+/// be obtained, the services are already initialized, or the menu fails to
+/// start.
 pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
     crate::mpv_proxy::restore_real_display();
@@ -398,7 +440,13 @@ pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
         )
     })?;
     let root = screen.root;
-    if !compositor_present(&x11rb_conn, screen_num as i32) {
+    let screen_number = i32::try_from(screen_num).map_err(|_| {
+        Error::backend(
+            "X11 screen selection",
+            format!("screen {screen_num} out of range"),
+        )
+    })?;
+    if !compositor_present(&x11rb_conn, screen_number) {
         tracing::error!(target: "Platform", "{COMPOSITOR_NOT_DETECTED_MSG}");
     }
     let argb_depth = 32;
@@ -444,6 +492,12 @@ pub fn init() -> Result<(), jfn_platform_abi::PlatformInitError> {
     Ok(())
 }
 
+/// Stops the content actors, the D-Bus connection, the geometry and input
+/// threads and the mpv proxy, and frees the colormap.
+///
+/// # Errors
+///
+/// Returns the first worker that panicked while being joined.
 pub async fn cleanup() -> Result<(), jfn_platform_abi::DetachError> {
     use jfn_platform_abi::DetachError;
     if let Some(selections) = crate::selection::selections() {
@@ -487,6 +541,7 @@ pub async fn cleanup() -> Result<(), jfn_platform_abi::DetachError> {
 ///
 /// Runs before `init()`, so it opens its own connection — the mpv proxy may
 /// have `DISPLAY` repointed by then.
+#[must_use]
 pub fn screen_bounds() -> Option<jfn_platform_abi::geometry::Bounds> {
     let display = crate::mpv_proxy::real_display();
     let (conn, screen_num) = RustConnection::connect(display.as_deref()).ok()?;

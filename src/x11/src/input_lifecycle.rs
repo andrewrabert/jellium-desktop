@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 static G: Mutex<Option<Handle>> = Mutex::new(None);
 
 pub fn start(parent: u32) {
-    let screen_num = crate::x11_state::host().map(|h| h.screen_num).unwrap_or(0);
+    let screen_num = crate::x11_state::host().map_or(0, |h| h.screen_num);
     if let Some(handle) = start_thread(screen_num, parent) {
         *G.lock() = Some(handle);
     }
@@ -20,7 +20,7 @@ pub fn start(parent: u32) {
 /// An error is the panic of an input thread.
 pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
-    let joined = g.as_mut().map_or(Ok(()), |h| h.join());
+    let joined = g.as_mut().map_or(Ok(()), super::input::Handle::join);
     *g = None;
     joined
 }

@@ -142,7 +142,7 @@ mod tests {
         );
     }
 
-    /// Any event that changes the order must end in exactly one CommitParent,
+    /// Any event that changes the order must end in exactly one `CommitParent`,
     /// else the new z-order never applies (parent-double-buffered placement).
     #[test]
     fn every_order_change_ends_in_single_commit_parent() {

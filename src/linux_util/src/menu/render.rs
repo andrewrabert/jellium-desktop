@@ -82,14 +82,15 @@ impl Layout {
         if self.selectable.is_empty() {
             return -1;
         }
-        let pos = self.selectable.iter().position(|&i| i as i32 == active);
+        let active = usize::try_from(active).ok();
+        let pos = self.selectable.iter().position(|&i| Some(i) == active);
         let next = match pos {
             Some(p) if forward => (p + 1) % self.selectable.len(),
             Some(p) => (p + self.selectable.len() - 1) % self.selectable.len(),
             None if forward => 0,
             None => self.selectable.len() - 1,
         };
-        self.selectable[next] as i32
+        i32::try_from(self.selectable[next]).unwrap_or(-1)
     }
 }
 
@@ -116,7 +117,7 @@ impl Fonts {
         }
     }
 
-    fn shape(&mut self, text: &str, font_px: f32) -> Buffer {
+    fn shape(text: &str, font_px: f32) -> Buffer {
         with_font_system(|system| {
             let mut buf = Buffer::new(system, Metrics::new(font_px, font_px * 1.3));
             buf.set_size(None, None);
@@ -131,8 +132,8 @@ impl Fonts {
         })
     }
 
-    fn text_width(&mut self, text: &str, font_px: f32) -> f32 {
-        self.shape(text, font_px)
+    fn text_width(text: &str, font_px: f32) -> f32 {
+        Self::shape(text, font_px)
             .layout_runs()
             .map(|r| r.line_w)
             .fold(0.0_f32, f32::max)
@@ -145,11 +146,7 @@ impl Default for Fonts {
     }
 }
 
-pub fn layout(
-    fonts: &mut Fonts,
-    items: &[MenuItem],
-    scale: Scale,
-) -> Result<Layout, Unrepresentable> {
+pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentable> {
     let s = scale.as_f32();
     let font_px = FONT_PX * s;
     let row_h = scale.to_physical(ROW_H)?;
@@ -160,7 +157,7 @@ pub fn layout(
     let mut max_text = MIN_W * s - text_w_budget;
     for it in items {
         if !it.separator {
-            max_text = max_text.max(fonts.text_width(&it.label, font_px));
+            max_text = max_text.max(Fonts::text_width(&it.label, font_px));
         }
     }
     let width = (max_text + text_w_budget).ceil() as i32;
@@ -240,7 +237,7 @@ pub fn paint(
             continue;
         }
 
-        if row.item as i32 == active
+        if usize::try_from(active).is_ok_and(|active| active == row.item)
             && let Some(rect) = Rect::from_xywh(1.0, row.y as f32, w - 2.0, row.h as f32)
         {
             let mut p = Paint::default();
@@ -265,9 +262,10 @@ fn draw_text(
     oy: f32,
     color: Color,
 ) {
-    let buf = fonts.shape(text, font_px);
-    let pw = pm.width() as i32;
-    let ph = pm.height() as i32;
+    let buf = Fonts::shape(text, font_px);
+    let (Ok(pw), Ok(ph)) = (i32::try_from(pm.width()), i32::try_from(pm.height())) else {
+        return;
+    };
     let pixels = pm.pixels_mut();
     let runs: Vec<_> = buf.layout_runs().collect();
     for run in runs {
@@ -282,19 +280,15 @@ fn draw_text(
             if img.data.is_empty() {
                 continue;
             }
+            let (Ok(glyph_w), Ok(glyph_h)) = (
+                i32::try_from(img.placement.width),
+                i32::try_from(img.placement.height),
+            ) else {
+                continue;
+            };
             let gx = phys.x + img.placement.left;
             let gy = phys.y - img.placement.top;
-            blend_coverage(
-                pixels,
-                pw,
-                ph,
-                &img.data,
-                img.placement.width as i32,
-                img.placement.height as i32,
-                gx,
-                gy,
-                color,
-            );
+            blend_coverage(pixels, pw, ph, &img.data, glyph_w, glyph_h, gx, gy, color);
         }
     }
 }
@@ -311,7 +305,11 @@ fn blend_coverage(
     oy: i32,
     color: Color,
 ) {
-    let (cr, cg, cb) = (color.r() as u32, color.g() as u32, color.b() as u32);
+    let (cr, cg, cb) = (
+        u32::from(color.r()),
+        u32::from(color.g()),
+        u32::from(color.b()),
+    );
     for row in 0..ch {
         let py = oy + row;
         if py < 0 || py >= ph {
@@ -322,17 +320,17 @@ fn blend_coverage(
             if px < 0 || px >= pw {
                 continue;
             }
-            let a = coverage[(row * cw + col) as usize] as u32;
+            let a = u32::from(coverage[(row * cw + col) as usize]);
             if a == 0 {
                 continue;
             }
             let idx = (py * pw + px) as usize;
             let dst = pixels[idx];
             let inv = 255 - a;
-            let nr = (cr * a + dst.red() as u32 * inv) / 255;
-            let ng = (cg * a + dst.green() as u32 * inv) / 255;
-            let nb = (cb * a + dst.blue() as u32 * inv) / 255;
-            let na = a + dst.alpha() as u32 * inv / 255;
+            let nr = (cr * a + u32::from(dst.red()) * inv) / 255;
+            let ng = (cg * a + u32::from(dst.green()) * inv) / 255;
+            let nb = (cb * a + u32::from(dst.blue()) * inv) / 255;
+            let na = a + u32::from(dst.alpha()) * inv / 255;
             if let Some(p) =
                 tiny_skia::PremultipliedColorU8::from_rgba(nr as u8, ng as u8, nb as u8, na as u8)
             {
@@ -342,23 +340,30 @@ fn blend_coverage(
     }
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+fn rounded_rect(
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Option<tiny_skia::Path> {
+    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let (right, bottom) = (left + width, top + height);
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.move_to(left + radius, top);
+    pb.line_to(right - radius, top);
+    pb.quad_to(right, top, right, top + radius);
+    pb.line_to(right, bottom - radius);
+    pb.quad_to(right, bottom, right - radius, bottom);
+    pb.line_to(left + radius, bottom);
+    pb.quad_to(left, bottom, left, bottom - radius);
+    pb.line_to(left, top + radius);
+    pb.quad_to(left, top, left + radius, top);
     pb.close();
     pb.finish()
 }
 
-/// Writes premultiplied BGRA (wl_shm ARGB8888 little-endian, X11 ARGB32), and
+/// Writes premultiplied BGRA (`wl_shm` ARGB8888 little-endian, X11 ARGB32), and
 /// copies `min(dst.len(), pm.width() * pm.height() * 4)` bytes.
 pub fn blit_bgra(pm: &Pixmap, dst: &mut [u8]) {
     let (out, _) = dst.as_chunks_mut::<4>();

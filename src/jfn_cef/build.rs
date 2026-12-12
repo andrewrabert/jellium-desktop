@@ -53,13 +53,12 @@ fn git_info(repo_root: &std::path::Path) -> (String, bool) {
     let hash = repo
         .head_id()
         .ok()
-        .map(|id| id.to_hex_with_len(7).to_string())
-        .unwrap_or_default();
+        .map_or_default(|id| id.to_hex_with_len(7).to_string());
     let dirty = repo.is_dirty().unwrap_or(false);
     (hash, dirty)
 }
 
-/// Re-run when HEAD moves. git_dir holds HEAD; common_dir holds refs/packed-refs
+/// Re-run when HEAD moves. `git_dir` holds HEAD; `common_dir` holds refs/packed-refs
 /// (they differ under a linked worktree).
 fn track_git_refs(repo_root: &std::path::Path) {
     let Ok(repo) = gix::discover(repo_root) else {

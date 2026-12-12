@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use crate::platform_ops::{MenuDelivery, MenuItem, MenuRequest, MenuSelection};
 
-use super::{Inner, PopupAt, PopupState};
+use super::{Inner, PopupAt, PopupPhase, PopupState};
 
 fn options_as_items(options: &[String]) -> Vec<MenuItem> {
     options
         .iter()
-        .enumerate()
-        .map(|(i, label)| MenuItem {
-            id: i as i32,
+        .zip(0..)
+        .map(|(label, id)| MenuItem {
+            id,
             label: label.clone(),
             enabled: true,
             separator: false,
@@ -33,14 +33,11 @@ impl Inner {
             .menu_delivery(jfn_platform_abi::MenuKind::Dropdown)
     }
     fn reset_popup_state(p: &mut PopupState) {
-        p.size_received = false;
-        p.options_received = false;
         p.options.clear();
         p.selected_idx = -1;
         p.selectable.clear();
         p.rect = None;
         p.anchor = None;
-        p.requested = false;
     }
 
     fn popup_at(&self, x: i32, y: i32) -> Result<PopupAt, WindowStateError> {
@@ -69,7 +66,14 @@ impl Inner {
     pub(crate) fn on_popup_show(&self, show: bool) {
         {
             let mut p = self.popup.lock();
-            p.visible = show;
+            p.phase = if show {
+                PopupPhase::Gathering {
+                    size: false,
+                    options: false,
+                }
+            } else {
+                PopupPhase::Hidden
+            };
             Self::reset_popup_state(&mut p);
         }
         if !show {
@@ -79,8 +83,8 @@ impl Inner {
         self.send_process_message_named("getPopupOptions");
     }
 
-    pub(crate) fn on_popup_size(self: &Arc<Self>, x: i32, y: i32, w: i32, h: i32) {
-        let at = match self.popup_at(x, y) {
+    pub(crate) fn on_popup_size(self: &Arc<Self>, left: i32, top: i32, width: i32, height: i32) {
+        let at = match self.popup_at(left, top) {
             Ok(at) => Some(at),
             Err(e) => {
                 Self::report_popup_at(&e);
@@ -89,13 +93,15 @@ impl Inner {
         };
         {
             let mut p = self.popup.lock();
-            if p.requested {
+            if p.phase == PopupPhase::Requested {
                 return;
             }
             p.rect = at;
-            p.w = w;
-            p.h = h;
-            p.size_received = true;
+            p.w = width;
+            p.h = height;
+            if let PopupPhase::Gathering { size, .. } = &mut p.phase {
+                *size = true;
+            }
         }
         if let Err(e) = self.try_show_popup() {
             Self::report_menu_open(e);
@@ -123,7 +129,9 @@ impl Inner {
                 Some(Ok(at)) => p.anchor = Some(at),
                 None => {}
             }
-            p.options_received = true;
+            if let PopupPhase::Gathering { options, .. } = &mut p.phase {
+                *options = true;
+            }
         }
         if let Err(e) = self.try_show_popup() {
             Self::report_menu_open(e);
@@ -143,12 +151,14 @@ impl Inner {
     fn try_show_popup(self: &Arc<Self>) -> Result<(), MenuOpenError> {
         let (at, w, h, opts, selected, selectable) = {
             let mut p = self.popup.lock();
-            if !p.visible || !p.size_received || !p.options_received {
+            let gathered = PopupPhase::Gathering {
+                size: true,
+                options: true,
+            };
+            if p.phase != gathered {
                 return Ok(());
             }
-            p.size_received = false;
-            p.options_received = false;
-            p.requested = true;
+            p.phase = PopupPhase::Requested;
             let rect = p.rect.take();
             let Some(at) = p.anchor.take().or(rect) else {
                 return Ok(());
@@ -196,7 +206,7 @@ impl Inner {
                 }
             }
             (MenuDelivery::Composited, PopupAt::View(x, y)) => {
-                self.surface().popup_show(x, y, w, h)
+                self.surface().popup_show(x, y, w, h);
             }
             _ => {}
         }
@@ -220,9 +230,9 @@ impl Inner {
     pub(crate) fn on_deactivated(&self) {
         let was_visible = {
             let mut p = self.popup.lock();
-            let was = p.visible;
+            let was = p.phase != PopupPhase::Hidden;
             if was {
-                p.visible = false;
+                p.phase = PopupPhase::Hidden;
                 Self::reset_popup_state(&mut p);
             }
             was
@@ -256,7 +266,7 @@ impl Inner {
     fn dispatch_popup_selection(&self, idx: i32, current: i32, selectable: &[i32]) {
         // Blink already closed the popup: a replayed Escape or arrow would land
         // on the page instead.
-        if !self.popup.lock().visible {
+        if self.popup.lock().phase == PopupPhase::Hidden {
             return;
         }
         let Some(host) = self.host() else {
@@ -288,14 +298,19 @@ impl Inner {
         // Arrow stepping is in selectable-option space (Blink skips disabled
         // rows), so map both the popup's current highlight and the target into
         // that space and step by the difference.
-        let pos = |opt: i32| selectable.iter().position(|&v| v == opt);
-        let from = pos(current).unwrap_or(0) as i32;
+        let pos = |opt: i32| {
+            selectable
+                .iter()
+                .position(|&v| v == opt)
+                .and_then(|p| i32::try_from(p).ok())
+        };
+        let from = pos(current).unwrap_or(0);
         let Some(to) = pos(idx) else {
             // Target isn't selectable (shouldn't happen) — just cancel cleanly.
             send_key(VK_ESCAPE);
             return;
         };
-        let delta = to as i32 - from;
+        let delta = to - from;
         let step = if delta >= 0 { VK_DOWN } else { VK_UP };
         for _ in 0..delta.abs() {
             send_key(step);

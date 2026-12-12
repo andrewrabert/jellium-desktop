@@ -242,12 +242,11 @@ impl WindowState {
             let st = self.inner.read();
             st.extent.map(|e| e.scale).or(st.scale)
         };
-        match stated {
-            Some(scale) => scale.scale(),
-            None => {
-                let mut st = self.inner.write();
-                crate::scale::unstated(&mut st.unstated).scale()
-            }
+        if let Some(scale) = stated {
+            scale.scale()
+        } else {
+            let mut st = self.inner.write();
+            crate::scale::unstated(&mut st.unstated).scale()
         }
     }
 

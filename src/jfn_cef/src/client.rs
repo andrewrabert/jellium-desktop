@@ -1,5 +1,5 @@
 //! Browser state: the browser handle the web overlay drives, its size, menu
-//! session and popup, and the CEF calls on TID_UI that act on them.
+//! session and popup, and the CEF calls on `TID_UI` that act on them.
 //!
 //! `Inner` lives in an `Arc`, so posted CEF tasks keep it alive past the
 //! overlay's own drop.
@@ -186,7 +186,7 @@ pub(crate) struct Inner {
     /// of `owner_disconnected`.
     _owner_connected: UnboundedReceiver<Infallible>,
     owner_disconnected: UnboundedSender<Infallible>,
-    /// Which navigation this browser's pixels belong to. Written on TID_UI and
+    /// Which navigation this browser's pixels belong to. Written on `TID_UI` and
     /// read on every paint.
     painting: Mutex<Painting>,
 
@@ -251,17 +251,27 @@ struct PopupState {
     rect: Option<PopupAt>,
     w: i32,
     h: i32,
-    visible: bool,
+    phase: PopupPhase,
     options: Vec<String>,
     selected_idx: i32,
     // Option indices an arrow key can land on (disabled/optgroup-disabled
     // excluded). Used to drive CEF's own popup to the chosen row.
     selectable: Vec<i32>,
     anchor: Option<PopupAt>,
-    requested: bool,
     menu: Option<jfn_platform_abi::MenuHandle>,
-    size_received: bool,
-    options_received: bool,
+}
+
+/// Where CEF's `<select>` popup is in one show.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PopupPhase {
+    #[default]
+    Hidden,
+    /// Shown by CEF; the menu opens once both its size and its options have
+    /// arrived.
+    Gathering { size: bool, options: bool },
+    /// The menu was opened; size reports are ignored until CEF shows the popup
+    /// again.
+    Requested,
 }
 
 // SAFETY: `Inner` is not auto-Send/Sync only because of the CEF ref-counted
@@ -332,7 +342,7 @@ impl Inner {
     }
 
     pub(crate) fn set_name(&self, name: &str) {
-        *self.name.lock() = name.to_owned();
+        name.clone_into(&mut self.name.lock());
     }
 
     fn name_str(&self) -> String {
@@ -446,8 +456,10 @@ impl jfn_platform_abi::FrameSource for Inner {
             return;
         }
         self.invalidate_view();
-        let external_bf = jfn_platform_abi::try_lease()
-            .is_some_and(|p| p.cef_host().is_some_and(|h| h.external_begin_frame()));
+        let external_bf = jfn_platform_abi::try_lease().is_some_and(|p| {
+            p.cef_host()
+                .is_some_and(jfn_platform_abi::CefHost::external_begin_frame)
+        });
         if external_bf {
             self.send_external_begin_frame();
         }
@@ -456,9 +468,12 @@ impl jfn_platform_abi::FrameSource for Inner {
 
 pub(crate) fn now_ns() -> i64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    Instant::now()
-        .duration_since(*ORIGIN.get_or_init(Instant::now))
-        .as_nanos() as i64
+    i64::try_from(
+        Instant::now()
+            .duration_since(*ORIGIN.get_or_init(Instant::now))
+            .as_nanos(),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

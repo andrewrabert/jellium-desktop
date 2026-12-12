@@ -1,6 +1,6 @@
 //! Native-shim injection. jellyfin-web is the process's one browser; its
 //! JS function list + script list ship to the renderer via the `extra_info`
-//! DictionaryValue, together with the cached Jellyfin device-profile JSON.
+//! `DictionaryValue`, together with the cached Jellyfin device-profile JSON.
 //!
 //! Built fresh per-browser-create on the C++ thread that calls
 //! `CefBrowserHost::CreateBrowser`. CEF copies the dictionary into the
@@ -230,17 +230,17 @@ pub(crate) struct ExtraInfo {
 }
 
 impl ExtraInfo {
-    pub(crate) fn from_dictionary(dict: DictionaryValue) -> Self {
+    pub(crate) fn from_dictionary(dict: &DictionaryValue) -> Self {
         Self {
-            functions: read_native_functions(&dict),
-            scripts: read_injected_scripts(&dict),
-            device_profile_json: read_string(&dict, DEVICE_PROFILE_JSON_KEY),
-            shared_textures_enabled: read_bool(&dict, SHARED_TEXTURES_ENABLED_KEY),
-            window_decorations: read_string(&dict, WINDOW_DECORATIONS_KEY)
+            functions: read_native_functions(dict),
+            scripts: read_injected_scripts(dict),
+            device_profile_json: read_string(dict, DEVICE_PROFILE_JSON_KEY),
+            shared_textures_enabled: read_bool(dict, SHARED_TEXTURES_ENABLED_KEY),
+            window_decorations: read_string(dict, WINDOW_DECORATIONS_KEY)
                 .as_deref()
                 .and_then(WindowDecorations::parse),
             window_decoration_options: read_typed_list(
-                &dict,
+                dict,
                 WINDOW_DECORATION_OPTIONS_KEY,
                 WindowDecorations::parse,
             ),
@@ -253,7 +253,7 @@ impl ExtraInfo {
         write_injected_scripts(&dict, &self.scripts)?;
         dict.set_bool(
             Some(&CefString::from(SHARED_TEXTURES_ENABLED_KEY)),
-            if self.shared_textures_enabled { 1 } else { 0 },
+            i32::from(self.shared_textures_enabled),
         );
         write_string_list(
             &dict,
@@ -370,7 +370,7 @@ pub unsafe fn jfn_cef_set_device_profile_json(json_utf8: *const c_char, len: usi
     if json_utf8.is_null() || len == 0 {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(json_utf8 as *const u8, len) };
+    let slice = unsafe { std::slice::from_raw_parts(json_utf8.cast::<u8>(), len) };
     let s = match std::str::from_utf8(slice) {
         Ok(s) => s.to_string(),
         Err(_) => return,

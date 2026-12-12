@@ -1,12 +1,12 @@
-//! Windows SystemMediaTransportControls (SMTC) sink. The shared
+//! Windows `SystemMediaTransportControls` (SMTC) sink. The shared
 //! [`jfn_playback::sink_core`] harness owns the event queue and consumer
 //! thread (MTA-initialised); this crate supplies a [`WindowsSink`] whose
-//! `deliver` drives SMTC. ButtonPressed / PlaybackPositionChangeRequested
+//! `deliver` drives SMTC. `ButtonPressed` / `PlaybackPositionChangeRequested`
 //! callbacks dispatch via [`sink_core::execute`] / [`sink_core::seek_to_ms`].
 //!
 //! Public entry points:
 //!   * `jfn_windows_sink_start_for(hwnd)` — start the sink (SMTC binds to the
-//!     app's top-level window via GetForWindow).
+//!     app's top-level window via `GetForWindow`).
 //!   * `jfn_windows_sink_stop()` — stop the sink and block until its
 //!     consumer thread has actually exited.
 

@@ -39,7 +39,10 @@ pub fn alloc_surface(
 /// destroy the window. Order: (1) remove from the registry (invalidates the
 /// public id), (2) stop+join the actor (frees content resources), (3) enqueue
 /// structure teardown on the geometry owner.
-/// An error is the content actor's panic.
+///
+/// # Errors
+///
+/// Returns the content actor's panic.
 pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> {
     let record = registry().lock().remove(id);
     let joined = record.map_or(Ok(()), |record| {
@@ -53,7 +56,11 @@ pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> 
 /// surface has no commit stream for it: it is gone, externally presented, the
 /// process is shutting down, an accelerated frame is at a size the resize gate
 /// rejects, or a software frame's pixels do not cover its size.
-pub fn present<'a>(id: SurfaceId, frame: PaintFrame<'a>) -> Result<Presented, PaintFrame<'a>> {
+///
+/// # Errors
+///
+/// Returns `frame` unpresented in each of the cases above.
+pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintFrame<'_>> {
     if jfn_shutting_down() {
         return Err(frame);
     }
@@ -124,8 +131,9 @@ pub fn surface_set_top_inset(id: SurfaceId, top_physical: c_int) {
 /// created its window.
 ///
 /// The first call marks the surface external: the geometry thread then gives it
-/// an empty XShape input region, issues no `GrabButton` on it, and its actor
+/// an empty `XShape` input region, issues no `GrabButton` on it, and its actor
 /// drops every present.
+#[must_use]
 pub fn window_target(id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
     let (first, window) = {
         let mut g = registry().lock();
@@ -175,6 +183,11 @@ pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit
 }
 
 /// Stack `ordered[0..]` above the app top-level, bottom to top.
+///
+/// # Errors
+///
+/// Returns a [`jfn_platform_abi::StackError`] when the geometry thread is not
+/// running.
 pub fn apply_stack(ordered: &[SurfaceId]) -> Result<(), jfn_platform_abi::StackError> {
     enqueue(GeometryCommand::SetOrder {
         ids: ordered.to_vec(),

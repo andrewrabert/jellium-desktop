@@ -386,8 +386,16 @@ mod presentation {
                     cur.or(floating)
                 }
             };
-        let w = pick(pending.0, cur.map(|s| s.w()), floating.map(|s| s.w()))?;
-        let h = pick(pending.1, cur.map(|s| s.h()), floating.map(|s| s.h()))?;
+        let w = pick(
+            pending.0,
+            cur.map(super::super::window_state::WindowSize::w),
+            floating.map(super::super::window_state::WindowSize::w),
+        )?;
+        let h = pick(
+            pending.1,
+            cur.map(super::super::window_state::WindowSize::h),
+            floating.map(super::super::window_state::WindowSize::h),
+        )?;
         WindowSize::new(w, h)
     }
 }
@@ -582,7 +590,7 @@ fn apply_command(state: &mut RootState, cmd: WindowCommand) {
             if let Some(seat) = &state.seat {
                 match xdg_toplevel::ResizeEdge::try_from(edge) {
                     Ok(e) => state.window.resize(seat, serial, e),
-                    Err(_) => {
+                    Err(()) => {
                         tracing::warn!(target: "Main", "interactive resize dropped: bad edge {edge}");
                     }
                 }
@@ -722,26 +730,23 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     let backend =
         unsafe { wayland_backend::client::Backend::from_foreign_display(display.as_ptr().cast()) };
     let conn = Connection::from_backend(backend);
-    let (globals, queue) = match registry_queue_init::<RootState>(&conn) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: {}", InitError::from(e));
-            return;
-        }
+    let Ok((globals, queue)) = registry_queue_init::<RootState>(&conn)
+        .map_err(InitError::from)
+        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
+    else {
+        return;
     };
     let qh = queue.handle();
 
-    let Required {
+    let Ok(Required {
         compositor,
         shm,
         xdg_shell,
         viewporter,
-    } = match bind_required(&globals, &qh) {
-        Ok(bound) => bound,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: {e}");
-            return;
-        }
+    }) = bind_required(&globals, &qh)
+        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
+    else {
+        return;
     };
     let decoration_request = rt.root().decoration_request();
     let window = xdg_shell.create_window(
@@ -759,8 +764,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     window.set_app_id(APP_ID);
 
     let boot = rt.root().boot_geometry();
-    let (boot_w, boot_h, boot_max) = (boot.w, boot.h, boot.maximized);
-    if boot_max {
+    if boot.maximized {
         window.set_maximized();
     }
 
@@ -782,7 +786,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
 
     window
         .xdg_surface()
-        .set_window_geometry(0, 0, boot_w, boot_h);
+        .set_window_geometry(0, 0, boot.w, boot.h);
     // A commit with no buffer, to elicit the first `xdg_surface.configure`. It
     // must not wait for a scale: some compositors send `preferred_scale` only
     // in response to a commit.
@@ -794,6 +798,8 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     let _ = rt.root().window.set(window.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut floating = FloatingRestore::EMPTY;
+    floating.record(crate::window_state::WindowMode::Floating, boot.w, boot.h);
 
     let state = RootState {
         rt,
@@ -816,11 +822,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
         pending_h: None,
         mode: crate::window_state::WindowMode::Floating,
         suspended: false,
-        floating: {
-            let mut f = FloatingRestore::EMPTY;
-            f.record(crate::window_state::WindowMode::Floating, boot_w, boot_h);
-            f
-        },
+        floating,
         pending_configure: None,
         present: None,
         pre_fs_maximized: false,
@@ -1200,7 +1202,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for RootState {
         state: &mut Self,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1245,7 +1247,7 @@ impl Dispatch<OrgKdeKwinServerDecorationPaletteManager, ()> for RootState {
         _: &mut Self,
         _: &OrgKdeKwinServerDecorationPaletteManager,
         _: <OrgKdeKwinServerDecorationPaletteManager as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1258,7 +1260,7 @@ impl Dispatch<OrgKdeKwinServerDecorationPalette, ()> for RootState {
         _: &mut Self,
         _: &OrgKdeKwinServerDecorationPalette,
         _: <OrgKdeKwinServerDecorationPalette as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {

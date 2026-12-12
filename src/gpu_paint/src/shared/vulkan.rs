@@ -95,8 +95,10 @@ impl Importer {
     pub(crate) fn new() -> Self {
         Self
     }
+}
 
-    pub(crate) fn import(
+impl super::Import for Importer {
+    fn import(
         &mut self,
         device: &wgpu::Device,
         frame: &SharedTexture,
@@ -175,14 +177,12 @@ fn required_extensions_present(instance: &ash::Instance, phys: vk::PhysicalDevic
 }
 
 fn required_extensions_enabled(device: &wgpu::Device) -> bool {
-    unsafe { device.as_hal::<vulkan::Api>() }
-        .map(|d| {
-            let enabled = d.enabled_device_extensions();
-            REQUIRED_EXTENSIONS
-                .iter()
-                .all(|want| enabled.contains(want))
-        })
-        .unwrap_or(false)
+    unsafe { device.as_hal::<vulkan::Api>() }.is_some_and(|d| {
+        let enabled = d.enabled_device_extensions();
+        REQUIRED_EXTENSIONS
+            .iter()
+            .all(|want| enabled.contains(want))
+    })
 }
 
 fn vk_format(format: DmabufFormat) -> vk::Format {
@@ -266,7 +266,10 @@ unsafe fn import(
     device: &wgpu::Device,
     frame: &SharedTexture,
 ) -> Result<(wgpu::Texture, u64), ImportFailed> {
-    let coded = (frame.coded().w.max(0) as u32, frame.coded().h.max(0) as u32);
+    let coded = (
+        u32::try_from(frame.coded().w).unwrap_or(0),
+        u32::try_from(frame.coded().h).unwrap_or(0),
+    );
     if frame.planes().is_empty() {
         return Err(ImportFailed("no planes"));
     }
@@ -349,7 +352,10 @@ unsafe fn import_hal_texture(
     hal_device: &vulkan::Device,
     frame: &SharedTexture,
 ) -> Result<(vulkan::Texture, vk::Image), ImportFailed> {
-    let coded = (frame.coded().w.max(0) as u32, frame.coded().h.max(0) as u32);
+    let coded = (
+        u32::try_from(frame.coded().w).unwrap_or(0),
+        u32::try_from(frame.coded().h).unwrap_or(0),
+    );
     let plane = &frame.planes()[0];
     let ash_device = hal_device.raw_device();
     let instance = hal_device.shared_instance().raw_instance();
@@ -365,7 +371,7 @@ unsafe fn import_hal_texture(
         .map(|p| vk::SubresourceLayout {
             offset: p.offset,
             size: 0,
-            row_pitch: p.stride as u64,
+            row_pitch: u64::from(p.stride),
             array_pitch: 0,
             depth_pitch: 0,
         })

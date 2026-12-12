@@ -39,20 +39,22 @@ impl Default for Connect {
 }
 
 impl Connect {
+    #[must_use]
     pub fn new() -> Connect {
         Connect {
             spinner_started: Instant::now(),
         }
     }
 
+    #[must_use]
     pub fn view<'a>(
         &'a self,
         screen: &'a Screen,
     ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
         let body: Element<'a, Message, Theme, iced_wgpu::Renderer> = match screen {
-            Screen::Failed => self.failure_view(),
+            Screen::Failed => Self::failure_view(),
             Screen::Working { .. } | Screen::Retiring { .. } => self.spinner_view(screen),
-            Screen::Form { url } => self.form_view(url),
+            Screen::Form { url } => Self::form_view(url),
             Screen::Gone => iced_widget::space::horizontal().boxed(),
         };
         container(body)
@@ -65,7 +67,7 @@ impl Connect {
             .boxed()
     }
 
-    fn form_view<'a>(&'a self, url: &'a str) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+    fn form_view(url: &str) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let submit = (!url.trim().is_empty()).then_some(Message::Submit);
         column![
             image(crate::shell::logo::handle())
@@ -105,7 +107,7 @@ impl Connect {
         .boxed()
     }
 
-    fn failure_view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+    fn failure_view() -> Element<'static, Message, Theme, iced_wgpu::Renderer> {
         column![
             text(strings().connection_failure).size(24),
             container(text(strings().unable_to_connect).center())
@@ -128,6 +130,7 @@ impl Connect {
     }
 
     /// The spinner's next frame, when a refresh interval is available.
+    #[must_use]
     pub fn deadline(&self, screen: &Screen) -> Deadline {
         let spinning = matches!(screen, Screen::Working { .. } | Screen::Retiring { .. });
         match (spinning, jfn_gpu_paint::refresh_interval()) {
@@ -138,6 +141,7 @@ impl Connect {
 
     /// The URL field, for the caller to focus after every widget-tree rebuild.
     /// `None` once the field is gone.
+    #[must_use]
     pub fn focus_target(&self, screen: &Screen) -> Option<Id> {
         matches!(screen, Screen::Form { .. }).then_some(URL_FIELD)
     }

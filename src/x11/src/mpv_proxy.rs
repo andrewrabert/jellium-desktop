@@ -8,7 +8,7 @@
 //! sends ([`ReqParser`]):
 //! - `ConfigureWindow`/`CirculateWindow` on mpv's embed sub-window become
 //!   no-ops, so only the app sizes and stacks it;
-//! - the `cursor` value of `ChangeWindowAttributes` and XFixes
+//! - the `cursor` value of `ChangeWindowAttributes` and `XFixes`
 //!   `HideCursor`/`ShowCursor` are dropped, so the video area inherits the
 //!   host cursor;
 //! - a root-parented `CreateWindow` gets `override_redirect`, and
@@ -415,7 +415,7 @@ fn accept_one(
             let roots = roots.clone();
             if let Err(e) = thread::Builder::new()
                 .name("x11-proxy-conn".into())
-                .spawn(move || handle_conn(stream, up, roots))
+                .spawn(move || handle_conn(stream, &up, roots))
             {
                 tracing::error!(target: "x11-proxy", "connection thread spawn: {e}");
             }
@@ -424,8 +424,8 @@ fn accept_one(
     }
 }
 
-fn handle_conn(client: UnixStream, upstream: Vec<UpstreamAddr>, roots: Arc<[u32]>) {
-    let up = match connect_upstream(&upstream) {
+fn handle_conn(client: UnixStream, upstream: &[UpstreamAddr], roots: Arc<[u32]>) {
+    let up = match connect_upstream(upstream) {
         Ok(fd) => fd,
         Err(e) => {
             tracing::debug!(target: "x11-proxy", "upstream connect failed: {e}");
@@ -691,11 +691,10 @@ impl<'a> ReqParser<'a> {
             let body = &raw[header_len..];
             match header.major_opcode {
                 CREATE_WINDOW_REQUEST => self.emit_create_window(header, body, raw, out),
-                SET_INPUT_FOCUS_REQUEST => emit_noop(raw, out),
+                SET_INPUT_FOCUS_REQUEST | CIRCULATE_WINDOW_REQUEST => emit_noop(raw, out),
                 CONFIGURE_WINDOW_REQUEST if self.targets_owned(header, body) => {
                     emit_noop(raw, out);
                 }
-                CIRCULATE_WINDOW_REQUEST => emit_noop(raw, out),
                 CHANGE_PROPERTY_REQUEST if self.is_wm_state_property(header, body) => {
                     emit_noop(raw, out);
                 }
@@ -703,7 +702,7 @@ impl<'a> ReqParser<'a> {
                     emit_noop(raw, out);
                 }
                 CHANGE_WINDOW_ATTRIBUTES_REQUEST => {
-                    self.emit_change_attributes(header, body, raw, out);
+                    Self::emit_change_attributes(header, body, raw, out);
                 }
                 op if self.is_xfixes_cursor(op, header.minor_opcode) => emit_noop(raw, out),
                 _ => out.extend_from_slice(raw),
@@ -748,13 +747,7 @@ impl<'a> ReqParser<'a> {
     /// The app owns the cursor: strip the `cursor` value so the video area
     /// inherits the host cursor (a cursor attribute applies whenever the
     /// pointer is over the window, regardless of event selection).
-    fn emit_change_attributes(
-        &self,
-        header: RequestHeader,
-        body: &[u8],
-        raw: &[u8],
-        out: &mut Vec<u8>,
-    ) {
+    fn emit_change_attributes(header: RequestHeader, body: &[u8], raw: &[u8], out: &mut Vec<u8>) {
         let Ok(mut req) = ChangeWindowAttributesRequest::try_parse_request(header, body) else {
             out.extend_from_slice(raw);
             return;
@@ -910,7 +903,7 @@ fn recv_with_fds(fd: RawFd, buf: &mut [u8], cmsg: &mut [u8]) -> io::Result<(usiz
     let mut iov = [IoSliceMut::new(buf)];
     let msg = loop {
         match recvmsg::<()>(fd, &mut iov, Some(&mut *cmsg), MsgFlags::empty()) {
-            Err(Errno::EINTR) => continue,
+            Err(Errno::EINTR) => {}
             Err(e) => return Err(e.into()),
             Ok(m) => break m,
         }
@@ -937,7 +930,7 @@ fn send_with_fds(fd: RawFd, buf: &[u8], fds: Vec<OwnedFd>) -> io::Result<()> {
     let cmsgs = if raw.is_empty() { &[][..] } else { &scm[..] };
     let first = loop {
         match sendmsg::<()>(fd, &iov, cmsgs, MsgFlags::MSG_NOSIGNAL, None) {
-            Err(Errno::EINTR) => continue,
+            Err(Errno::EINTR) => {}
             Err(e) => return Err(e.into()),
             Ok(n) => break n,
         }
@@ -947,7 +940,7 @@ fn send_with_fds(fd: RawFd, buf: &[u8], fds: Vec<OwnedFd>) -> io::Result<()> {
     let mut off = first;
     while off < buf.len() {
         match send(fd, &buf[off..], MsgFlags::MSG_NOSIGNAL) {
-            Err(Errno::EINTR) => continue,
+            Err(Errno::EINTR) => {}
             Err(e) => return Err(e.into()),
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => off += n,
@@ -1265,7 +1258,7 @@ mod tests {
         let cfg = configure_window(999);
         let mut out = Vec::new();
         assert_eq!(p.process(&cfg[..5], &mut out), 0);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert_eq!(feed(&mut p, &cfg), cfg);
     }
 
@@ -1314,7 +1307,7 @@ mod tests {
         reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
         let mut out = Vec::new();
         assert_eq!(f.process(&reply[..35], &mut out), 0);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert_eq!(f.process(&reply, &mut out), reply.len());
         assert_eq!(out, reply);
 
@@ -1334,7 +1327,7 @@ mod tests {
         let stale = configure_notify(VIDEO_HOST, 500, 400);
         let mut out = Vec::new();
         assert_eq!(f.process(&stale, &mut out), stale.len());
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
 
         let settled = configure_notify(VIDEO_HOST, 800, 600);
         let mut out = Vec::new();

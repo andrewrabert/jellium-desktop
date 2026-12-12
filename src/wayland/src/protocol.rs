@@ -185,7 +185,7 @@ impl SeatInput {
         }
     }
 
-    /// xdg_popup owner-events dismissal. Returns roles to destroy, topmost
+    /// `xdg_popup` owner-events dismissal. Returns roles to destroy, topmost
     /// first. This is a relationship between protocol objects, not UI types.
     pub(crate) fn outside_press(&self, surface: &WlSurface) -> Vec<Generation> {
         self.grabs
@@ -292,7 +292,7 @@ impl SeatInput {
         }
     }
 
-    /// wl_touch.cancel, or the touch capability going away: every live point
+    /// `wl_touch.cancel`, or the touch capability going away: every live point
     /// is cancelled at its owner.
     pub(crate) fn cancel_touch(&mut self, modifiers: u32) {
         let ids: Vec<_> = self.touches.keys().copied().collect();

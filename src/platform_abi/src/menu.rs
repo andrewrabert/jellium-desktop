@@ -47,12 +47,14 @@ pub struct MenuItem {
 }
 
 /// True when at least one item is enabled and not a separator.
+#[must_use]
 pub fn menu_has_selectable(items: &[MenuItem]) -> bool {
     items.iter().any(|i| i.enabled && !i.separator)
 }
 
 /// `initial` when it names an enabled, non-separator item, else
 /// [`MENU_DISMISSED`].
+#[must_use]
 pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
     usize::try_from(initial)
         .ok()
@@ -65,6 +67,7 @@ pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
 pub struct MenuHandle(NonZeroU64);
 
 impl MenuHandle {
+    #[must_use]
     pub fn new(id: NonZeroU64) -> MenuHandle {
         MenuHandle(id)
     }
@@ -92,6 +95,7 @@ pub enum MenuScript {
     SelectMenu,
 }
 
+#[must_use]
 pub fn menu_scripts(kind: MenuKind) -> &'static [MenuScript] {
     let Some(lease) = crate::try_lease() else {
         return &[];
@@ -147,13 +151,23 @@ pub enum MenuShutdownError {
 pub trait MenuHost: Send + Sync {
     fn warm(&self) {}
 
+    /// # Errors
+    /// Fails when the menu has nothing selectable, the menu engine is not
+    /// running, no window can raise it, or the window state it was requested
+    /// under has been replaced.
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError>;
 
+    /// # Errors
+    /// Fails when the end request cannot be delivered to the menu thread.
     fn hide(&self, _handle: MenuHandle) -> Result<(), MenuHideError> {
         Ok(())
     }
 
     /// Resolves any pending selection with [`MENU_DISMISSED`].
+    ///
+    /// # Errors
+    /// Fails when the menu thread panicked or the end request cannot be
+    /// delivered to it.
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
         Ok(())
     }

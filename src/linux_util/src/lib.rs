@@ -21,14 +21,15 @@ pub mod xkb;
 
 use jfn_platform_abi::{CefPaths, WindowDecorations};
 
+/// # Errors
+/// Fails when the executable path cannot be resolved.
 pub fn cef_paths() -> std::io::Result<CefPaths> {
     let exe = std::fs::canonicalize("/proc/self/exe")?;
     let res_dir = option_env!("CEF_RESOURCES_DIR")
         .map(str::to_string)
         .unwrap_or_else(|| {
             exe.parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|p| p.to_string_lossy().into_owned())
         });
     Ok(CefPaths {
         browser_subprocess_path: Some(exe),
@@ -43,10 +44,10 @@ pub fn cef_paths() -> std::io::Result<CefPaths> {
 /// client-side titlebar. Whether server-side decorations are available at all
 /// is decided per-backend (Wayland probes the compositor's protocols), not
 /// here.
+#[must_use]
 pub fn default_window_decorations() -> WindowDecorations {
     let kde = std::env::var("XDG_CURRENT_DESKTOP")
-        .map(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")))
-        .unwrap_or(false);
+        .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")));
     if kde {
         WindowDecorations::ServerThemed
     } else {

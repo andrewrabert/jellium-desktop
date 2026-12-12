@@ -9,7 +9,7 @@
 //!   destroy. Held only by the geometry thread (see [`crate::geometry`]); it is
 //!   the sole writer of overlay structure. Its ops run on the geometry
 //!   connection.
-//! - [`ContentSurface`] — pixel upload only (SHM PutImage / GPU present). Moved
+//! - [`ContentSurface`] — pixel upload only (SHM `PutImage` / GPU present). Moved
 //!   into the surface's [`OverlayActor`]; it CANNOT configure geometry.
 //!
 //! The shared [`SurfaceRegistry`] is a generational arena keyed by
@@ -67,8 +67,8 @@ impl StructureSurface {
         let aux = ConfigureWindowAux::new()
             .x(x)
             .y(y)
-            .width(w.max(1) as u32)
-            .height(h.max(1) as u32);
+            .width(w.max(1).cast_unsigned())
+            .height(h.max(1).cast_unsigned());
         let _ = conn.configure_window(self.window, &aux);
     }
 
@@ -148,7 +148,7 @@ pub(crate) fn split_capabilities(
 pub(crate) struct SurfaceRecord {
     pub(crate) actor: OverlayActor,
     /// Set by `Platform::surface_window_target`. The geometry thread gives an
-    /// external window an empty XShape input region and issues no `GrabButton`
+    /// external window an empty `XShape` input region and issues no `GrabButton`
     /// on it, and its actor drops every present.
     pub(crate) external: bool,
     pub(crate) window: Option<Window>,

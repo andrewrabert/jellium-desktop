@@ -118,11 +118,13 @@ impl<'a> PaintFrame<'a> {
         }
     }
 
+    #[must_use]
     pub fn content(&self) -> &Content<'a> {
         &self.content
     }
 
     /// The producer that owes this frame's successor.
+    #[must_use]
     pub fn source(&self) -> Arc<dyn FrameSource> {
         Arc::clone(&self.source)
     }
@@ -133,6 +135,7 @@ impl<'a> PaintFrame<'a> {
     }
 
     /// Discharges this frame by asking its producer for the successor.
+    #[must_use]
     pub fn supersede(self) -> Superseded {
         self.source.request_frame();
         Superseded(())

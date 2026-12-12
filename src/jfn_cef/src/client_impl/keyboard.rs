@@ -7,9 +7,9 @@ use crate::client_impl::os_ffi::OsKeyEvent;
 use jfn_platform_abi::event_flags::{EVENTFLAG_ALT_DOWN, EVENTFLAG_CONTROL_DOWN};
 
 fn action_modifier() -> u32 {
-    jfn_platform_abi::try_lease()
-        .map(|p| p.display().action_modifier_flag())
-        .unwrap_or(EVENTFLAG_CONTROL_DOWN)
+    jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
+        p.display().action_modifier_flag()
+    })
 }
 
 fn is_paste_shortcut(e: &KeyEvent) -> bool {
@@ -23,7 +23,7 @@ fn is_paste_shortcut(e: &KeyEvent) -> bool {
     if (e.modifiers & EVENTFLAG_ALT_DOWN) != 0 {
         return false;
     }
-    e.windows_key_code == b'V' as i32
+    e.windows_key_code == i32::from(b'V')
 }
 
 wrap_keyboard_handler! {
@@ -43,7 +43,7 @@ wrap_keyboard_handler! {
             if !is_paste_shortcut(e) {
                 return 0;
             }
-            if self.inner.try_paste() { 1 } else { 0 }
+            i32::from(self.inner.try_paste())
         }
     }
 }

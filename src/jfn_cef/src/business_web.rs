@@ -55,7 +55,7 @@ pub(crate) fn install(client: &Arc<Inner>, application_menu: crate::ApplicationM
         jfn_input::web_became_live();
     })));
 
-    client.set_message_handler(Some(Box::new(handle_message)));
+    client.set_message_handler(Some(Box::new(|message| handle_message(&message))));
 
     client.set_context_menu_builder(Some(crate::app_menu::build_closure(application_menu.items)));
     client.set_context_menu_dispatcher(Some(crate::app_menu::dispatch_closure(
@@ -85,15 +85,19 @@ fn parse_metadata_json(json: &str) -> MediaMetadata {
     if out.album.is_empty() {
         out.album = get_str("Album");
     }
-    if let Some(n) = d.get("IndexNumber").and_then(Value::as_i64) {
-        out.track_number = n as i32;
+    if let Some(n) = d
+        .get("IndexNumber")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+    {
+        out.track_number = n;
     }
     if let Some(t) = d.get("RunTimeTicks") {
         let ticks = t
-            .as_f64()
-            .or_else(|| t.as_i64().map(|n| n as f64))
-            .unwrap_or(0.0);
-        out.duration_us = ticks as i64 / 10;
+            .as_i64()
+            .or_else(|| t.as_f64().map(|f| f as i64))
+            .unwrap_or(0);
+        out.duration_us = ticks / 10;
     }
     out.media_type = match get_str("Type").as_str() {
         "Audio" => MT_AUDIO,
@@ -132,9 +136,9 @@ fn handle_player_load(args: &ListValue) {
     } else {
         0
     };
-    let video_idx = list_int(args, 2) as i64;
-    let audio_idx = list_int(args, 3) as i64;
-    let sub_idx = list_int(args, 4) as i64;
+    let video_idx = i64::from(list_int(args, 2));
+    let audio_idx = i64::from(list_int(args, 3));
+    let sub_idx = i64::from(list_int(args, 4));
     let metadata_json = if args.size() > 5 {
         list_string(args, 5)
     } else {
@@ -174,7 +178,7 @@ fn handle_player_load(args: &ListValue) {
     // Atomic pre-load posts so MPRIS/JS see start position before
     // mpv has opened the file.
     pb_post(PbInput::LoadStarting(meta.id.clone()));
-    pb_post(PbInput::Position(start_ms as i64 * 1000));
+    pb_post(PbInput::Position(i64::from(start_ms) * 1000));
 
     if !metadata_json.is_empty() {
         jfn_theme_color_set_video_mode(meta.media_type == MT_VIDEO);
@@ -192,7 +196,7 @@ fn handle_player_load(args: &ListValue) {
         return;
     };
     let opts = JfnMpvLoadOptions {
-        start_secs: start_ms as f64 / 1000.0,
+        start_secs: f64::from(start_ms) / 1000.0,
         video_track: video_idx,
         audio_track: audio_idx,
         sub_track: sub_idx,
@@ -200,7 +204,7 @@ fn handle_player_load(args: &ListValue) {
         external_sub_url: ext_sub_c.as_ptr(),
         is_infinite_stream,
     };
-    unsafe { jfn_mpv_load_file(url_c.as_ptr(), &opts) };
+    unsafe { jfn_mpv_load_file(url_c.as_ptr(), &raw const opts) };
 }
 
 /// Run `f` if the IPC arrived with an args list. Always returns `true` —
@@ -213,7 +217,7 @@ fn with_args(args: Option<&ListValue>, f: impl FnOnce(&ListValue)) -> bool {
     true
 }
 
-fn handle_message(message: BrowserMessage) -> bool {
+fn handle_message(message: &BrowserMessage) -> bool {
     let args = message.args();
 
     if message.name() == "openClientSettings" {
@@ -227,82 +231,6 @@ fn handle_message(message: BrowserMessage) -> bool {
     }
 
     match message.name() {
-        "playerLoad" => with_args(args, handle_player_load),
-        "playerStop" => {
-            jfn_mpv_stop();
-            true
-        }
-        "playerPause" => {
-            jfn_mpv_pause();
-            true
-        }
-        "playerPlay" => {
-            jfn_mpv_play();
-            true
-        }
-        "playerSeek" => with_args(args, |a| {
-            jfn_mpv_seek_absolute(list_int(a, 0) as f64 / 1000.0);
-        }),
-        "playerSetVolume" => with_args(args, |a| {
-            jfn_mpv_set_volume(list_int(a, 0) as f64);
-        }),
-        "playerSetMuted" => with_args(args, |a| {
-            jfn_mpv_set_muted(a.bool(0) != 0);
-        }),
-        "playerSetSpeed" => with_args(args, |a| {
-            jfn_mpv_set_speed(list_int(a, 0) as f64 / 1000.0);
-        }),
-        "playerSetSubtitle" => with_args(args, |a| {
-            let id = list_int(a, 0) as i64;
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerSetSubtitle: {id}"),
-            );
-            jfn_mpv_set_subtitle_track(id);
-        }),
-        "playerAddSubtitle" => with_args(args, |a| {
-            let url = list_string(a, 0);
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerAddSubtitle: {url}"),
-            );
-            if let Some(c) = js_cstr_or_warn("playerAddSubtitle url", &url) {
-                unsafe { jfn_mpv_sub_add(c.as_ptr()) };
-            }
-        }),
-        "playerSetAudio" => with_args(args, |a| {
-            jfn_mpv_set_audio_track(list_int(a, 0) as i64);
-        }),
-        "playerAddAudio" => with_args(args, |a| {
-            let url = list_string(a, 0);
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerAddAudio: {url}"),
-            );
-            if let Some(c) = js_cstr_or_warn("playerAddAudio url", &url) {
-                unsafe { jfn_mpv_audio_add(c.as_ptr()) };
-            }
-        }),
-        "playerSetAudioDelay" => with_args(args, |a| jfn_mpv_set_audio_delay(a.double(0))),
-        "playerSetSubtitleDelay" => with_args(args, |a| jfn_mpv_set_subtitle_delay(a.double(0))),
-        "playerSetAspectMode" => with_args(args, |a| {
-            let mode = list_string(a, 0);
-            if let Some(c) = js_cstr_or_warn("playerSetAspectMode", &mode) {
-                unsafe { jfn_mpv_set_aspect_mode(c.as_ptr()) };
-            }
-        }),
-        "playerOsdActive" => with_args(args, |a| {
-            let active = a.bool(0) != 0;
-            let mut was_fullscreen = WAS_FULLSCREEN_BEFORE_OSD.lock();
-            if active {
-                *was_fullscreen = jfn_playback_fullscreen();
-            } else if !*was_fullscreen && let Some(platform) = jfn_platform_abi::try_lease() {
-                platform.set_fullscreen(false);
-            }
-        }),
         "toggleFullscreen" => {
             if let Some(platform) = jfn_platform_abi::try_lease() {
                 platform.toggle_fullscreen();
@@ -354,7 +282,7 @@ fn handle_message(message: BrowserMessage) -> bool {
             true
         }
         "notifySeek" => with_args(args, |a| {
-            pb_post(PbInput::Seeked(list_int(a, 0) as i64 * 1000));
+            pb_post(PbInput::Seeked(i64::from(list_int(a, 0)) * 1000));
         }),
         "appExit" => {
             jfn_shutdown_initiate();
@@ -371,6 +299,90 @@ fn handle_message(message: BrowserMessage) -> bool {
             }
             true
         }
+        name => handle_player_command(name, args),
+    }
+}
+
+/// jellyfin-web's player commands, each carried to mpv; `false` for a name
+/// that is not one.
+fn handle_player_command(name: &str, args: Option<&ListValue>) -> bool {
+    match name {
+        "playerLoad" => with_args(args, handle_player_load),
+        "playerStop" => {
+            jfn_mpv_stop();
+            true
+        }
+        "playerPause" => {
+            jfn_mpv_pause();
+            true
+        }
+        "playerPlay" => {
+            jfn_mpv_play();
+            true
+        }
+        "playerSeek" => with_args(args, |a| {
+            jfn_mpv_seek_absolute(f64::from(list_int(a, 0)) / 1000.0);
+        }),
+        "playerSetVolume" => with_args(args, |a| {
+            jfn_mpv_set_volume(f64::from(list_int(a, 0)));
+        }),
+        "playerSetMuted" => with_args(args, |a| {
+            jfn_mpv_set_muted(a.bool(0) != 0);
+        }),
+        "playerSetSpeed" => with_args(args, |a| {
+            jfn_mpv_set_speed(f64::from(list_int(a, 0)) / 1000.0);
+        }),
+        "playerSetSubtitle" => with_args(args, |a| {
+            let id = i64::from(list_int(a, 0));
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Info,
+                &format!("playerSetSubtitle: {id}"),
+            );
+            jfn_mpv_set_subtitle_track(id);
+        }),
+        "playerAddSubtitle" => with_args(args, |a| {
+            let url = list_string(a, 0);
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Info,
+                &format!("playerAddSubtitle: {url}"),
+            );
+            if let Some(c) = js_cstr_or_warn("playerAddSubtitle url", &url) {
+                unsafe { jfn_mpv_sub_add(c.as_ptr()) };
+            }
+        }),
+        "playerSetAudio" => with_args(args, |a| {
+            jfn_mpv_set_audio_track(i64::from(list_int(a, 0)));
+        }),
+        "playerAddAudio" => with_args(args, |a| {
+            let url = list_string(a, 0);
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Info,
+                &format!("playerAddAudio: {url}"),
+            );
+            if let Some(c) = js_cstr_or_warn("playerAddAudio url", &url) {
+                unsafe { jfn_mpv_audio_add(c.as_ptr()) };
+            }
+        }),
+        "playerSetAudioDelay" => with_args(args, |a| jfn_mpv_set_audio_delay(a.double(0))),
+        "playerSetSubtitleDelay" => with_args(args, |a| jfn_mpv_set_subtitle_delay(a.double(0))),
+        "playerSetAspectMode" => with_args(args, |a| {
+            let mode = list_string(a, 0);
+            if let Some(c) = js_cstr_or_warn("playerSetAspectMode", &mode) {
+                unsafe { jfn_mpv_set_aspect_mode(c.as_ptr()) };
+            }
+        }),
+        "playerOsdActive" => with_args(args, |a| {
+            let active = a.bool(0) != 0;
+            let mut was_fullscreen = WAS_FULLSCREEN_BEFORE_OSD.lock();
+            if active {
+                *was_fullscreen = jfn_playback_fullscreen();
+            } else if !*was_fullscreen && let Some(platform) = jfn_platform_abi::try_lease() {
+                platform.set_fullscreen(false);
+            }
+        }),
         _ => false,
     }
 }

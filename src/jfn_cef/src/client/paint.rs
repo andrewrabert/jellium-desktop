@@ -10,7 +10,10 @@ fn software_pixels<'a>(buffer: *const u8, w: i32, h: i32) -> Option<&'a [u8]> {
     if buffer.is_null() || w <= 0 || h <= 0 {
         return None;
     }
-    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let len = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?
+        .checked_mul(4)?;
     // SAFETY: CEF guarantees `buffer` covers `w * h * 4` bytes for the
     // duration of this callback.
     Some(unsafe { std::slice::from_raw_parts(buffer, len) })

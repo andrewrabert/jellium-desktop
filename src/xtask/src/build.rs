@@ -8,7 +8,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
 
     let cef_info = match &args.cef_path {
         Some(dir) => cef::explicit(dir)?,
-        None => cef::discover(&args.external_cef)?,
+        None => cef::discover(args.external_cef.as_ref())?,
     };
     println!("Found CEF: {}", cef_info.version);
 

@@ -35,8 +35,5 @@ pub fn configure(config: Config) {
 }
 
 pub fn snapshot_switches() -> Vec<PendingSwitch> {
-    CONFIG
-        .get()
-        .map(|c| c.pending_switches.clone())
-        .unwrap_or_default()
+    CONFIG.get().map_or_default(|c| c.pending_switches.clone())
 }

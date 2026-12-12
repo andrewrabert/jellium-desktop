@@ -35,6 +35,9 @@ impl iced_wgpu::graphics::shell::Notifier for Waker {
 }
 
 impl Painter {
+    /// # Errors
+    ///
+    /// Returns [`SurfaceLost`] when no swapchain can be created on `target`.
     pub fn new(
         gpu: &Arc<Surfaces>,
         target: WindowTarget,
@@ -101,6 +104,7 @@ impl Painter {
 }
 
 /// The swapchain size an extent names.
+#[must_use]
 pub fn frame_size(extent: WindowExtent) -> FrameSize {
     let physical = extent.physical();
     FrameSize {
@@ -111,10 +115,11 @@ pub fn frame_size(extent: WindowExtent) -> FrameSize {
 
 /// The viewport an extent names: its physical size, and the platform's
 /// reported scale as iced's window scale, application scale 1.0.
+#[must_use]
 pub fn viewport(extent: WindowExtent) -> Viewport {
     let size = frame_size(extent);
     Viewport::with_physical_size(
-        Size::new(size.w.max(1) as u32, size.h.max(1) as u32),
+        Size::new(size.w.max(1).cast_unsigned(), size.h.max(1).cast_unsigned()),
         iced_core::renderer::Scale {
             window: extent.scale().as_f32(),
             application: 1.0,
@@ -171,7 +176,7 @@ mod tests {
             .into_iter()
             .map(|s| {
                 let p = LOGICAL.to_physical(s)?;
-                Ok((p.w as u32, p.h as u32))
+                Ok((p.w.cast_unsigned(), p.h.cast_unsigned()))
             })
             .collect();
         assert_eq!(sizes, expected);

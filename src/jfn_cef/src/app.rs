@@ -151,8 +151,7 @@ wrap_app! {
 
             // Browser-process-only switches from CefRuntime::Set*().
             let is_browser_process = process_type
-                .map(|s| s.to_string().is_empty())
-                .unwrap_or(true);
+                .is_none_or(|s| s.to_string().is_empty());
             if is_browser_process {
                 for sw in state::snapshot_switches() {
                     match (sw.name.as_str(), sw.value) {
@@ -242,7 +241,7 @@ wrap_render_process_handler! {
             self.inner
                 .profiles
                 .lock()
-                .insert(id, ExtraInfo::from_dictionary(extra.clone()));
+                .insert(id, ExtraInfo::from_dictionary(extra));
         }
 
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
@@ -369,7 +368,7 @@ fn call_js_global_string(frame: &Frame, fn_name: &str, args: &[Arg<'_>]) {
         .iter()
         .map(|a| match a {
             Arg::Str(s) => v8_value_create_string(Some(&CefString::from(*s))),
-            Arg::Bool(b) => v8_value_create_bool(if *b { 1 } else { 0 }),
+            Arg::Bool(b) => v8_value_create_bool(i32::from(*b)),
         })
         .collect();
     fn_val.execute_function(None, Some(&v8_args));
@@ -390,129 +389,72 @@ struct PopupOptions {
     anchor: Option<(i32, i32)>,
 }
 
+/// Where the popup hangs from: the bottom-left corner of the `<select>`'s
+/// box, when the page reports one.
+fn select_anchor(el: &mut V8Value) -> Option<(i32, i32)> {
+    let rect_key = CefString::from("getBoundingClientRect");
+    let get_rect = el
+        .value_bykey(Some(&rect_key))
+        .filter(|f| f.is_function() == 1)?;
+    let rect = get_rect
+        .execute_function(Some(el), Some(&[]))
+        .filter(|r| r.is_object() == 1)?;
+    let read = |name: &str| -> Option<f64> {
+        let key = CefString::from(name);
+        rect.value_bykey(Some(&key))
+            .filter(|v| v.is_double() == 1 || v.is_int() == 1)
+            .map(|v| v.double_value())
+    };
+    Some((read("left")?.round() as i32, read("bottom")?.round() as i32))
+}
+
 fn collect_popup_options(frame: &Frame) -> PopupOptions {
-    let mut options = Vec::new();
-    let mut selected = -1;
-    let mut selectable = Vec::new();
-    let mut anchor = None;
+    let mut out = PopupOptions {
+        options: Vec::new(),
+        selected: -1,
+        selectable: Vec::new(),
+        anchor: None,
+    };
     let Some(ctx) = frame.v8_context() else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+        return out;
     };
     if ctx.enter() != 1 {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+        return out;
     }
     let _drop = ContextExit(&ctx);
     let Some(global) = ctx.global() else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+        return out;
     };
     let doc_key = CefString::from("document");
     let Some(doc) = global.value_bykey(Some(&doc_key)) else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+        return out;
     };
     let active_key = CefString::from("activeElement");
-    let Some(mut el) = doc.value_bykey(Some(&active_key)) else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+    let Some(mut el) = doc
+        .value_bykey(Some(&active_key))
+        .filter(|el| el.is_object() == 1)
+    else {
+        return out;
     };
-    if el.is_object() != 1 {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
-    }
     let tag_key = CefString::from("tagName");
-    let Some(tag) = el.value_bykey(Some(&tag_key)) else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
-    };
-    if tag.is_string() != 1 {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+    let is_select = el.value_bykey(Some(&tag_key)).is_some_and(|tag| {
+        tag.is_string() == 1 && userfree_to_string(&tag.string_value()) == "SELECT"
+    });
+    if !is_select {
+        return out;
     }
-    if userfree_to_string(&tag.string_value()) != "SELECT" {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
-    }
-    let rect_key = CefString::from("getBoundingClientRect");
-    if let Some(get_rect) = el.value_bykey(Some(&rect_key))
-        && get_rect.is_function() == 1
-        && let Some(rect) = get_rect.execute_function(Some(&mut el), Some(&[]))
-        && rect.is_object() == 1
-    {
-        let read = |name: &str| -> Option<f64> {
-            let key = CefString::from(name);
-            rect.value_bykey(Some(&key))
-                .filter(|v| v.is_double() == 1 || v.is_int() == 1)
-                .map(|v| v.double_value())
-        };
-        if let (Some(left), Some(bottom)) = (read("left"), read("bottom")) {
-            anchor = Some((left.round() as i32, bottom.round() as i32));
-        }
-    }
+    out.anchor = select_anchor(&mut el);
     let opts_key = CefString::from("options");
-    let Some(opts) = el.value_bykey(Some(&opts_key)) else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+    let Some(opts) = el
+        .value_bykey(Some(&opts_key))
+        .filter(|o| o.is_object() == 1)
+    else {
+        return out;
     };
     let len_key = CefString::from("length");
-    let Some(len_val) = opts.value_bykey(Some(&len_key)) else {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
+    let Some(len_val) = opts.value_bykey(Some(&len_key)).filter(|l| l.is_int() == 1) else {
+        return out;
     };
-    if opts.is_object() != 1 || len_val.is_int() != 1 {
-        return PopupOptions {
-            options,
-            selected,
-            selectable,
-            anchor,
-        };
-    }
     let len = len_val.int_value();
     let text_key = CefString::from("text");
     let disabled_key = CefString::from("disabled");
@@ -524,7 +466,7 @@ fn collect_popup_options(frame: &Frame) -> PopupOptions {
     };
     for i in 0..len {
         let Some(opt) = opts.value_byindex(i) else {
-            options.push(String::new());
+            out.options.push(String::new());
             continue;
         };
         let mut s = String::new();
@@ -547,22 +489,17 @@ fn collect_popup_options(frame: &Frame) -> PopupOptions {
             }
         }
         if !disabled {
-            selectable.push(i);
+            out.selectable.push(i);
         }
-        options.push(s);
+        out.options.push(s);
     }
     let sel_key = CefString::from("selectedIndex");
     if let Some(sel) = el.value_bykey(Some(&sel_key))
         && sel.is_int() == 1
     {
-        selected = sel.int_value();
+        out.selected = sel.int_value();
     }
-    PopupOptions {
-        options,
-        selected,
-        selectable,
-        anchor,
-    }
+    out
 }
 
 fn inject_jmp_native(browser: &mut Browser, profile: &ExtraInfo, context: &mut V8Context) {
@@ -606,11 +543,11 @@ fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
         }
     }
 
-    fn replace_first(code: &mut String, ph: &str, value: &str) {
+    let replace_first = |code: &mut String, ph: &str, value: &str| {
         if let Some(pos) = code.find(ph) {
             code.replace_range(pos..pos + ph.len(), value);
         }
-    }
+    };
     replace_first(&mut code, "__SERVER_URL__", &jfn_config::server_url());
     replace_first(&mut code, "__SETTINGS_JSON__", &jfn_config::cli_json());
     replace_first(&mut code, "__APP_VERSION__", crate::APP_VERSION);

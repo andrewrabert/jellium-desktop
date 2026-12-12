@@ -4,6 +4,7 @@
 
 /// Parse an mpv-form color into a 24-bit RGB integer (`0x00RRGGBB`).
 /// Delegates to `jfn_color::parse_mpv`.
+#[must_use]
 pub fn parse(s: &str) -> u32 {
     jfn_color::parse_mpv(s.as_bytes())
 }

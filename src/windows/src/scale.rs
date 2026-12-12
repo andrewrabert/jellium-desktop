@@ -16,6 +16,7 @@ pub const BASE_DPI: NonZeroU64 = match NonZeroU64::new(96) {
 };
 
 /// The exact `dpi / 96`. `None` for a zero DPI.
+#[must_use]
 pub fn scale_from_dpi(dpi: u32) -> Option<Scale> {
     Scale::from_ratio(u64::from(dpi), BASE_DPI)
 }
@@ -53,6 +54,10 @@ pub fn display_scale(at: Option<WindowPos>) -> Scale {
 ///
 /// Windows publishes no logical size, so this backend divides the client
 /// size by the scale that DPI names.
+///
+/// # Errors
+/// Fails when `dpi` is zero, the client size does not fit a logical size at
+/// its scale, or an axis is below two pixels.
 pub fn extent(client: PhysicalSize, dpi: u32) -> Result<WindowExtent, ClientExtentError> {
     let scale = scale_from_dpi(dpi).ok_or(ClientExtentError::ZeroDpi)?;
     let logical = client.to_logical(scale).map_err(ExtentError::from)?;
@@ -79,6 +84,9 @@ impl From<ClientExtentError> for jfn_platform_abi::WindowStateError {
     }
 }
 
+/// # Errors
+/// Fails with the sample's error, except `NoWindow`, which maps by the
+/// identity.
 pub fn view_point(
     sampled: Result<WindowExtent, WindowStateError>,
     p: PhysicalPoint,

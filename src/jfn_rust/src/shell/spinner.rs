@@ -22,6 +22,7 @@ pub struct Spinner {
 }
 
 impl Spinner {
+    #[must_use]
     pub fn new(accent: Color, track: Color, started: Instant) -> Spinner {
         Spinner {
             accent,
@@ -30,6 +31,7 @@ impl Spinner {
         }
     }
 
+    #[must_use]
     pub fn view<'a, Message: 'a>(self) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
         Canvas::new(self)
             .width(Length::Fixed(DIAMETER))

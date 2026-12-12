@@ -21,9 +21,8 @@ pub struct Snapshot {
     pub focused: bool,
     /// The selected text; `None` when the selection is empty.
     pub selection: Option<String>,
-    pub empty: bool,
-    pub can_undo: bool,
-    pub can_redo: bool,
+    /// What the field's edit commands can do right now.
+    pub edit: jfn_input::FieldEdit,
     pub caret: Point,
     pub selection_bounds: Vec<Rectangle>,
     /// Bumped by every change that altered the field's selected text.
@@ -34,14 +33,22 @@ impl Snapshot {
     pub(crate) fn of(id: Id, bounds: Rectangle, state: &State) -> Snapshot {
         let origin = state.origin();
         let translation = iced_core::Vector::new(bounds.x + origin.x, bounds.y + origin.y);
+        let selection = state.selection();
+        let edit = jfn_input::FieldEdit {
+            undo: state.can_undo(),
+            redo: state.can_redo(),
+            text: match (&selection, state.is_empty()) {
+                (Some(_), _) => jfn_input::FieldText::Selected,
+                (None, true) => jfn_input::FieldText::Empty,
+                (None, false) => jfn_input::FieldText::Unselected,
+            },
+        };
         Snapshot {
             id,
             bounds,
             focused: state.is_focused(),
-            selection: state.selection(),
-            empty: state.is_empty(),
-            can_undo: state.can_undo(),
-            can_redo: state.can_redo(),
+            selection,
+            edit,
             caret: state.caret() + translation,
             selection_bounds: state
                 .selection_bounds()
@@ -52,19 +59,9 @@ impl Snapshot {
         }
     }
 
+    #[must_use]
     pub fn is_over_selection(&self, at: Point) -> bool {
         self.selection_bounds.iter().any(|rect| rect.contains(at))
-    }
-
-    pub fn edit_state(&self) -> jfn_input::FieldEdit {
-        let has_selection = self.selection.is_some();
-        jfn_input::FieldEdit {
-            undo: self.can_undo,
-            redo: self.can_redo,
-            cut: has_selection,
-            copy: has_selection,
-            select_all: !self.empty,
-        }
     }
 }
 
@@ -84,15 +81,18 @@ impl Fields {
 
     /// The innermost field containing `at`; fields do not nest, so this is the
     /// last one whose bounds contain it.
+    #[must_use]
     pub fn at(&self, at: Point) -> Option<&Snapshot> {
         self.0.iter().rev().find(|field| field.bounds.contains(at))
     }
 
+    #[must_use]
     pub fn focused(&self) -> Option<&Snapshot> {
         self.0.iter().find(|field| field.focused)
     }
 
     /// The field carrying `id`, focused or not.
+    #[must_use]
     pub fn named(&self, id: &Id) -> Option<&Snapshot> {
         self.0.iter().find(|field| &field.id == id)
     }
@@ -125,6 +125,7 @@ pub struct Apply {
 
 impl Apply {
     /// Leaves keyboard focus where it is.
+    #[must_use]
     pub fn act(id: Id, act: Act) -> Apply {
         Apply {
             id,
@@ -136,6 +137,7 @@ impl Apply {
 
     /// Takes keyboard focus to the named field and off every other focusable
     /// widget, and applies `act` when there is one.
+    #[must_use]
     pub fn focus(id: Id, act: Option<Act>) -> Apply {
         Apply {
             id,
@@ -147,6 +149,7 @@ impl Apply {
 
     /// The text `Cut` and `Copy` produced; `None` for every other act and for
     /// an empty selection.
+    #[must_use]
     pub fn produced(&self) -> Option<&str> {
         self.produced.as_deref()
     }
@@ -187,6 +190,7 @@ impl Operation for Apply {
 /// ADR 0012. Windows and macOS focus the field whether the press landed inside
 /// the current selection or outside it; Wayland and X11 leave focus, caret and
 /// selection exactly as they were.
+#[must_use]
 pub fn press_focuses(backend: DisplayBackend) -> bool {
     matches!(backend, DisplayBackend::Windows | DisplayBackend::MacOS)
 }
@@ -195,6 +199,7 @@ pub fn press_focuses(backend: DisplayBackend) -> bool {
 /// 0012: Windows places the caret and collapses the selection, macOS selects
 /// the word, and Wayland and X11 leave both alone. A press inside the current
 /// selection leaves it alone everywhere.
+#[must_use]
 pub fn press_caret(backend: DisplayBackend, field: &Snapshot, at: Point) -> Option<Act> {
     if field.is_over_selection(at) {
         return None;

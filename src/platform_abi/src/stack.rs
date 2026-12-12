@@ -26,6 +26,8 @@ pub enum Plane {
 /// Applies an order containing the web overlay without exposing its handle to
 /// the stack registry.
 pub trait WebOverlayStacker: Send + Sync {
+    /// # Errors
+    /// Fails when the backend cannot apply the order.
     fn apply_web_overlay_stack(
         &self,
         lower: &[SurfaceHandle],
@@ -47,6 +49,9 @@ static STATE: Mutex<StackState> = Mutex::new(StackState {
 });
 
 /// Installs the live web-overlay surface owner and applies the whole order.
+///
+/// # Errors
+/// Fails when the backend cannot apply the order.
 pub fn install_web_overlay_stacker(stacker: Weak<dyn WebOverlayStacker>) -> Result<(), StackError> {
     let mut state = STATE.lock();
     state.web_overlay = Some(stacker);
@@ -54,6 +59,9 @@ pub fn install_web_overlay_stacker(stacker: Weak<dyn WebOverlayStacker>) -> Resu
 }
 
 /// Removes the web-overlay surface owner and reapplies the non-web order.
+///
+/// # Errors
+/// Fails when the backend cannot apply the order.
 pub fn remove_web_overlay_stacker() -> Result<(), StackError> {
     let mut state = STATE.lock();
     state.web_overlay = None;
@@ -63,11 +71,17 @@ pub fn remove_web_overlay_stacker() -> Result<(), StackError> {
 /// Installs `s` as `plane`'s occupant, replacing any previous one, and applies
 /// the whole order. The web-overlay plane is owned exclusively through
 /// [`install_web_overlay_stacker`], so its handle is never retained here.
+///
+/// # Errors
+/// Fails when the backend cannot apply the order.
 pub fn occupy(plane: Plane, s: SurfaceHandle) -> Result<(), StackError> {
     write(plane, (!s.is_none()).then_some(s))
 }
 
 /// Empties `plane` and applies the whole order.
+///
+/// # Errors
+/// Fails when the backend cannot apply the order.
 pub fn vacate(plane: Plane) -> Result<(), StackError> {
     write(plane, None)
 }

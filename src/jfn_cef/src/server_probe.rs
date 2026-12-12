@@ -43,10 +43,10 @@ impl Probe {
     /// base URL of the Jellyfin server it resolves to, or with `None` when it
     /// resolves to none.
     ///
-    /// Callable from any thread: the request is built inside a posted TID_UI
+    /// Callable from any thread: the request is built inside a posted `TID_UI`
     /// task, because `CefURLRequest::Create` is UI-thread-only.
     pub(crate) fn start(
-        session: Arc<crate::runtime::Session>,
+        session: &Arc<crate::runtime::Session>,
         url: &str,
         on_done: ProbeCallback,
     ) -> Probe {
@@ -60,7 +60,7 @@ impl Probe {
             callback: Some(on_done),
             active: None,
             cancelled: false,
-            session: Arc::clone(&session),
+            session: Arc::clone(session),
         }));
         let accepted = session
             .dispatch(|| {
@@ -79,7 +79,7 @@ impl Probe {
         Probe { state }
     }
 
-    /// Aborts the in-flight request on TID_UI; `on_done` never fires
+    /// Aborts the in-flight request on `TID_UI`; `on_done` never fires
     /// afterwards, including when the request had not been built yet.
     /// Called by the session's UI drain barrier, before releasing native CEF.
     pub(crate) fn cancel_on_ui(self) {
@@ -92,7 +92,7 @@ impl Probe {
     }
 }
 
-/// Builds the HEAD request on TID_UI and publishes its handle.
+/// Builds the HEAD request on `TID_UI` and publishes its handle.
 fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
     let head_url = {
         let st = state.lock();
@@ -110,18 +110,17 @@ fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
         }
         return;
     }
-    match request {
-        Some(r) => st.active = Some(r),
-        None => {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Warn,
-                "server probe: CefURLRequest::Create returned null",
-            );
-            if let Some(f) = st.callback.take() {
-                drop(st);
-                f(None);
-            }
+    if let Some(r) = request {
+        st.active = Some(r);
+    } else {
+        jfn_logging::log(
+            jfn_logging::Category::Cef,
+            jfn_logging::Level::Warn,
+            "server probe: CefURLRequest::Create returned null",
+        );
+        if let Some(f) = st.callback.take() {
+            drop(st);
+            f(None);
         }
     }
 }
@@ -171,7 +170,7 @@ fn on_complete(state: &Arc<Mutex<ProbeState>>, request: &Urlrequest) {
             let next_url = format!("{}/System/Info/Public", st.base);
             let client = JfnServerProbeClient::new(Arc::clone(state));
             let next = make_request("GET", &next_url, client);
-            st.active = next.clone();
+            st.active.clone_from(&next);
             next
         } else {
             None

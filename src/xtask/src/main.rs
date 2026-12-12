@@ -55,7 +55,7 @@ pub struct BuildArgs {
     /// Also build the standalone mpv CLI binary from the submodule (macOS and Windows only).
     #[arg(long)]
     pub mpv_cli: bool,
-    /// Disable the KWin per-window titlebar color feature (drops the default cargo feature).
+    /// Disable the `KWin` per-window titlebar color feature (drops the default cargo feature).
     #[arg(long)]
     pub no_kde_palette: bool,
     /// Build directory (staged binary + runtime resources land here).
@@ -87,14 +87,14 @@ pub struct PackageArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Build(a) => build::run(&a).map(|_| ()),
+        Cmd::Build(a) => build::run(&a),
         Cmd::Install(a) => install::run(&a).map(|_| ()),
         Cmd::Package(a) => package::run(&a),
         Cmd::FetchCef => {
             cef::ensure(&paths::cef_cache_dir()).map(|dir| println!("CEF ready: {}", dir.display()))
         }
         Cmd::Version => {
-            println!("{}", version::read()?.full);
+            println!("{}", version::read().full);
             Ok(())
         }
     }

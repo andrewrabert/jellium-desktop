@@ -56,6 +56,9 @@ enum Read {
 }
 
 impl Instance {
+    /// # Errors
+    /// Fails when the instance file cannot be read, or a newly minted
+    /// instance cannot be saved.
     pub fn for_config_dir(config_dir: &Path) -> io::Result<Self> {
         let path = config_dir.join(FILE_NAME);
         let instance = match Self::read(&path)? {

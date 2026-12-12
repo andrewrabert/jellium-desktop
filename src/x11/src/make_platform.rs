@@ -281,6 +281,7 @@ impl Platform for X11Platform {
 }
 
 /// `rt` is the process's shared tokio runtime.
+#[must_use]
 pub fn make_x11_platform(rt: &tokio::runtime::Handle) -> Box<dyn Platform> {
     Box::new(X11Platform {
         mpv_host: crate::mpv_host::X11MpvHost::new(rt),

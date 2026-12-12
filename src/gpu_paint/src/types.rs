@@ -10,6 +10,7 @@ use crate::FrameSize;
 /// The variant also fixes the size policy — see [`crate::painter::SizePolicy`]
 /// — because whether the swapchain *is* the window is a property of the target,
 /// not a caller preference.
+#[derive(Clone, Copy)]
 pub enum WindowTarget {
     /// X11 (xcb) — `connection` is an `xcb_connection_t*`, `window` is the XID.
     /// `visual` is the ARGB visual ID. `screen` is the screen index.
@@ -56,6 +57,7 @@ pub(crate) enum PaintMode {
 pub struct Presented(());
 
 impl Presented {
+    #[must_use]
     pub fn issued() -> Presented {
         Presented(())
     }
@@ -80,6 +82,7 @@ impl Deferred {
     ///
     /// Sooner than one interval is a spin on a compositor that has not moved,
     /// later is a visibly late frame.
+    #[must_use]
     pub fn retry_at(self) -> Option<Instant> {
         crate::refresh::refresh_interval().map(|interval| Instant::now() + interval)
     }
@@ -106,6 +109,7 @@ impl DamageRect {
     /// The part of the rect inside a `width` x `height` buffer; `None` when
     /// nothing is. Clamped in i64 so a producer-supplied `x + w` / `y + h`
     /// cannot overflow i32.
+    #[must_use]
     pub fn clamped(self, width: i32, height: i32) -> Option<DamageRect> {
         let x0 = i64::from(self.x).max(0);
         let y0 = i64::from(self.y).max(0);
@@ -115,10 +119,10 @@ impl DamageRect {
             return None;
         }
         Some(DamageRect {
-            x: x0 as i32,
-            y: y0 as i32,
-            w: (x1 - x0) as i32,
-            h: (y1 - y0) as i32,
+            x: i32::try_from(x0).ok()?,
+            y: i32::try_from(y0).ok()?,
+            w: i32::try_from(x1 - x0).ok()?,
+            h: i32::try_from(y1 - y0).ok()?,
         })
     }
 }

@@ -45,12 +45,15 @@ pub fn step(
             let Some(layout) = layout else {
                 return vec![];
             };
-            let hit = layout.row_at(x, y).map_or(-1, |i| i as i32);
-            if hit != s.active {
+            let hit = layout
+                .row_at(x, y)
+                .and_then(|i| i32::try_from(i).ok())
+                .unwrap_or(-1);
+            if hit == s.active {
+                vec![]
+            } else {
                 s.active = hit;
                 vec![MenuEffect::Redraw]
-            } else {
-                vec![]
             }
         }
         MenuEvent::Press { x, y } => {
@@ -78,11 +81,11 @@ pub fn step(
                     return vec![];
                 };
                 let next = layout.step(s.active, keysym == XK_DOWN);
-                if next != s.active {
+                if next == s.active {
+                    vec![]
+                } else {
                     s.active = next;
                     vec![MenuEffect::Redraw]
-                } else {
-                    vec![]
                 }
             }
             _ => vec![],

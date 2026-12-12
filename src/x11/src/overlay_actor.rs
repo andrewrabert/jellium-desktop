@@ -141,7 +141,8 @@ impl OverlayActor {
         if w <= 0 || h <= 0 {
             return;
         }
-        self.shared.update(|s| s.target_size = (w as u32, h as u32));
+        self.shared
+            .update(|s| s.target_size = (w.cast_unsigned(), h.cast_unsigned()));
     }
 
     /// `pixels` must cover `width * height` BGRA (the caller checked it).
@@ -394,8 +395,8 @@ fn present_gpu(
         // Seed with the parent-derived target extent so the first configure
         // already matches the window the geometry thread sized.
         let init = PhysicalSize {
-            w: target_size.0.max(1) as i32,
-            h: target_size.1.max(1) as i32,
+            w: target_size.0.max(1).cast_signed(),
+            h: target_size.1.max(1).cast_signed(),
         };
         match gpu.new_surface(target, init) {
             Ok(p) => *painter = Some(Box::new(p)),
@@ -416,8 +417,8 @@ fn present_gpu(
         return owed_again();
     };
     painter.resize(PhysicalSize {
-        w: target_size.0 as i32,
-        h: target_size.1 as i32,
+        w: target_size.0.cast_signed(),
+        h: target_size.1.cast_signed(),
     });
 
     let outcome = match frame {
@@ -428,7 +429,7 @@ fn present_gpu(
             height,
             stride,
         } => painter.present_pixels(
-            Pixels {
+            &Pixels {
                 size: PhysicalSize {
                     w: *width,
                     h: *height,

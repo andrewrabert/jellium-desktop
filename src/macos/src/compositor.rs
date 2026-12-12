@@ -287,7 +287,7 @@ pub fn macos_surface_present_software(
         |painter| {
             // CEF's OnPaint buffer is tightly packed.
             painter.present_pixels(
-                Pixels {
+                &Pixels {
                     size: FrameSize {
                         w: size.w,
                         h: size.h,

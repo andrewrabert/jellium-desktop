@@ -36,8 +36,8 @@ use jfn_platform_abi::event_flags::{
     EVENTFLAG_LEFT_MOUSE_BUTTON, EVENTFLAG_MIDDLE_MOUSE_BUTTON, EVENTFLAG_RIGHT_MOUSE_BUTTON,
 };
 
-const XKB_KEY_XF86BACK: u32 = 0x1008ff26;
-const XKB_KEY_XF86FORWARD: u32 = 0x1008ff27;
+const XKB_KEY_XF86BACK: u32 = 0x1008_ff26;
+const XKB_KEY_XF86FORWARD: u32 = 0x1008_ff27;
 
 #[derive(Clone)]
 pub(crate) struct CursorChannel {
@@ -50,18 +50,21 @@ impl CursorChannel {
         let (tx, rx) = unbounded_channel();
         let ch = CursorChannel {
             tx,
-            latest: Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32)),
+            latest: Arc::new(AtomicU32::new(
+                CursorShape::Pointer.as_raw().cast_unsigned(),
+            )),
         };
         (ch, rx)
     }
 
     fn set(&self, shape: CursorShape) {
-        self.latest.store(shape.as_raw() as u32, Ordering::Release);
+        self.latest
+            .store(shape.as_raw().cast_unsigned(), Ordering::Release);
         let _ = self.tx.send(shape);
     }
 
     fn resend_latest(&self) {
-        let shape = CursorShape::from_cef(self.latest.load(Ordering::Acquire) as i32)
+        let shape = CursorShape::from_cef(self.latest.load(Ordering::Acquire).cast_signed())
             .unwrap_or(CursorShape::Pointer);
         let _ = self.tx.send(shape);
     }
@@ -317,7 +320,7 @@ fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputErro
     let Some(xst) = st.xkb_st.as_mut() else {
         return Ok(());
     };
-    let kc_raw = detail as u32;
+    let kc_raw = u32::from(detail);
     let kc = xkb::Keycode::new(kc_raw);
     let sym: u32 = xst.key_get_one_sym(kc).raw();
 
@@ -346,14 +349,14 @@ fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputErro
         return queued;
     }
 
-    let native = (kc_raw as i32) - 8; // X keycode → linux input code
+    let native = kc_raw.cast_signed() - 8; // X keycode → linux input code
     let mut queued = queue(
         &st.dispatch,
         QueuedInputEvent::KeyRaw {
             sym,
-            native: native as u32,
+            native: native.cast_unsigned(),
             modifiers: st.modifiers,
-            pressed: pressed as c_int,
+            pressed: c_int::from(pressed),
         },
     );
 
@@ -374,7 +377,7 @@ fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputErro
                     QueuedInputEvent::Char {
                         cp,
                         modifiers: st.modifiers,
-                        native: native as u32,
+                        native: native.cast_unsigned(),
                     },
                 );
             }
@@ -400,8 +403,8 @@ fn handle_button(
     event_y: i16,
     pressed: bool,
 ) -> Result<(), InputError> {
-    let button = detail as u32;
-    let point = view_point(event_x as i32, event_y as i32);
+    let button = u32::from(detail);
+    let point = view_point(i32::from(event_x), i32::from(event_y));
 
     if (4..=7).contains(&button) {
         if !pressed {
@@ -469,7 +472,7 @@ fn handle_button(
         &st.dispatch,
         QueuedInputEvent::MouseButton {
             code,
-            pressed: pressed as c_int,
+            pressed: c_int::from(pressed),
             x: point.x,
             y: point.y,
             modifiers: cef_modifiers(st),
@@ -496,7 +499,7 @@ fn activate_parent(st: &State) {
 }
 
 fn handle_motion(st: &mut State, ev: &xcb::x::MotionNotifyEvent) -> Result<(), InputError> {
-    let point = view_point(ev.event_x() as i32, ev.event_y() as i32)?;
+    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     st.ptr_x = point.x;
     st.ptr_y = point.y;
     queue(
@@ -511,7 +514,7 @@ fn handle_motion(st: &mut State, ev: &xcb::x::MotionNotifyEvent) -> Result<(), I
 
 fn handle_enter(st: &mut State, ev: &xcb::x::EnterNotifyEvent) -> Result<(), InputError> {
     st.cursor.resend_latest();
-    let point = view_point(ev.event_x() as i32, ev.event_y() as i32)?;
+    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     st.ptr_x = point.x;
     st.ptr_y = point.y;
     queue(
@@ -525,7 +528,7 @@ fn handle_enter(st: &mut State, ev: &xcb::x::EnterNotifyEvent) -> Result<(), Inp
 }
 
 fn handle_leave(st: &State, ev: &xcb::x::LeaveNotifyEvent) -> Result<(), InputError> {
-    let point = view_point(ev.event_x() as i32, ev.event_y() as i32)?;
+    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     queue(
         &st.dispatch,
         QueuedInputEvent::MouseLeave {
@@ -574,37 +577,36 @@ fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
         return;
     }
 
-    let cursor_id = match st.cache.get(&shape) {
-        Some(&id) => id,
-        None => {
-            let id = if shape == CursorShape::None {
-                let Ok(pix) = conn.generate_id() else {
-                    return;
-                };
-                let _ = conn.create_pixmap(1, pix, st.window, 1, 1);
-                let Ok(blank) = conn.generate_id() else {
-                    let _ = conn.free_pixmap(pix);
-                    return;
-                };
-                let _ = conn.create_cursor(blank, pix, pix, 0, 0, 0, 0, 0, 0, 0, 0);
-                let _ = conn.free_pixmap(pix);
-                blank
-            } else {
-                let Some(cursor_handle) = st.cursor_handle.as_ref() else {
-                    return;
-                };
-                let name = jfn_linux_util::cursor::icon_for(shape).name();
-                let Ok(id) = cursor_handle.load_cursor(&**conn, name) else {
-                    return;
-                };
-                if id == 0 {
-                    return;
-                }
-                id
+    let cursor_id = if let Some(&id) = st.cache.get(&shape) {
+        id
+    } else {
+        let id = if shape == CursorShape::None {
+            let Ok(pix) = conn.generate_id() else {
+                return;
             };
-            st.cache.insert(shape, id);
+            let _ = conn.create_pixmap(1, pix, st.window, 1, 1);
+            let Ok(blank) = conn.generate_id() else {
+                let _ = conn.free_pixmap(pix);
+                return;
+            };
+            let _ = conn.create_cursor(blank, pix, pix, 0, 0, 0, 0, 0, 0, 0, 0);
+            let _ = conn.free_pixmap(pix);
+            blank
+        } else {
+            let Some(cursor_handle) = st.cursor_handle.as_ref() else {
+                return;
+            };
+            let name = jfn_linux_util::cursor::icon_for(shape).name();
+            let Ok(id) = cursor_handle.load_cursor(&**conn, name) else {
+                return;
+            };
+            if id == 0 {
+                return;
+            }
             id
-        }
+        };
+        st.cache.insert(shape, id);
+        id
     };
 
     for w in &windows {
@@ -739,7 +741,7 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
             native,
         } => jfn_input_dispatch_char(cp, modifiers, native),
         QueuedInputEvent::Text { text, modifiers } => {
-            jfn_input::jfn_input_dispatch_text(&text, modifiers)
+            jfn_input::jfn_input_dispatch_text(&text, modifiers);
         }
         QueuedInputEvent::HistoryNav { direction } => jfn_input_dispatch_history_nav(direction),
         QueuedInputEvent::KeyboardFocus { gained } => {
@@ -753,10 +755,10 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
             modifiers,
         } => jfn_input_dispatch_mouse_button(code, pressed, window_point(x, y), modifiers),
         QueuedInputEvent::MouseMove { x, y, modifiers } => {
-            jfn_input_dispatch_mouse_move(focus, window_point(x, y), modifiers)
+            jfn_input_dispatch_mouse_move(focus, window_point(x, y), modifiers);
         }
         QueuedInputEvent::MouseLeave { x, y, modifiers } => {
-            jfn_input_dispatch_mouse_leave(focus, window_point(x, y), modifiers)
+            jfn_input_dispatch_mouse_leave(focus, window_point(x, y), modifiers);
         }
         QueuedInputEvent::Scroll {
             x,
@@ -864,9 +866,8 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
     };
     let (cursor, cursor_requests) = CursorChannel::new();
     let (dispatch, dispatch_events) = unbounded_channel();
-    let (root, net_active_window) = crate::x11_state::host()
-        .map(|h| (h.root, h.atoms.net_active_window))
-        .unwrap_or((0, 0));
+    let (root, net_active_window) =
+        crate::x11_state::host().map_or((0, 0), |h| (h.root, h.atoms.net_active_window));
     let st = State {
         conn: conn.clone(),
         window: parent,

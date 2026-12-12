@@ -47,7 +47,7 @@ impl Inner {
     }
 
     /// Dead on platforms whose `CefHost` doesn't enable external
-    /// BeginFrame — callers gate on it.
+    /// `BeginFrame` — callers gate on it.
     pub(crate) fn send_external_begin_frame(&self) {
         if let Some(h) = self.host() {
             h.send_external_begin_frame();
@@ -62,7 +62,7 @@ impl Inner {
 
     pub(crate) fn cef_was_hidden(&self, hidden: bool) {
         if let Some(h) = self.host() {
-            h.was_hidden(if hidden { 1 } else { 0 });
+            h.was_hidden(i32::from(hidden));
         }
     }
 
@@ -92,10 +92,12 @@ impl Inner {
         let shared = self.paint_mode.shared_textures();
         let parent: sys::cef_window_handle_t = unsafe { std::mem::zeroed() };
         let mut wi = WindowInfo::default().set_as_windowless(parent);
-        wi.shared_texture_enabled = if shared { 1 } else { 0 };
-        let external_bf = jfn_platform_abi::try_lease()
-            .is_some_and(|p| p.cef_host().is_some_and(|h| h.external_begin_frame()));
-        wi.external_begin_frame_enabled = if external_bf { 1 } else { 0 };
+        wi.shared_texture_enabled = i32::from(shared);
+        let external_bf = jfn_platform_abi::try_lease().is_some_and(|p| {
+            p.cef_host()
+                .is_some_and(jfn_platform_abi::CefHost::external_begin_frame)
+        });
+        wi.external_begin_frame_enabled = i32::from(external_bf);
 
         // Zero is CEF's own default.
         let frame_rate = *self.frame_rate.lock();
