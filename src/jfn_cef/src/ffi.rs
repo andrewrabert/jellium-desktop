@@ -1,5 +1,6 @@
 //! CEF process bootstrap.
 
+use crate::cef_object::CefObject;
 #[cfg(not(windows))]
 use cef::MainArgs;
 use cef::{CefString, Settings, api_hash, args, execute_process, initialize, shutdown, sys};
@@ -38,7 +39,10 @@ use crate::state;
 pub(crate) fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
-    let mut app = JfnAppBuilder::new(JfnApp::new());
+    let mut app = cef::App::new(JfnAppBuilder {
+        inner: JfnApp::new(),
+        cef: CefObject::default(),
+    });
     execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
@@ -151,7 +155,10 @@ pub(crate) fn jfn_cef_initialize(
     // afterward so Chromium's installs are confined to the init window.
     let _sig_guard = jfn_platform_abi::SignalGuard::new();
 
-    let mut app = JfnAppBuilder::new(JfnApp::new());
+    let mut app = cef::App::new(JfnAppBuilder {
+        inner: JfnApp::new(),
+        cef: CefObject::default(),
+    });
     let full_argv = platform.display().cef_full_browser_argv();
     let main_args = if full_argv {
         args::Args::new().as_main_args().clone()

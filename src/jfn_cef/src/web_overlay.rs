@@ -1,10 +1,10 @@
+use crate::cef_object::CefObject;
 pub mod size;
 
 use std::ffi::c_int;
 use std::sync::{Arc, OnceLock, Weak};
 
-use cef::rc::Rc;
-use cef::{ImplTask, Task, ThreadId, WrapTask, wrap_task};
+use cef::ThreadId;
 use parking_lot::Mutex;
 
 use jfn_gpu_paint::RefreshRate;
@@ -133,7 +133,12 @@ impl WebOverlay {
     fn sync(&self) -> Result<(), crate::ui_task::UiTaskRejected> {
         self.inner
             .session
-            .dispatch(|| crate::ui_task::post_ui(&mut SyncTask::new(self.clone())))
+            .dispatch(|| {
+                crate::ui_task::post_ui(&mut cef::Task::new(SyncTask {
+                    overlay: self.clone(),
+                    cef: CefObject::default(),
+                }))
+            })
             .unwrap_or(Ok(()))
     }
 
@@ -224,10 +229,11 @@ impl WebOverlay {
         self.inner
             .session
             .dispatch(|| {
-                crate::ui_task::post_ui(&mut SetRefreshTask::new(
-                    Arc::downgrade(&self.inner),
-                    FrameRate::from(rate),
-                ))
+                crate::ui_task::post_ui(&mut cef::Task::new(SetRefreshTask {
+                    overlay: Arc::downgrade(&self.inner),
+                    frame_rate: FrameRate::from(rate),
+                    cef: CefObject::default(),
+                }))
             })
             .unwrap_or(Ok(()))
     }
@@ -367,7 +373,11 @@ impl WebOverlay {
             let (tx, rx) = tokio::sync::oneshot::channel();
             // The CEF task object stays on this side of the wait.
             let accepted = {
-                let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
+                let mut task = cef::Task::new(DrainBarrierTask {
+                    overlay: self.clone(),
+                    sender: Arc::new(Mutex::new(Some(tx))),
+                    cef: CefObject::default(),
+                });
                 crate::ui_task::post_ui(&mut task).is_ok()
             };
             if !accepted {
@@ -594,61 +604,116 @@ static PROBE: Mutex<Option<crate::server_probe::Probe>> = Mutex::new(None);
 
 type DrainSender = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Option<Arc<Inner>>>>>>;
 
-wrap_task! {
-    struct DrainBarrierTask {
-        overlay: WebOverlay,
-        sender: DrainSender,
-    }
-    impl Task {
-        fn execute(&self) {
-            // URL request cancellation belongs on its CEF UI thread.
-            if let Some(probe) = PROBE.lock().take() { probe.cancel_on_ui(); }
-            if let Some(sender) = self.sender.lock().take() {
-                let _ = sender.send(self.overlay.client());
-            }
-        }
+#[derive(Clone)]
+struct DrainBarrierTask {
+    overlay: WebOverlay,
+    sender: DrainSender,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for DrainBarrierTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
 
-wrap_task! {
-    struct SyncTask {
-        overlay: WebOverlay,
-    }
-    impl Task {
-        fn execute(&self) {
-            if let Err(e) = self.overlay.sync_on_ui() {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("web overlay: {e}"),
-                );
-            }
-        }
+impl cef::rc::Rc for DrainBarrierTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
     }
 }
 
-wrap_task! {
-    struct SetRefreshTask {
-        overlay: Weak<Overlay>,
-        frame_rate: FrameRate,
-    }
-    impl Task {
-        fn execute(&self) {
-            let Some(overlay) = self.overlay.upgrade() else {
-                return;
-            };
-            if !overlay.session.is_active() { return; }
-            *overlay.frame_rate.lock() = Some(self.frame_rate);
-            if let Some(client) = overlay.client.get().and_then(Weak::upgrade)
-                && let Err(e) = client.set_refresh_rate(self.frame_rate)
-            {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("refresh rate: {e}"),
-                );
-            }
+impl cef::ImplTask for DrainBarrierTask {
+    fn execute(&self) {
+        // URL request cancellation belongs on its CEF UI thread.
+        if let Some(probe) = PROBE.lock().take() {
+            probe.cancel_on_ui();
         }
+        if let Some(sender) = self.sender.lock().take() {
+            let _ = sender.send(self.overlay.client());
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct SyncTask {
+    overlay: WebOverlay,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for SyncTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for SyncTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for SyncTask {
+    fn execute(&self) {
+        if let Err(e) = self.overlay.sync_on_ui() {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("web overlay: {e}"),
+            );
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct SetRefreshTask {
+    overlay: Weak<Overlay>,
+    frame_rate: FrameRate,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for SetRefreshTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for SetRefreshTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for SetRefreshTask {
+    fn execute(&self) {
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        if !overlay.session.is_active() {
+            return;
+        }
+        *overlay.frame_rate.lock() = Some(self.frame_rate);
+        if let Some(client) = overlay.client.get().and_then(Weak::upgrade)
+            && let Err(e) = client.set_refresh_rate(self.frame_rate)
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("refresh rate: {e}"),
+            );
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 
