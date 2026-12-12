@@ -29,7 +29,7 @@ const TARGET: Target = if cfg!(target_os = "windows") {
 };
 
 pub fn run(args: &PackageArgs) -> Result<()> {
-    let ver = version::read()?;
+    let ver = version::read();
     let dist = std::path::absolute(&args.dist)?;
     std::fs::create_dir_all(&dist)?;
 

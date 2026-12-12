@@ -101,16 +101,14 @@ fn normalize_passthrough(s: &str) -> String {
 }
 
 fn print_version(version: &CefVersion) {
-    println!("jellium-desktop {}\n\nCEF {}\n", APP_VERSION_FULL, version);
     use std::io::Write;
+    println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
     let _ = std::io::stdout().flush();
     jfn_mpv::probe::jfn_mpv_print_version_info();
 }
 
 fn init_logging(log_file: Option<&Path>, log_level: &str, version: &CefVersion) {
-    let log_path = log_file
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let log_path = log_file.map_or_default(|p| p.to_string_lossy().into_owned());
 
     let filter = if log_level.is_empty() {
         DEFAULT_LOG_FILTER.to_string()
@@ -141,7 +139,7 @@ fn log_mpv_versions() {
     }
 }
 
-/// Restores the builtin CLOSE_WIN -> quit binding that
+/// Restores the builtin `CLOSE_WIN` -> quit binding that
 /// `input-default-bindings=no` drops. Async: the boot path never parks on
 /// mpv's core.
 fn install_mpv_close_binding() {
@@ -257,7 +255,7 @@ struct MpvInitOptions<'a> {
     mpv_log_level: &'a str,
 }
 
-fn init_mpv_handle(opts: MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
+fn init_mpv_handle(opts: &MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
     let geometry_c = opts.boot_geometry.map(cs);
     let screen = match opts.boot_screen {
         Some(MpvScreen::Index(index)) => jfn_mpv::boot::BootScreen::Index(*index),
@@ -265,7 +263,7 @@ fn init_mpv_handle(opts: MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
         None => jfn_mpv::boot::BootScreen::Default,
     };
     let hwdec_c = cs(opts.hwdec.as_str());
-    let user_agent_c = cs(&format!("JelliumDesktop/{}", APP_VERSION_FULL));
+    let user_agent_c = cs(&format!("JelliumDesktop/{APP_VERSION_FULL}"));
     let passthrough_c = cs(opts.audio_passthrough);
     let channels_c = cs(opts.audio_channels);
     let mpv_log_level_c = cs(opts.mpv_log_level);
@@ -292,7 +290,7 @@ fn init_mpv_handle(opts: MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
         mpv_log_level: mpv_log_level_c.as_ptr(),
         client_side_decorations: jfn_config::client_side_decorations(),
     };
-    unsafe { jfn_mpv::boot::jfn_mpv_handle_init(&boot as *const _) }
+    unsafe { jfn_mpv::boot::jfn_mpv_handle_init(&raw const boot) }
 }
 
 /// The boot wait's state: one turn drains mpv's queue into it.
@@ -395,10 +393,7 @@ fn publish_device_profile(mpv_raw: *mut jfn_mpv::sys::mpv_handle) {
     );
     tracing::info!(target: "Main", "Device profile: {profile}");
     unsafe {
-        jfn_cef::injection::jfn_cef_set_device_profile_json(
-            profile.as_ptr() as *const _,
-            profile.len(),
-        );
+        jfn_cef::injection::jfn_cef_set_device_profile_json(profile.as_ptr().cast(), profile.len());
     }
 }
 
@@ -417,7 +412,7 @@ fn initialize_cef(
         platform,
         gpu,
         rt,
-        jfn_cef::InitOptions {
+        &jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
             remote_debugging_port: opts.remote_debugging_port,
             disable_gpu_compositing: !shared_textures,
@@ -498,7 +493,7 @@ fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoor
     ));
 
     jfn_playback::ingest_driver::jfn_playback_set_fullscreen_handler(|fs| {
-        plat().set_fullscreen(fs)
+        plat().set_fullscreen(fs);
     });
     jfn_playback::ingest_driver::jfn_playback_set_shutdown_handler(|| {
         tracing::info!(target: "Main", "MPV_EVENT_SHUTDOWN received");
@@ -937,7 +932,7 @@ struct RunningRuntime<'a> {
 }
 impl RunningRuntime<'_> {
     /// Enable external producers only after all overlay/manager callbacks exist.
-    fn start_ingestion(&self, instance: &Instance) -> Result<(), PlaybackStartError> {
+    fn start_ingestion(instance: &Instance) -> Result<(), PlaybackStartError> {
         plat().media_session().start(instance);
         if !jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread() {
             return Err(PlaybackStartError);
@@ -949,7 +944,7 @@ impl RunningRuntime<'_> {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
-            self.start_ingestion(instance)
+            Self::start_ingestion(instance)
         };
         if let Err(error) = &ingestion {
             tracing::error!(target: "Main", "{error}");
@@ -961,7 +956,7 @@ impl RunningRuntime<'_> {
         if let Err(e) = crate::window_geometry::controller().persist() {
             tracing::error!(target: "Main", "window geometry not persisted: {e}; the saved geometry stands");
         }
-        jfn_config::settings_save();
+        let _ = jfn_config::settings_save();
         let manager = (&mut self.manager_task)
             .await
             .map_err(|_| RuntimeShutdownError::ManagerJoinFailed)
@@ -1030,8 +1025,7 @@ fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
             h: resized.h,
             placement: saved.placement,
         })?;
-        let (new_pw, new_ph) = (clamped.w, clamped.h);
-        let geom_str = format!("{new_pw}x{new_ph}");
+        let geom_str = format!("{}x{}", clamped.w, clamped.h);
         tracing::info!(target: "Main",
             "[FLOW] scale {scale}, saved {}x{} logical at {}x{} physical, resize to {}",
             logical.w, logical.h,
@@ -1069,7 +1063,7 @@ async fn start_web_overlay(
             &cef.runtime,
             jfn_cef::WebOverlayConfig {
                 on_event: std::sync::Arc::new(|event| {
-                    crate::shell::post(crate::shell::actor::Work::WebEvent(event))
+                    crate::shell::post(crate::shell::actor::Work::WebEvent(event));
                 }),
                 frame_rate: rate,
                 shared_textures: cef.shared_textures,
@@ -1108,7 +1102,7 @@ async fn start_web_overlay(
     })
 }
 
-fn application_metadata(cef_version: CefVersion) -> std::io::Result<ApplicationMetadata> {
+fn application_metadata(cef_version: &CefVersion) -> std::io::Result<ApplicationMetadata> {
     let log_path = jfn_logging::active_path();
     Ok(ApplicationMetadata {
         app_version: APP_VERSION_FULL.to_owned(),
@@ -1155,7 +1149,7 @@ pub fn jfn_app_main() -> c_int {
 
     let settings_path = jfn_paths::config_dir().join("settings.json");
     jfn_config::settings_init(&settings_path);
-    jfn_config::settings_load();
+    let _ = jfn_config::settings_load();
 
     let opts = resolve_startup_options(&cli);
 
@@ -1164,7 +1158,7 @@ pub fn jfn_app_main() -> c_int {
     for (var, value) in jfn_linux_util::mesa::apply_compression_workarounds(version.major) {
         tracing::info!(target: "Main", "CEF {} on Linux: {var}={value}", version.major);
     }
-    let metadata = match application_metadata(version) {
+    let metadata = match application_metadata(&version) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::error!(target: "Main", "application metadata: {error}");
@@ -1223,7 +1217,7 @@ async fn run_process(
             let running = run_app(rt, &instance, opts, cef_runtime, metadata, display);
             #[cfg(not(target_os = "linux"))]
             let running = run_app(rt, &instance, opts, cef_runtime, metadata);
-            running.await
+            Box::pin(running).await
         }
         Start::AlreadyRunning => notify_running(&instance).await,
         Start::Failed(e) => {
@@ -1307,7 +1301,7 @@ async fn run_app(
     );
     #[cfg(not(target_os = "linux"))]
     let starting = start_prepared(rt, instance, &opts, runtime, metadata, &mut resources);
-    let outcome = caught(starting).await;
+    let outcome = Box::pin(caught(starting)).await;
     resources.leave(outcome).await
 }
 
@@ -1323,7 +1317,7 @@ async fn start_prepared(
 ) -> c_int {
     // Boot geometry resolves before the host prepare so its display probes
     // hit the real server, not the mpv proxy the prepare may install.
-    let boot = match crate::window_geometry::controller().boot() {
+    let boot = match crate::window_geometry::WindowGeometryController::boot() {
         Ok(boot) => boot,
         Err(crate::window_geometry::BootGeometryError::Clamp { error, unclamped }) => {
             tracing::error!(target: "Main",
@@ -1369,7 +1363,7 @@ async fn start_prepared(
     // position/maximize the host window themselves.
     let backend_byte: u8 = plat().display() as u8;
     let mpv_started = std::time::Instant::now();
-    let raw = init_mpv_handle(MpvInitOptions {
+    let raw = init_mpv_handle(&MpvInitOptions {
         backend_byte,
         boot_geometry: mpv_boot.as_ref().map(|w| w.geometry.as_str()),
         boot_force_position: mpv_boot.as_ref().is_some_and(|w| w.force_position),
@@ -1707,7 +1701,7 @@ extern "C" fn h_theme_set_mpv_bg(hex: *const c_char) {
     unsafe { jfn_mpv::api::jfn_mpv_set_background_color_hex(hex) };
 }
 
-/// Owns the run_with_cef body — invoked once by `jfn_app_main`.
+/// Owns the `run_with_cef` body — invoked once by `jfn_app_main`.
 async fn run_with_cef(
     rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
@@ -1718,7 +1712,7 @@ async fn run_with_cef(
 ) -> c_int {
     let mpv_raw = resources.native.get().mpv.raw();
     if jfn_config::titlebar_theme_color() {
-        plat().set_theme_color(0x101010);
+        plat().set_theme_color(0x0010_1010);
     }
     publish_device_profile(mpv_raw);
     if let Some(runtime) = deferred {
@@ -1790,9 +1784,9 @@ mod lifecycle_tests {
     fn native_owner_cleanup_runs_exactly_once_after_explicit_teardown() -> std::io::Result<()> {
         struct Fake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
         impl NativePhase for Fake {
-            async fn cleanup(self) -> Result<(), CleanupErrors> {
+            fn cleanup(self) -> impl Future<Output = Result<(), CleanupErrors>> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                std::future::ready(Ok(()))
             }
         }
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1808,14 +1802,16 @@ mod lifecycle_tests {
     fn native_owner_rolls_back_during_unwind() -> std::io::Result<()> {
         struct Fake(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl NativePhase for Fake {
-            async fn cleanup(self) -> Result<(), CleanupErrors> {
+            fn cleanup(self) -> impl Future<Output = Result<(), CleanupErrors>> {
                 self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                std::future::ready(Ok(()))
             }
         }
-        async fn injected() {
-            std::panic::resume_unwind(Box::new("injected startup panic"))
-        }
+        let injected = || {
+            std::future::poll_fn(|_| -> std::task::Poll<()> {
+                std::panic::resume_unwind(Box::new("injected startup panic"))
+            })
+        };
         let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let captured = cleaned.clone();
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
@@ -1827,8 +1823,8 @@ mod lifecycle_tests {
                         native: NativeOwner(Some(Fake(captured))),
                     };
                     let outcome = caught(injected()).await;
-                    owner.leave(outcome).await
-                })
+                    owner.leave(outcome).await;
+                });
             }))
             .is_err()
         );

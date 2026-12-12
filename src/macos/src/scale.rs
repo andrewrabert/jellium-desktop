@@ -1,4 +1,4 @@
-//! The macOS scale rule: the `backingScaleFactor` AppKit reports, turned into
+//! The macOS scale rule: the `backingScaleFactor` `AppKit` reports, turned into
 //! an exact [`Scale`], and this backend's own decision when it cannot be.
 
 use jfn_platform_abi::Scale;
@@ -6,6 +6,7 @@ use jfn_platform_abi::Scale;
 use jfn_platform_abi::WindowPos;
 
 /// The exact value of a `backingScaleFactor`. `None` for a non-positive one.
+#[must_use]
 pub fn scale_from_backing(factor: f64) -> Option<Scale> {
     Scale::from_f64(factor)
 }
@@ -21,15 +22,16 @@ pub fn report_backing(source: &str, factor: Option<f64>) -> Scale {
         return scale;
     }
     let reported = Scale::ONE;
-    match factor {
-        Some(factor) => tracing::warn!(
+    if let Some(factor) = factor {
+        tracing::warn!(
             target: "Main",
             "{source} backingScaleFactor {factor} is not a scale; macOS reports {reported}"
-        ),
-        None => tracing::warn!(
+        );
+    } else {
+        tracing::warn!(
             target: "Main",
             "{source} reported no backingScaleFactor; macOS reports {reported}"
-        ),
+        );
     }
     reported
 }

@@ -1,5 +1,5 @@
 //! CEF UI readiness, including failure and cancellation at session teardown.
-//! Callbacks always execute on TID_UI. Before readiness they are queued; after
+//! Callbacks always execute on `TID_UI`. Before readiness they are queued; after
 //! stop they are dropped. No callback is invoked while holding the state lock.
 
 use cef::rc::Rc;

@@ -10,6 +10,7 @@ const HIGH_SURROGATE: std::ops::Range<u16> = 0xD800..0xDC00;
 const LOW_SURROGATE: std::ops::Range<u16> = 0xDC00..0xE000;
 
 impl Utf16 {
+    #[must_use]
     pub const fn new() -> Utf16 {
         Utf16 { high: None }
     }
@@ -35,6 +36,7 @@ impl Utf16 {
 
 /// `text` with every control character removed, for insertion into a shell
 /// field on one line.
+#[must_use]
 pub fn one_line(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }

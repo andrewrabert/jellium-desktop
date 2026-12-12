@@ -14,7 +14,7 @@ use crate::window_state::WindowSize;
 pub(crate) struct Scale120(NonZeroU32);
 
 impl Scale120 {
-    /// wp_fractional_scale reports scale in 120ths (120 = 1.0).
+    /// `wp_fractional_scale` reports scale in 120ths (120 = 1.0).
     pub(crate) const BASE: u32 = 120;
 
     /// Parse a `wp_fractional_scale_v1.preferred_scale` wire value (120ths;
@@ -238,8 +238,8 @@ mod tests {
         let mut s = seed;
         move || {
             s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             s
         }
     }
@@ -315,7 +315,7 @@ mod tests {
             let raw = (next() % 421 + 60) as u32;
             let w = (next() % 7_500 + 120) as i32;
             let (Some(scale), Some(logical_nz)) =
-                (Scale120::from_wire(raw), NonZeroU32::new(w as u32))
+                (Scale120::from_wire(raw), NonZeroU32::new(w.cast_unsigned()))
             else {
                 continue;
             };

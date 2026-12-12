@@ -305,10 +305,10 @@ fn socketpair_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 struct ForwardDisplayH;
 impl WlDisplayHandler for ForwardDisplayH {
-    fn handle_get_registry(&mut self, slf: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
+    fn handle_get_registry(&mut self, receiver: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
         log_send(
             "wl_display.get_registry",
-            slf.try_send_get_registry(registry),
+            receiver.try_send_get_registry(registry),
         );
     }
 }
@@ -317,10 +317,10 @@ struct AppDisplayH {
     ctx: AppCtx,
 }
 impl WlDisplayHandler for AppDisplayH {
-    fn handle_get_registry(&mut self, slf: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
+    fn handle_get_registry(&mut self, receiver: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
         self.ctx.with_shell(|sh| {
             if sh.display.is_none() {
-                sh.display = Some(slf.clone());
+                sh.display = Some(receiver.clone());
             }
         });
         registry.set_handler(AppRegistryH {
@@ -328,7 +328,7 @@ impl WlDisplayHandler for AppDisplayH {
         });
         log_send(
             "wl_display.get_registry",
-            slf.try_send_get_registry(registry),
+            receiver.try_send_get_registry(registry),
         );
     }
 }
@@ -337,7 +337,7 @@ struct AppRegistryH {
     ctx: AppCtx,
 }
 impl WlRegistryHandler for AppRegistryH {
-    fn handle_bind(&mut self, slf: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
+    fn handle_bind(&mut self, receiver: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
         match id.interface() {
             XdgWmBase::INTERFACE => {
                 id.downcast::<XdgWmBase>().set_handler(AppWmBaseH {
@@ -353,22 +353,22 @@ impl WlRegistryHandler for AppRegistryH {
             }
             _ => {}
         }
-        log_send("wl_registry.bind", slf.try_send_bind(name, id));
+        log_send("wl_registry.bind", receiver.try_send_bind(name, id));
     }
 }
 
 struct ForwardSeatH;
 impl WlSeatHandler for ForwardSeatH {
-    fn handle_get_pointer(&mut self, slf: &Rc<WlSeat>, id: &Rc<WlPointer>) {
+    fn handle_get_pointer(&mut self, receiver: &Rc<WlSeat>, id: &Rc<WlPointer>) {
         id.set_handler(PointerH);
-        log_send("wl_seat.get_pointer", slf.try_send_get_pointer(id));
+        log_send("wl_seat.get_pointer", receiver.try_send_get_pointer(id));
     }
-    fn handle_get_keyboard(&mut self, slf: &Rc<WlSeat>, id: &Rc<WlKeyboard>) {
+    fn handle_get_keyboard(&mut self, receiver: &Rc<WlSeat>, id: &Rc<WlKeyboard>) {
         id.set_handler(KeyboardH);
-        log_send("wl_seat.get_keyboard", slf.try_send_get_keyboard(id));
+        log_send("wl_seat.get_keyboard", receiver.try_send_get_keyboard(id));
     }
-    fn handle_get_touch(&mut self, slf: &Rc<WlSeat>, id: &Rc<WlTouch>) {
-        log_send("wl_seat.get_touch", slf.try_send_get_touch(id));
+    fn handle_get_touch(&mut self, receiver: &Rc<WlSeat>, id: &Rc<WlTouch>) {
+        log_send("wl_seat.get_touch", receiver.try_send_get_touch(id));
     }
 }
 
@@ -376,7 +376,7 @@ struct KeyboardH;
 impl WlKeyboardHandler for KeyboardH {
     fn handle_key(
         &mut self,
-        slf: &Rc<WlKeyboard>,
+        receiver: &Rc<WlKeyboard>,
         serial: u32,
         time: u32,
         key: u32,
@@ -384,7 +384,7 @@ impl WlKeyboardHandler for KeyboardH {
     ) {
         log_send(
             "wl_keyboard.key",
-            slf.try_send_key(serial, time, key, state),
+            receiver.try_send_key(serial, time, key, state),
         );
     }
 }
@@ -393,7 +393,7 @@ struct PointerH;
 impl WlPointerHandler for PointerH {
     fn handle_button(
         &mut self,
-        slf: &Rc<WlPointer>,
+        receiver: &Rc<WlPointer>,
         serial: u32,
         time: u32,
         button: u32,
@@ -401,7 +401,7 @@ impl WlPointerHandler for PointerH {
     ) {
         log_send(
             "wl_pointer.button",
-            slf.try_send_button(serial, time, button, state),
+            receiver.try_send_button(serial, time, button, state),
         );
     }
 }
@@ -412,7 +412,7 @@ struct AppWmBaseH {
 impl XdgWmBaseHandler for AppWmBaseH {
     fn handle_get_xdg_surface(
         &mut self,
-        slf: &Rc<XdgWmBase>,
+        receiver: &Rc<XdgWmBase>,
         id: &Rc<XdgSurface>,
         surface: &Rc<WlSurface>,
     ) {
@@ -422,7 +422,7 @@ impl XdgWmBaseHandler for AppWmBaseH {
         });
         log_send(
             "xdg_wm_base.get_xdg_surface",
-            slf.try_send_get_xdg_surface(id, surface),
+            receiver.try_send_get_xdg_surface(id, surface),
         );
     }
 }
@@ -432,13 +432,16 @@ struct AppXdgSurfaceH {
     surface: Rc<WlSurface>,
 }
 impl XdgSurfaceHandler for AppXdgSurfaceH {
-    fn handle_get_toplevel(&mut self, slf: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
+    fn handle_get_toplevel(&mut self, receiver: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
         tracing::info!(target: "MpvProxy", "get_toplevel: capturing app root surface");
         self.ctx.with_shell(|sh| {
             sh.host_root_surface = Some(self.surface.clone());
-            sh.host_root_xdg_surface = Some(slf.clone());
+            sh.host_root_xdg_surface = Some(receiver.clone());
         });
-        log_send("xdg_surface.get_toplevel", slf.try_send_get_toplevel(id));
+        log_send(
+            "xdg_surface.get_toplevel",
+            receiver.try_send_get_toplevel(id),
+        );
     }
 }
 
@@ -470,7 +473,7 @@ fn maybe_build_root(ctx: &AppCtx) {
         return;
     }
     if let Some(mpv) = find_mpv_surface(ctx) {
-        splice_mpv_under_host_root(ctx, mpv);
+        splice_mpv_under_host_root(ctx, &mpv);
     }
 }
 
@@ -515,7 +518,7 @@ fn find_mpv_surface(ctx: &AppCtx) -> Option<Rc<WlSurface>> {
     })
 }
 
-fn splice_mpv_under_host_root(ctx: &AppCtx, mpv_surface: Rc<WlSurface>) {
+fn splice_mpv_under_host_root(ctx: &AppCtx, mpv_surface: &Rc<WlSurface>) {
     let objs = ctx.with_shell(|sh| {
         if sh.spliced {
             return None;
@@ -534,7 +537,7 @@ fn splice_mpv_under_host_root(ctx: &AppCtx, mpv_surface: Rc<WlSurface>) {
     // failure bail without marking spliced — maybe_build_root retries next tick.
     // The subsurface is born synchronized and is never desynced, so mpv's buffer
     // applies atomically with the host root's geometry.
-    let sub = match SyncSubsurface::create(&subcompositor, &mpv_surface, &host_root) {
+    let sub = match SyncSubsurface::create(&subcompositor, mpv_surface, &host_root) {
         Ok(s) => s,
         Err(e) => {
             tracing::error!(target: "MpvProxy", "splice get_subsurface: {}", Report::new(&e));
@@ -587,27 +590,27 @@ struct ProxyRegistryH {
 impl WlRegistryHandler for ProxyRegistryH {
     fn handle_global(
         &mut self,
-        slf: &Rc<WlRegistry>,
+        receiver: &Rc<WlRegistry>,
         name: u32,
         interface: ObjectInterface,
         version: u32,
     ) {
-        let state = slf.state();
+        let state = receiver.state();
         match interface {
             WlCompositor::INTERFACE => {
                 let o = state.create_object::<WlCompositor>(version.min(6));
-                log_send("wl_registry.bind", slf.try_send_bind(name, o.clone()));
+                log_send("wl_registry.bind", receiver.try_send_bind(name, o.clone()));
                 self.ctx.with_shell(|sh| sh.compositor = Some(o));
             }
             WlSubcompositor::INTERFACE => {
                 let o = state.create_object::<WlSubcompositor>(version.min(1));
-                log_send("wl_registry.bind", slf.try_send_bind(name, o.clone()));
+                log_send("wl_registry.bind", receiver.try_send_bind(name, o.clone()));
                 self.ctx.with_shell(|sh| sh.subcompositor = Some(o));
             }
             XdgWmBase::INTERFACE => {
                 let o = state.create_object::<XdgWmBase>(version.min(6));
                 o.set_handler(ProxyWmBaseH);
-                log_send("wl_registry.bind", slf.try_send_bind(name, o.clone()));
+                log_send("wl_registry.bind", receiver.try_send_bind(name, o.clone()));
                 self.ctx.with_shell(|sh| sh.wm_base = Some(o));
             }
             _ => {}
@@ -617,9 +620,9 @@ impl WlRegistryHandler for ProxyRegistryH {
 
 struct ProxyWmBaseH;
 impl XdgWmBaseHandler for ProxyWmBaseH {
-    fn handle_ping(&mut self, slf: &Rc<XdgWmBase>, serial: u32) {
+    fn handle_ping(&mut self, receiver: &Rc<XdgWmBase>, serial: u32) {
         // The compositor pings our own wm_base; mpv can't pong it, so we must.
-        log_send("xdg_wm_base.pong", slf.try_send_pong(serial));
+        log_send("xdg_wm_base.pong", receiver.try_send_pong(serial));
     }
 }
 
@@ -648,8 +651,8 @@ struct ChildPresentH {
     rt: &'static WlRuntime,
 }
 impl WlSurfaceHandler for ChildPresentH {
-    fn handle_commit(&mut self, slf: &Rc<WlSurface>) {
-        log_send("wl_surface.commit", slf.try_send_commit());
+    fn handle_commit(&mut self, receiver: &Rc<WlSurface>) {
+        log_send("wl_surface.commit", receiver.try_send_commit());
         self.rt.root().request_present();
     }
 }

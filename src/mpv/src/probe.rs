@@ -10,6 +10,7 @@ const PROPS: &[&str] = &["mpv-version", "ffmpeg-version"];
 /// Spin up a throwaway handle and return `(property_name, value)` pairs
 /// for the static-version properties libmpv exposes. Returns an empty
 /// vec if handle creation or initialization fails.
+#[must_use]
 pub fn version_info() -> Vec<(String, String)> {
     let Ok(handle) = Handle::create() else {
         return Vec::new();
@@ -33,7 +34,7 @@ pub fn jfn_mpv_print_version_info() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     for (name, value) in version_info() {
-        let _ = writeln!(out, "{} {}", name, value);
+        let _ = writeln!(out, "{name} {value}");
     }
     let _ = out.flush();
 }

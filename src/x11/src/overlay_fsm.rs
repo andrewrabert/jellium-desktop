@@ -9,6 +9,7 @@ pub struct OverlayState {
 }
 
 impl OverlayState {
+    #[must_use]
     pub fn new_mapped(parent_fullscreen: bool) -> Self {
         Self {
             mapped: true,
@@ -27,7 +28,7 @@ pub struct Inputs {
     pub want_visible: bool,
     pub observed: Option<Geom>,
     /// The window's actual server map state, if known. Lets the FSM recover when
-    /// the WM withdraws (unmaps) the window during the override_redirect flip —
+    /// the WM withdraws (unmaps) the window during the `override_redirect` flip —
     /// we just re-map until it sticks (the WM withdraws only once).
     pub observed_mapped: Option<bool>,
 }
@@ -45,7 +46,7 @@ pub enum Effect {
     /// configure. The geometry thread is the sole sizer, so placement and size
     /// move together; emitted only when the observed rect differs (or a just-
     /// mapped overlay has no trustworthy sample), which keeps our own
-    /// ConfigureNotify from looping.
+    /// `ConfigureNotify` from looping.
     Place,
 }
 

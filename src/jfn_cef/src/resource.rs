@@ -62,10 +62,7 @@ wrap_scheme_handler_factory! {
             let url = crate::cef_string::userfree_to_string(&url_uf);
 
             // Strip scheme prefix and query/fragment.
-            let after_scheme = url
-                .find("://")
-                .map(|p| &url[p + 3..])
-                .unwrap_or(&url);
+            let after_scheme = url.find("://").map_or(&*url, |p| &url[p + 3..]);
             let url_path = after_scheme
                 .split(['?', '#'])
                 .next()
@@ -123,7 +120,7 @@ wrap_resource_handler! {
             response_length: Option<&mut i64>,
             _redirect_url: Option<&mut CefString>,
         ) {
-            let len = self.inner.bytes.len() as i64;
+            let len = i64::try_from(self.inner.bytes.len()).unwrap_or(i64::MAX);
             if let Some(rsp) = response {
                 rsp.set_status(200);
                 rsp.set_status_text(Some(&CefString::from("OK")));
@@ -146,7 +143,7 @@ wrap_resource_handler! {
                 return 0;
             }
             let remaining = total - offset;
-            let n = remaining.min(bytes_to_read as usize);
+            let n = remaining.min(usize::try_from(bytes_to_read).unwrap_or(0));
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.inner.bytes.as_ptr().add(offset),
@@ -155,7 +152,7 @@ wrap_resource_handler! {
                 );
             }
             self.inner.offset.store(offset + n, Ordering::Relaxed);
-            if let Some(br) = bytes_read { *br = n as i32; }
+            if let Some(br) = bytes_read { *br = i32::try_from(n).unwrap_or(i32::MAX); }
             1
         }
     }

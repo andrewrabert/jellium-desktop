@@ -28,7 +28,17 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
     let build_dir = paths::mpv_build_dir(out);
     let cplayer_flag = if cplayer { "true" } else { "false" };
 
-    if !build_dir.join("build.ninja").exists() {
+    if build_dir.join("build.ninja").exists() {
+        let status = Command::new("meson")
+            .args(["configure"])
+            .arg(&build_dir)
+            .arg(format!("-Dcplayer={cplayer_flag}"))
+            .status()
+            .context("spawn meson configure")?;
+        if !status.success() {
+            bail!("meson configure failed");
+        }
+    } else {
         println!("Configuring mpv with meson (cplayer={cplayer_flag})...");
         std::fs::create_dir_all(out)?;
         let status = Command::new("meson")
@@ -43,16 +53,6 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
             .context("spawn meson setup")?;
         if !status.success() {
             bail!("meson setup failed");
-        }
-    } else {
-        let status = Command::new("meson")
-            .args(["configure"])
-            .arg(&build_dir)
-            .arg(format!("-Dcplayer={cplayer_flag}"))
-            .status()
-            .context("spawn meson configure")?;
-        if !status.success() {
-            bail!("meson configure failed");
         }
     }
 

@@ -40,7 +40,7 @@ mod tests {
         jfn_platform_abi::COVERED_SCALES
             .into_iter()
             .max()
-            .map(|s| s.as_f32())
+            .map(jfn_platform_abi::Scale::as_f32)
     }
 
     #[test]

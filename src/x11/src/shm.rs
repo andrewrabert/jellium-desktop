@@ -52,7 +52,7 @@ fn attach_memfd(conn: &RustConnection, size: usize) -> Option<(shm::Seg, MmapMut
         MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
     )
     .ok()?;
-    ftruncate(&fd, size as i64).ok()?;
+    ftruncate(&fd, i64::try_from(size).ok()?).ok()?;
     // Sealed against grow/shrink so the server's mapping can never fault.
     fcntl(
         &fd,

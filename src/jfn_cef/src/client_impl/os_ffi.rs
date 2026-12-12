@@ -5,7 +5,7 @@
 
 // macOS uses raw `*mut u8` handles and never touches `sys`.
 #[cfg(not(target_os = "macos"))]
-use cef::*;
+use cef::sys;
 
 #[cfg(target_os = "linux")]
 pub type CursorHandle = std::os::raw::c_ulong;

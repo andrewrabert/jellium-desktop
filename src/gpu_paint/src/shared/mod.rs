@@ -29,6 +29,16 @@ pub(crate) use backend::{RenderNode, adapter_matches};
 #[error("shared-texture import failed: {0}")]
 pub(crate) struct ImportFailed(pub(crate) &'static str);
 
+/// Turns a producer's frame into a texture. Each backend's importer implements
+/// it, whether or not it keeps state across frames.
+pub(crate) trait Import {
+    fn import(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &crate::SharedTexture,
+    ) -> Result<Imported, ImportFailed>;
+}
+
 /// One imported frame, ready to sample.
 pub(crate) struct Imported {
     pub(crate) texture: wgpu::Texture,

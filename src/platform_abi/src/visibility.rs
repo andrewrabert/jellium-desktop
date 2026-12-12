@@ -13,6 +13,7 @@ pub enum Visibility {
 
 impl Visibility {
     /// The visibility a boolean predicate asks for.
+    #[must_use]
     pub fn shown(shown: bool) -> Visibility {
         if shown {
             Visibility::Shown
@@ -21,6 +22,7 @@ impl Visibility {
         }
     }
 
+    #[must_use]
     pub fn is_shown(self) -> bool {
         matches!(self, Visibility::Shown)
     }
@@ -48,9 +50,11 @@ impl VisibilityCommit {
         self.visibility
     }
 
-    /// `Ok` with the visibility when the platform call applied the change
-    /// before it returned. Otherwise `Err` with the commit, whose
-    /// acknowledgement is still to come.
+    /// The visibility when the platform call applied the change before it
+    /// returned.
+    ///
+    /// # Errors
+    /// Hands back the commit when its acknowledgement is still to come.
     pub fn applied(self) -> Result<Visibility, VisibilityCommit> {
         match self.ack {
             Ack::Immediate => Ok(self.visibility),
@@ -70,6 +74,7 @@ pub enum Ack {
 
 impl Ack {
     /// The platform call applied the change before it returned.
+    #[must_use]
     pub fn immediate() -> Ack {
         Ack::Immediate
     }

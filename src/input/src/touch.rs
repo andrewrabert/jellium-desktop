@@ -53,6 +53,7 @@ impl Default for Touches {
 }
 
 impl Touches {
+    #[must_use]
     pub const fn new() -> Self {
         Self { owners: Vec::new() }
     }

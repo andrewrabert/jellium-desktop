@@ -34,6 +34,7 @@ impl Item {
         Item::SelectAll,
     ];
 
+    #[must_use]
     pub fn command(self) -> jfn_input::EditCommand {
         use jfn_input::EditCommand as E;
         match self {
@@ -46,6 +47,7 @@ impl Item {
         }
     }
 
+    #[must_use]
     pub fn label(self, strings: &Strings) -> &'static str {
         match self {
             Item::Undo => strings.undo,
@@ -58,15 +60,15 @@ impl Item {
     }
 
     /// Enabled exactly when it would change something; Paste always.
+    #[must_use]
     pub fn enabled(self, field: &Snapshot) -> bool {
-        let edit = field.edit_state();
+        let edit = field.edit;
         match self {
             Item::Undo => edit.undo,
             Item::Redo => edit.redo,
-            Item::Cut => edit.cut,
-            Item::Copy => edit.copy,
+            Item::Cut | Item::Copy => edit.text == jfn_input::FieldText::Selected,
             Item::Paste => true,
-            Item::SelectAll => edit.select_all,
+            Item::SelectAll => edit.text != jfn_input::FieldText::Empty,
         }
     }
 
@@ -90,6 +92,10 @@ impl Item {
 /// Raises the edit menu for `field` at `anchor`, in window coordinates. A
 /// selection posts [`crate::shell::actor::Work::EditAt`] naming `field`; a dismissal
 /// posts nothing. No accelerator text is drawn.
+///
+/// # Errors
+///
+/// Returns a [`MenuOpenError`] when the host menu cannot be opened.
 pub fn open_edit(
     field: &Snapshot,
     anchor: WindowPoint,

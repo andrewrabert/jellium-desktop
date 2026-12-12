@@ -50,7 +50,7 @@ impl Routing {
 pub enum ShellHit {
     /// A modal view owns the whole window.
     Modal,
-    /// A resize grip; the payload is the xdg_toplevel resize-edge mask,
+    /// A resize grip; the payload is the `xdg_toplevel` resize-edge mask,
     /// top=1 bottom=2 left=4 right=8, corners the ORs.
     Grip(c_int),
     /// The titlebar's drag region.
@@ -64,6 +64,7 @@ pub enum ShellHit {
 /// A modal takes everything. Otherwise the resize grips take the pointer
 /// first, then the titlebar strip splits into its controls and its drag
 /// region; with no titlebar the shell takes nothing.
+#[must_use]
 pub fn hit(routing: Routing, p: WindowPoint) -> ShellHit {
     if routing.shell.modal_open {
         return ShellHit::Modal;
@@ -84,6 +85,7 @@ pub fn hit(routing: Routing, p: WindowPoint) -> ShellHit {
     ShellHit::Drag
 }
 
+#[must_use]
 pub fn route_pointer(routing: Routing, p: WindowPoint) -> Target {
     match hit(routing, p) {
         ShellHit::Miss => Target::Web,
@@ -91,6 +93,7 @@ pub fn route_pointer(routing: Routing, p: WindowPoint) -> Target {
     }
 }
 
+#[must_use]
 pub fn route_key(state: ShellState) -> Target {
     if state.modal_open {
         Target::Shell
@@ -100,6 +103,7 @@ pub fn route_key(state: ShellState) -> Target {
 }
 
 /// The window's own focus while no modal owns input, never while one does.
+#[must_use]
 pub fn web_focus(window_focused: bool, modal_open: bool) -> bool {
     window_focused && !modal_open
 }
@@ -108,6 +112,7 @@ pub fn web_focus(window_focused: bool, modal_open: bool) -> bool {
 // a control codepoint restates the named key the key event already carried
 // a system char is Windows' WM_SYSCHAR, an Alt-modified accelerator
 // Command, or Ctrl without Alt, is a shortcut; Ctrl with Alt is AltGr and types
+#[must_use]
 pub fn is_text(ch: char, modifiers: u32, is_system_key: bool) -> bool {
     use jfn_platform_abi::event_flags as ef;
     let held = |flag: u32| modifiers & flag != 0;
@@ -117,8 +122,9 @@ pub fn is_text(ch: char, modifiers: u32, is_system_key: bool) -> bool {
         && (!held(ef::EVENTFLAG_CONTROL_DOWN) || held(ef::EVENTFLAG_ALT_DOWN))
 }
 
-/// The xdg_toplevel resize-edge mask under `p`, or `None`.
+/// The `xdg_toplevel` resize-edge mask under `p`, or `None`.
 /// top=1 bottom=2 left=4 right=8; corners are the ORs.
+#[must_use]
 pub fn resize_edge(routing: Routing, p: WindowPoint) -> Option<c_int> {
     if routing.shell.modal_open || !routing.titlebar() {
         return None;
@@ -157,10 +163,12 @@ pub fn resize_edge(routing: Routing, p: WindowPoint) -> Option<c_int> {
     if mask == 0 { None } else { Some(mask) }
 }
 
+#[must_use]
 pub fn to_web_point(p: WindowPoint, web_top: c_int) -> WebPoint {
     WebPoint::from_view(p.x(), p.y() - f64::from(web_top))
 }
 
+#[must_use]
 pub fn from_web_point(p: WebPoint, web_top: c_int) -> WindowPoint {
     WindowPoint::from_window(p.x(), p.y() + f64::from(web_top))
 }

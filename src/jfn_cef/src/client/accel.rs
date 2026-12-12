@@ -34,7 +34,9 @@ pub(crate) fn acquire(info: &AcceleratedPaintInfo) -> Option<SharedTexture> {
     }
     // Include every memory plane the modifier uses; DCC/CCS modifiers add an
     // auxiliary plane beyond the color plane.
-    let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+    let n = usize::try_from(info.plane_count)
+        .unwrap_or(0)
+        .min(info.planes.len());
     if n < 1 {
         return None;
     }

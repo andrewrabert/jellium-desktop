@@ -94,9 +94,17 @@ pub trait ShellInput: Send + Sync {
 pub struct FieldEdit {
     pub undo: bool,
     pub redo: bool,
-    pub cut: bool,
-    pub copy: bool,
-    pub select_all: bool,
+    pub text: FieldText,
+}
+
+/// The focused field's text as Cut, Copy and Select All see it: a selection
+/// is cut or copied, and any text can be selected.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum FieldText {
+    #[default]
+    Empty,
+    Unselected,
+    Selected,
 }
 
 static FIELD_EDIT: Mutex<Option<FieldEdit>> = Mutex::new(None);

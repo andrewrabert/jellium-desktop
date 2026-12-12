@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 /// Before launching `xdg-open`, determine how to handle the `WAYLAND_DISPLAY` environment variable.
+#[derive(Clone, Copy)]
 enum WaylandDisplay<'a> {
     /// Use the current value of `WAYLAND_DISPLAY` from the environment.
     Inherit,

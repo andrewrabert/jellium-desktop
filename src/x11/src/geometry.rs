@@ -36,7 +36,11 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// An error is the geometry thread's panic.
+    /// Stops and joins the geometry thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the geometry thread's panic payload.
     pub fn join(&mut self) -> std::thread::Result<()> {
         self.stop.notify_one();
         self.join
@@ -152,7 +156,11 @@ pub fn start(
     });
 }
 
-/// An error is the geometry thread's panic.
+/// Stops and joins the geometry thread.
+///
+/// # Errors
+///
+/// Returns the geometry thread's panic payload.
 pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
     let joined = g.as_mut().map_or(Ok(()), Handle::join);
@@ -478,18 +486,8 @@ fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
                 }
             }
             GeometryCommand::SetTopInset { id, top_physical } => {
-                let changed = {
-                    let mut g = registry().lock();
-                    match g.get_mut(id) {
-                        Some(record) if record.top_physical != top_physical => {
-                            record.top_physical = top_physical;
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                if !changed {
-                    continue;
+                if let Some(record) = registry().lock().get_mut(id) {
+                    record.top_physical = top_physical;
                 }
             }
         }
@@ -528,7 +526,8 @@ fn watch_compositor(conn: &RustConnection, root: Window) {
         return;
     };
     if !matches!(
-        conn.xfixes_query_version(5, 0).map(|c| c.reply()),
+        conn.xfixes_query_version(5, 0)
+            .map(x11rb::cookie::Cookie::reply),
         Ok(Ok(_))
     ) {
         return;
@@ -538,7 +537,7 @@ fn watch_compositor(conn: &RustConnection, root: Window) {
             false,
             crate::lifecycle::cm_atom_name(host.screen_num).as_bytes(),
         )
-        .map(|c| c.reply())
+        .map(x11rb::cookie::Cookie::reply)
     else {
         return;
     };
@@ -556,10 +555,10 @@ fn query_geometry(conn: &RustConnection, window: Window, root: Window) -> Option
         .reply()
         .ok()?;
     Some((
-        trans.dst_x as i32,
-        trans.dst_y as i32,
-        geo.width as i32,
-        geo.height as i32,
+        i32::from(trans.dst_x),
+        i32::from(trans.dst_y),
+        i32::from(geo.width),
+        i32::from(geo.height),
     ))
 }
 
@@ -571,7 +570,7 @@ fn read_wm_state(conn: &RustConnection, win: Window) -> (bool, bool) {
     let a = &host.atoms;
     if let Ok(Ok(reply)) = conn
         .get_property(false, win, a.net_wm_state, AtomEnum::ATOM, 0, 64)
-        .map(|c| c.reply())
+        .map(x11rb::cookie::Cookie::reply)
         && let Some(vals) = reply.value32()
     {
         let (mut fs, mut mv, mut mh) = (false, false, false);
@@ -586,13 +585,13 @@ fn read_wm_state(conn: &RustConnection, win: Window) -> (bool, bool) {
 }
 
 fn geometric_fullscreen(conn: &RustConnection, root: Window, geom: Geom) -> bool {
-    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(|c| c.reply()) {
-        return geom.2 >= rgeo.width as i32 && geom.3 >= rgeo.height as i32;
+    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(x11rb::cookie::Cookie::reply) {
+        return geom.2 >= i32::from(rgeo.width) && geom.3 >= i32::from(rgeo.height);
     }
     false
 }
 
-/// An empty XShape input region: the window accepts no pointer events of its
+/// An empty `XShape` input region: the window accepts no pointer events of its
 /// own, so everything falls through to the app top-level below it.
 fn set_empty_input_region(conn: &RustConnection, window: Window) {
     let _ = conn.shape_rectangles(
@@ -692,8 +691,8 @@ impl GeoLoop {
         let fill = ConfigureWindowAux::new()
             .x(0)
             .y(0)
-            .width(fill_w as u32)
-            .height(fill_h as u32);
+            .width(fill_w.cast_unsigned())
+            .height(fill_h.cast_unsigned());
         let _ = conn.configure_window(video_host, &fill);
         if let Some(embed) = embed {
             let _ = conn.configure_window(embed, &fill);
@@ -790,7 +789,7 @@ fn parse_sync_request(e: &ClientMessageEvent) -> Option<(i32, u32)> {
     if e.type_ != host.atoms.wm_protocols || data[0] != host.atoms.net_wm_sync_request {
         return None;
     }
-    Some((data[3] as i32, data[2]))
+    Some((data[3].cast_signed(), data[2]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -886,7 +885,7 @@ impl GeoLoop {
         publish_applied(mark);
     }
 
-    fn on_event(&mut self, ev: Event) {
+    fn on_event(&mut self, ev: &Event) {
         let pending = handle_event(self, ev);
         self.raise_to(pending);
     }
@@ -942,7 +941,7 @@ impl Drop for GeoLoop {
     }
 }
 
-fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
+fn handle_event(state: &mut GeoLoop, ev: &Event) -> Pending {
     let is_parentish = |w: Window| w == state.parent || w == state.frame;
     match ev {
         Event::CreateNotify(e) => {
@@ -1022,22 +1021,22 @@ fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
             Pending::Idle
         }
         Event::ClientMessage(e) => {
-            if e.window == state.parent && is_wm_delete(&e) {
+            if e.window == state.parent && is_wm_delete(e) {
                 jfn_shutdown_initiate();
             } else if e.window == state.parent
-                && let Some((hi, lo)) = parse_sync_request(&e)
+                && let Some((hi, lo)) = parse_sync_request(e)
             {
                 state.work.latch_sync(hi, lo);
             }
             Pending::Idle
         }
         Event::XfixesSelectionNotify(e) => {
-            if e.owner != x11rb::NONE {
-                tracing::debug!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_DETECTED_MSG);
-                Pending::Restack
-            } else {
+            if e.owner == x11rb::NONE {
                 tracing::error!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_NOT_DETECTED_MSG);
                 Pending::Idle
+            } else {
+                tracing::debug!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_DETECTED_MSG);
+                Pending::Restack
             }
         }
         _ => Pending::Idle,
@@ -1048,7 +1047,7 @@ async fn drain_ready(source: &mut X11Source, state: &mut GeoLoop) -> Result<(), 
     loop {
         tokio::select! {
             biased;
-            ev = source.next() => state.on_event(ev?),
+            ev = source.next() => state.on_event(&ev?),
             () = std::future::ready(()) => return Ok(()),
         }
     }
@@ -1089,7 +1088,7 @@ fn geometry_thread_body(
                 ev = source.next() => {
                     let drained = match ev {
                         Ok(ev) => {
-                            state.on_event(ev);
+                            state.on_event(&ev);
                             drain_ready(&mut source, &mut state).await
                         }
                         Err(e) => Err(e),

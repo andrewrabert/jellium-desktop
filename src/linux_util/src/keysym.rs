@@ -4,46 +4,35 @@ use xkbcommon::xkb::keysyms as ks;
 
 pub fn keysym_to_vkey(sym: u32) -> i32 {
     if (ks::KEY_a..=ks::KEY_z).contains(&sym) {
-        return (b'A' as u32 + (sym - ks::KEY_a)) as i32;
+        return (u32::from(b'A') + (sym - ks::KEY_a)).cast_signed();
     }
     if (ks::KEY_A..=ks::KEY_Z).contains(&sym) {
-        return sym as i32;
+        return sym.cast_signed();
     }
     if (ks::KEY_0..=ks::KEY_9).contains(&sym) {
-        return sym as i32;
+        return sym.cast_signed();
     }
     if (ks::KEY_F1..=ks::KEY_F12).contains(&sym) {
-        return 0x70 + (sym - ks::KEY_F1) as i32;
+        return 0x70 + (sym - ks::KEY_F1).cast_signed();
     }
 
     match sym {
-        ks::KEY_Return => 0x0D,
+        ks::KEY_Return | ks::KEY_KP_Enter => 0x0D,
         ks::KEY_Escape => 0x1B,
         ks::KEY_Tab | ks::KEY_ISO_Left_Tab => 0x09,
         ks::KEY_BackSpace => 0x08,
         ks::KEY_space => 0x20,
-        ks::KEY_Left => 0x25,
-        ks::KEY_Up => 0x26,
-        ks::KEY_Right => 0x27,
-        ks::KEY_Down => 0x28,
-        ks::KEY_Home => 0x24,
-        ks::KEY_End => 0x23,
-        ks::KEY_Page_Up => 0x21,
-        ks::KEY_Page_Down => 0x22,
-        ks::KEY_Delete => 0x2E,
-        ks::KEY_Insert => 0x2D,
+        ks::KEY_Left | ks::KEY_KP_Left => 0x25,
+        ks::KEY_Up | ks::KEY_KP_Up => 0x26,
+        ks::KEY_Right | ks::KEY_KP_Right => 0x27,
+        ks::KEY_Down | ks::KEY_KP_Down => 0x28,
+        ks::KEY_Home | ks::KEY_KP_Home => 0x24,
+        ks::KEY_End | ks::KEY_KP_End => 0x23,
+        ks::KEY_Page_Up | ks::KEY_KP_Page_Up => 0x21,
+        ks::KEY_Page_Down | ks::KEY_KP_Page_Down => 0x22,
+        ks::KEY_Delete | ks::KEY_KP_Delete => 0x2E,
+        ks::KEY_Insert | ks::KEY_KP_Insert => 0x2D,
         ks::KEY_Menu => 0x5D,
-        ks::KEY_KP_Enter => 0x0D,
-        ks::KEY_KP_Home => 0x24,
-        ks::KEY_KP_Left => 0x25,
-        ks::KEY_KP_Up => 0x26,
-        ks::KEY_KP_Right => 0x27,
-        ks::KEY_KP_Down => 0x28,
-        ks::KEY_KP_Page_Up => 0x21,
-        ks::KEY_KP_Page_Down => 0x22,
-        ks::KEY_KP_End => 0x23,
-        ks::KEY_KP_Insert => 0x2D,
-        ks::KEY_KP_Delete => 0x2E,
         // OEM punctuation. Required so Chromium can derive event.key (e.g.
         // '>' from Shift+Period) for DOM keydown handlers; without a VK
         // here, jellyfin-web shortcuts like '<' / '>' never match.

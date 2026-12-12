@@ -57,10 +57,11 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 // init / cleanup
 // =====================================================================
 
-pub(crate) async fn init(
+pub(crate) fn init(
     rt: &'static crate::runtime::WlRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+    use crate::paint_override::WlPaintOverride as Req;
     use jfn_platform_abi::PlatformInitError as Error;
     let Some(display) = crate::app_conn::app_display(rt) else {
         return Err(Error::backend(
@@ -85,7 +86,6 @@ pub(crate) async fn init(
     // after this point won't start a spurious transition.
     core.was_fullscreen = jfn_playback::ingest_driver::jfn_playback_fullscreen();
 
-    use crate::paint_override::WlPaintOverride as Req;
     let requested = rt.paint_request();
     let explicit = requested.is_some();
     let entry = requested.unwrap_or(Req::Dmabuf);

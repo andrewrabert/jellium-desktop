@@ -1,10 +1,9 @@
 //! CSS- and mpv-form color string parsing. Both parsers pack the result
 //! into a 24-bit RGB integer and use 0 (black) for malformed input.
 //!
-//! Also hosts the window-scoped ThemeColor tracker (see [`theme`]).
+//! Also hosts the window-scoped `ThemeColor` tracker (see [`theme`]).
 
 pub mod theme;
-
 use std::ffi::{CStr, c_char};
 
 fn parse_hex_nibble(c: u8) -> Option<u8> {
@@ -26,11 +25,12 @@ fn parse_hex_byte(s: &[u8]) -> Option<u8> {
 }
 
 fn pack(r: u8, g: u8, b: u8) -> u32 {
-    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
 }
 
 /// Parse a `<meta name="theme-color">` value: `#RGB` or `#RRGGBB`. Returns 0
 /// on malformed input.
+#[must_use]
 pub fn parse_cef(s: &[u8]) -> u32 {
     if s.first() != Some(&b'#') {
         return 0;
@@ -38,32 +38,26 @@ pub fn parse_cef(s: &[u8]) -> u32 {
     let hex = &s[1..];
     match hex.len() {
         3 => {
-            let r = match parse_hex_nibble(hex[0]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(r) = parse_hex_nibble(hex[0]) else {
+                return 0;
             };
-            let g = match parse_hex_nibble(hex[1]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(g) = parse_hex_nibble(hex[1]) else {
+                return 0;
             };
-            let b = match parse_hex_nibble(hex[2]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(b) = parse_hex_nibble(hex[2]) else {
+                return 0;
             };
             pack(r * 0x11, g * 0x11, b * 0x11)
         }
         6 => {
-            let r = match parse_hex_byte(&hex[0..2]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(r) = parse_hex_byte(&hex[0..2]) else {
+                return 0;
             };
-            let g = match parse_hex_byte(&hex[2..4]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(g) = parse_hex_byte(&hex[2..4]) else {
+                return 0;
             };
-            let b = match parse_hex_byte(&hex[4..6]) {
-                Some(v) => v,
-                None => return 0,
+            let Some(b) = parse_hex_byte(&hex[4..6]) else {
+                return 0;
             };
             pack(r, g, b)
         }
@@ -87,9 +81,10 @@ fn scale(v: f64) -> u8 {
     (v * 255.0).round() as u8
 }
 
-/// Parse any form mpv emits or accepts (third_party/mpv/options/m_option.c
+/// Parse any form mpv emits or accepts (`third_party/mpv/options/m_option.c`
 /// :2079-2147). mpv's `print_color` emits `#AARRGGBB` — alpha first. Does NOT
 /// accept CSS `#RGB`. Returns 0 on malformed input.
+#[must_use]
 pub fn parse_mpv(s: &[u8]) -> u32 {
     if s.is_empty() {
         return 0;
@@ -101,17 +96,14 @@ pub fn parse_mpv(s: &[u8]) -> u32 {
             8 => &hex[2..],
             _ => return 0,
         };
-        let r = match parse_hex_byte(&rgb[0..2]) {
-            Some(v) => v,
-            None => return 0,
+        let Some(r) = parse_hex_byte(&rgb[0..2]) else {
+            return 0;
         };
-        let g = match parse_hex_byte(&rgb[2..4]) {
-            Some(v) => v,
-            None => return 0,
+        let Some(g) = parse_hex_byte(&rgb[2..4]) else {
+            return 0;
         };
-        let b = match parse_hex_byte(&rgb[4..6]) {
-            Some(v) => v,
-            None => return 0,
+        let Some(b) = parse_hex_byte(&rgb[4..6]) else {
+            return 0;
         };
         return pack(r, g, b);
     }
@@ -124,9 +116,8 @@ pub fn parse_mpv(s: &[u8]) -> u32 {
         if n >= 4 {
             return 0;
         }
-        let v = match parse_unit_float(tok) {
-            Some(v) => v,
-            None => return 0,
+        let Some(v) = parse_unit_float(tok) else {
+            return 0;
         };
         comp[n] = v;
         n += 1;
@@ -153,12 +144,14 @@ unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
 
 /// # Safety
 /// `s` must be NUL-terminated or null.
+#[must_use]
 pub unsafe fn jfn_cef_parse_color(s: *const c_char) -> u32 {
     parse_cef(unsafe { cstr_bytes(s) })
 }
 
 /// # Safety
 /// `s` must be NUL-terminated or null.
+#[must_use]
 pub unsafe fn jfn_mpv_parse_color(s: *const c_char) -> u32 {
     parse_mpv(unsafe { cstr_bytes(s) })
 }
@@ -186,21 +179,21 @@ mod tests {
 
     #[test]
     fn cef_rrggbb() {
-        assert_eq!(cef("#000000"), 0x000000);
-        assert_eq!(cef("#FFFFFF"), 0xFFFFFF);
-        assert_eq!(cef("#FF00FF"), 0xFF00FF);
-        assert_eq!(cef("#0000FF"), 0x0000FF);
-        assert_eq!(cef("#abcdef"), 0xABCDEF);
-        assert_eq!(cef("#202020"), 0x202020);
-        assert_eq!(cef("#101010"), 0x101010);
+        assert_eq!(cef("#000000"), 0x0000_0000);
+        assert_eq!(cef("#FFFFFF"), 0x00FF_FFFF);
+        assert_eq!(cef("#FF00FF"), 0x00FF_00FF);
+        assert_eq!(cef("#0000FF"), 0x0000_00FF);
+        assert_eq!(cef("#abcdef"), 0x00AB_CDEF);
+        assert_eq!(cef("#202020"), 0x0020_2020);
+        assert_eq!(cef("#101010"), 0x0010_1010);
     }
 
     #[test]
     fn cef_rgb_shorthand() {
-        assert_eq!(cef("#000"), 0x000000);
-        assert_eq!(cef("#fff"), 0xFFFFFF);
-        assert_eq!(cef("#abc"), 0xAABBCC);
-        assert_eq!(cef("#f0f"), 0xFF00FF);
+        assert_eq!(cef("#000"), 0x0000_0000);
+        assert_eq!(cef("#fff"), 0x00FF_FFFF);
+        assert_eq!(cef("#abc"), 0x00AA_BBCC);
+        assert_eq!(cef("#f0f"), 0x00FF_00FF);
     }
 
     #[test]
@@ -230,15 +223,15 @@ mod tests {
     #[test]
     fn mpv_hash_rrggbb() {
         assert_eq!(mpv("#000000"), 0);
-        assert_eq!(mpv("#FFFFFF"), 0xFFFFFF);
-        assert_eq!(mpv("#abcdef"), 0xABCDEF);
+        assert_eq!(mpv("#FFFFFF"), 0x00FF_FFFF);
+        assert_eq!(mpv("#abcdef"), 0x00AB_CDEF);
     }
 
     #[test]
     fn mpv_hash_aarrggbb_drops_alpha() {
-        assert_eq!(mpv("#00FFFFFF"), 0xFFFFFF);
-        assert_eq!(mpv("#FFAA0000"), 0xAA0000);
-        assert_eq!(mpv("#80FF00FF"), 0xFF00FF);
+        assert_eq!(mpv("#00FFFFFF"), 0x00FF_FFFF);
+        assert_eq!(mpv("#FFAA0000"), 0x00AA_0000);
+        assert_eq!(mpv("#80FF00FF"), 0x00FF_00FF);
     }
 
     #[test]
@@ -252,12 +245,12 @@ mod tests {
     #[test]
     fn mpv_slash_form() {
         // 3 components: r/g/b
-        assert_eq!(mpv("1/0/0"), 0xFF0000);
-        assert_eq!(mpv("0/1/0"), 0x00FF00);
-        assert_eq!(mpv("0/0/1"), 0x0000FF);
+        assert_eq!(mpv("1/0/0"), 0x00FF_0000);
+        assert_eq!(mpv("0/1/0"), 0x0000_FF00);
+        assert_eq!(mpv("0/0/1"), 0x0000_00FF);
         assert_eq!(mpv("0.5/0.5/0.5"), pack(128, 128, 128));
         // 4 components: r/g/b/a, alpha dropped
-        assert_eq!(mpv("1/0/0/0.5"), 0xFF0000);
+        assert_eq!(mpv("1/0/0/0.5"), 0x00FF_0000);
         // 1 = gray
         assert_eq!(mpv("0.5"), 0); // no slash -> error
         assert_eq!(mpv("0.5/"), 0); // empty tok
@@ -267,8 +260,8 @@ mod tests {
     fn mpv_slash_gray_forms() {
         // single value with trailing slash isn't valid (empty 2nd tok)
         // 2 components: gray+alpha (alpha dropped, value used as gray)
-        assert_eq!(mpv("1/0"), 0xFFFFFF);
-        assert_eq!(mpv("0/1"), 0x000000);
+        assert_eq!(mpv("1/0"), 0x00FF_FFFF);
+        assert_eq!(mpv("0/1"), 0x0000_0000);
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub struct SettingsOverlay {
 }
 
 impl SettingsOverlay {
+    #[must_use]
     pub fn new(active: Tab, metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
         Self::with_settings(active, metadata, Settings::new())
     }
@@ -86,10 +87,12 @@ impl SettingsOverlay {
         Self::with_settings(active, metadata, Settings::testing())
     }
 
+    #[must_use]
     pub fn active(&self) -> Tab {
         self.active
     }
 
+    #[must_use]
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -110,6 +113,7 @@ impl SettingsOverlay {
         }
     }
 
+    #[must_use]
     pub fn restoration(&self) -> Restoration {
         Restoration {
             focus: self.settings_focus.clone(),
@@ -206,6 +210,7 @@ impl SettingsOverlay {
         }
     }
 
+    #[must_use]
     pub fn focus_target(&self) -> Option<Id> {
         match self.active {
             Tab::Settings => self.settings.focus_target(),

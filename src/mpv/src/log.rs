@@ -24,6 +24,7 @@ pub enum LogLevel {
 
 impl LogLevel {
     /// Token accepted by `mpv_request_log_messages`.
+    #[must_use]
     pub fn as_token(self) -> &'static std::ffi::CStr {
         match self {
             LogLevel::Off => c"no",
@@ -38,6 +39,7 @@ impl LogLevel {
     }
 
     /// Inverse of `from_raw` for the libmpv enum.
+    #[must_use]
     pub fn from_raw(raw: sys::mpv_log_level) -> Self {
         match raw {
             sys::mpv_log_level::MPV_LOG_LEVEL_FATAL => LogLevel::Fatal,
@@ -61,19 +63,19 @@ pub fn forward_to_tracing(msg: &LogMessage) {
     let prefix = msg.prefix.as_str();
     match msg.level {
         LogLevel::Fatal | LogLevel::Error => {
-            tracing::event!(target: "mpv", tracing::Level::ERROR, "{}: {}", prefix, text)
+            tracing::event!(target: "mpv", tracing::Level::ERROR, "{}: {}", prefix, text);
         }
         LogLevel::Warn => {
-            tracing::event!(target: "mpv", tracing::Level::WARN, "{}: {}", prefix, text)
+            tracing::event!(target: "mpv", tracing::Level::WARN, "{}: {}", prefix, text);
         }
         LogLevel::Info => {
-            tracing::event!(target: "mpv", tracing::Level::INFO, "{}: {}", prefix, text)
+            tracing::event!(target: "mpv", tracing::Level::INFO, "{}: {}", prefix, text);
         }
         LogLevel::Verbose => {
-            tracing::event!(target: "mpv", tracing::Level::DEBUG, "{}: {}", prefix, text)
+            tracing::event!(target: "mpv", tracing::Level::DEBUG, "{}: {}", prefix, text);
         }
         LogLevel::Debug => {
-            tracing::event!(target: "mpv", tracing::Level::TRACE, "{}: {}", prefix, text)
+            tracing::event!(target: "mpv", tracing::Level::TRACE, "{}: {}", prefix, text);
         }
         LogLevel::Trace | LogLevel::Off => tracing::event!(
             target: "mpv",

@@ -11,23 +11,23 @@ use crate::platform_ops;
 const ERR_ABORTED: c_int = cef::sys::cef_errorcode_t::ERR_ABORTED as c_int;
 
 impl Inner {
-    pub(crate) fn on_fullscreen_mode_change(&self, fullscreen: bool) {
+    pub(crate) fn on_fullscreen_mode_change(fullscreen: bool) {
         if let Some(p) = platform_ops::ops() {
             p.set_fullscreen(fullscreen);
         }
     }
 
-    pub(crate) fn emit_cursor(&self, shape: CursorShape) {
+    pub(crate) fn emit_cursor(shape: CursorShape) {
         jfn_input::cursor::cursor_from_web(shape);
     }
 
-    pub(crate) fn on_console_message(&self, level: c_int, msg: &str, src: &str, line: c_int) {
+    pub(crate) fn on_console_message(level: c_int, msg: &str, src: &str, line: c_int) {
         const LOGSEVERITY_VERBOSE: c_int = 1;
         const LOGSEVERITY_INFO: c_int = 2;
         const LOGSEVERITY_WARNING: c_int = 3;
         const LOGSEVERITY_ERROR: c_int = 4;
         const LOGSEVERITY_DEFAULT: c_int = 0;
-        let formatted = format!("{} ({}:{})", msg, src, line);
+        let formatted = format!("{msg} ({src}:{line})");
         let lvl = if level >= LOGSEVERITY_ERROR {
             jfn_logging::Level::Error
         } else if level == LOGSEVERITY_WARNING {
@@ -47,7 +47,7 @@ impl Inner {
         let formatted = format!(
             "CefLayer::OnLoadEnd name={} main={} code={} url={}",
             self.name_str(),
-            if is_main { 1 } else { 0 },
+            i32::from(is_main),
             code,
             url,
         );

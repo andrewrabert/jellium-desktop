@@ -24,6 +24,11 @@ use std::ffi::CStr;
     dead_code
 )]
 mod avcodec_sys {
+    /// libavcodec's `enum AVCodecID`: a C enum, so 4 bytes on every target.
+    #[repr(transparent)]
+    #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+    pub struct AVCodecID(std::os::raw::c_uint);
+
     include!(concat!(env!("OUT_DIR"), "/avcodec_bindings.rs"));
 }
 
@@ -46,8 +51,9 @@ pub struct Capabilities {
     pub demuxers: Vec<String>,
 }
 
+#[must_use]
 pub fn query(handle: Option<&Handle>) -> Capabilities {
-    unsafe { query_raw(handle.map(|h| h.raw()).unwrap_or(std::ptr::null_mut())) }
+    unsafe { query_raw(handle.map_or(std::ptr::null_mut(), Handle::raw)) }
 }
 
 /// Same as [`query`], but takes a raw `mpv_handle*` (non-owning). Used by
@@ -71,7 +77,7 @@ pub unsafe fn query_raw(raw: *mut sys::mpv_handle) -> Capabilities {
             raw,
             name.as_ptr(),
             sys::mpv_format::MPV_FORMAT_NODE,
-            &mut node as *mut _ as *mut std::os::raw::c_void,
+            (&raw mut node).cast::<std::os::raw::c_void>(),
         )
     };
     if rc < 0 {
@@ -82,18 +88,18 @@ pub unsafe fn query_raw(raw: *mut sys::mpv_handle) -> Capabilities {
         );
         return caps;
     }
-    let owned = unsafe { Node::from_raw(&node) };
-    unsafe { sys::mpv_free_node_contents(&mut node) };
+    let owned = unsafe { Node::from_raw(&raw const node) };
+    unsafe { sys::mpv_free_node_contents(&raw mut node) };
     caps.demuxers = parse_string_list(&owned);
     caps
 }
 
 fn enumerate_decoders() -> Vec<Codec> {
     let mut out = Vec::new();
-    let mut seen: HashSet<i32> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut iter: *mut std::os::raw::c_void = std::ptr::null_mut();
     loop {
-        let codec = unsafe { avcodec_sys::av_codec_iterate(&mut iter) };
+        let codec = unsafe { avcodec_sys::av_codec_iterate(&raw mut iter) };
         if codec.is_null() {
             break;
         }
@@ -107,8 +113,7 @@ fn enumerate_decoders() -> Vec<Codec> {
             avcodec_sys::AVMediaType::AVMEDIA_TYPE_SUBTITLE => MediaKind::Subtitle,
             _ => continue,
         };
-        let id = codec_ref.id.0 as i32;
-        if !seen.insert(id) {
+        if !seen.insert(codec_ref.id) {
             continue;
         }
         let name_ptr = unsafe { avcodec_sys::avcodec_get_name(codec_ref.id) };
@@ -156,8 +161,8 @@ mod tests {
 
     #[test]
     fn parse_string_list_rejects_non_array() {
-        assert!(parse_string_list(&Node::None).is_empty());
-        assert!(parse_string_list(&Node::Int(0)).is_empty());
+        assert_eq!(parse_string_list(&Node::None), Vec::<String>::new());
+        assert_eq!(parse_string_list(&Node::Int(0)), Vec::<String>::new());
     }
 
     #[test]

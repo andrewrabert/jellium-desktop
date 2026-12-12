@@ -21,7 +21,7 @@ pub enum EndFileReason {
     Quit,
     Error(crate::error::Error),
     Redirect,
-    Unknown(i32),
+    Unknown(i64),
 }
 
 impl EndFileReason {
@@ -35,9 +35,8 @@ impl EndFileReason {
             }
             sys::mpv_end_file_reason::MPV_END_FILE_REASON_REDIRECT => Self::Redirect,
             // The bindgen newtype wraps c_int on MSVC but c_uint on unix
-            // targets, so the cast is required on one and a no-op on the other.
-            #[allow(clippy::unnecessary_cast)]
-            other => Self::Unknown(other.0 as i32),
+            // targets; both widen losslessly to i64.
+            other => Self::Unknown(i64::from(other.0)),
         }
     }
 }
@@ -58,6 +57,7 @@ impl PropertyValue {
     /// # Safety
     /// `p` must point to a valid `mpv_event_property` whose `data` (if
     /// non-null) matches the declared `format`.
+    #[must_use]
     pub unsafe fn from_raw(p: *const sys::mpv_event_property) -> Self {
         if p.is_null() {
             return Self::None;
@@ -146,6 +146,7 @@ impl Event {
     /// All borrowed pointers are copied; the caller may invoke
     /// `mpv_wait_event` again immediately after this returns.
     #[allow(clippy::unnecessary_cast)] // mpv_event_id.0 is i32 on windows, u32 on linux
+    #[must_use]
     pub unsafe fn from_raw(ev: *const sys::mpv_event) -> Self {
         if ev.is_null() {
             return Event::None;
@@ -192,9 +193,10 @@ impl Event {
             sys::mpv_event_id::MPV_EVENT_FILE_LOADED => Event::FileLoaded,
             sys::mpv_event_id::MPV_EVENT_CLIENT_MESSAGE => unsafe {
                 let m = &*(ev.data as *const sys::mpv_event_client_message);
-                let mut args = Vec::with_capacity(m.num_args.max(0) as usize);
-                for i in 0..m.num_args {
-                    let p = *m.args.offset(i as isize);
+                let len = usize::try_from(m.num_args).unwrap_or(0);
+                let mut args = Vec::with_capacity(len);
+                for i in 0..len {
+                    let p = *m.args.add(i);
                     args.push(cstr_to_string(p));
                 }
                 Event::ClientMessage(args)

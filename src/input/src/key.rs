@@ -44,6 +44,7 @@ pub struct ShellKey {
 }
 
 impl KeyReport {
+    #[must_use]
     pub fn shell_key(&self) -> ShellKey {
         ShellKey {
             pressed: self.pressed,
@@ -59,6 +60,7 @@ impl KeyReport {
 /// lowercased.
 ///
 /// `None` for a control character, a surrogate, and a key that produces none.
+#[must_use]
 pub fn logical_char(codepoint: u32) -> Option<char> {
     let ch = char::from_u32(codepoint).filter(|c| !c.is_control())?;
     ch.to_lowercase().next()

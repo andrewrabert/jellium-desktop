@@ -167,8 +167,8 @@ impl State {
         &mut self,
         generation: Generation,
         place: MenuPlacement,
-        input: Arc<dyn InputTarget>,
-        parent: PopupParent,
+        input: &Arc<dyn InputTarget>,
+        parent: &PopupParent,
     ) {
         // Each generation drives exactly one create, so `<=` (not `<`) also
         // blocks resurrecting a just-destroyed popup: teardown leaves latest_generation
@@ -201,7 +201,7 @@ impl State {
         generation: Generation,
         place: MenuPlacement,
         input: Arc<dyn InputTarget>,
-        parent: PopupParent,
+        parent: &PopupParent,
     ) -> Result<(), GlobalError> {
         let positioner = positioner(&self.popups.xdg_shell, place.anchor, place.view.logical())?;
         let surface = Surface::new(&self.compositor, &self.qh)?;
@@ -243,7 +243,7 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn paint_popup(&mut self, paint: MenuPaint) {
+    pub(crate) fn paint_popup(&mut self, paint: &MenuPaint) {
         let generation = paint.generation;
         if self.popups.current.generation() != Some(generation) {
             return;
@@ -252,7 +252,7 @@ impl State {
         let rt = self.rt;
         let attached = rt
             .window()
-            .with_basis(paint.basis, || self.attach_popup(&paint));
+            .with_basis(paint.basis, || self.attach_popup(paint));
         match attached {
             Ok(Ok(())) => {}
             Ok(Err(e)) if !first => {
@@ -345,7 +345,7 @@ impl Dispatch<WpViewporter, ()> for State {
         _: &mut Self,
         _: &WpViewporter,
         _: <WpViewporter as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -356,7 +356,7 @@ impl Dispatch<WpViewport, ()> for State {
         _: &mut Self,
         _: &WpViewport,
         _: <WpViewport as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {

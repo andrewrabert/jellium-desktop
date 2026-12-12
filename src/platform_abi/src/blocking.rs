@@ -35,6 +35,14 @@ impl std::error::Error for BlockingError {
 
 /// `spawn` acquires a worker for the supplied job. Rejection returns the exact
 /// original work, including native owners captured by it, to the caller.
+///
+/// # Errors
+/// Fails when `spawn` cannot acquire a worker; the error carries the
+/// original work.
+///
+/// # Panics
+/// Never: a rejected worker never runs its job, so the work is still in
+/// its slot.
 pub fn spawn_preserving(
     work: Work,
     spawn: impl FnOnce(Work) -> std::io::Result<std::thread::JoinHandle<()>>,

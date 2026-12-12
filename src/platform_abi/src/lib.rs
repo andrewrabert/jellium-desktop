@@ -215,6 +215,7 @@ pub enum DisplayBackend {
 
 impl DisplayBackend {
     /// The modifier that means "application action" in keyboard shortcuts.
+    #[must_use]
     pub fn action_modifier_flag(self) -> u32 {
         match self {
             DisplayBackend::MacOS => event_flags::EVENTFLAG_COMMAND_DOWN,
@@ -225,6 +226,7 @@ impl DisplayBackend {
     /// Whether CEF's browser-process `MainArgs` carries the full argv for
     /// Chromium to parse. When false the caller hands CEF a clean
     /// `[argv[0]]` and pushes switches explicitly instead.
+    #[must_use]
     pub fn cef_full_browser_argv(self) -> bool {
         matches!(self, DisplayBackend::Windows)
     }
@@ -252,6 +254,7 @@ pub enum WindowDecorations {
 impl WindowDecorations {
     /// Wire/persistence contract: settings.json, the JS↔Rust IPC, and the web
     /// settings UI all speak these literals.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             WindowDecorations::Csd => "csd",
@@ -260,6 +263,7 @@ impl WindowDecorations {
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "csd" => Some(WindowDecorations::Csd),
@@ -267,6 +271,13 @@ impl WindowDecorations {
             "serverThemed" => Some(WindowDecorations::ServerThemed),
             _ => None,
         }
+    }
+}
+
+/// Serializes as the [`WindowDecorations::as_str`] wire literal.
+impl serde::Serialize for WindowDecorations {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -293,6 +304,7 @@ pub struct DecorationOptions {
 }
 
 impl DecorationOptions {
+    #[must_use]
     pub fn csd_only() -> Self {
         Self {
             server: false,
@@ -300,6 +312,7 @@ impl DecorationOptions {
         }
     }
 
+    #[must_use]
     pub fn with_server(themed: bool) -> Self {
         Self {
             server: true,
@@ -307,10 +320,12 @@ impl DecorationOptions {
         }
     }
 
+    #[must_use]
     pub fn all() -> Self {
         Self::with_server(true)
     }
 
+    #[must_use]
     pub fn contains(self, mode: WindowDecorations) -> bool {
         match mode {
             WindowDecorations::Csd => true,
@@ -321,6 +336,7 @@ impl DecorationOptions {
 
     /// Whether there is anything to choose — a CSD-only set leaves the user
     /// no decision, so the settings entry is hidden.
+    #[must_use]
     pub fn has_choice(self) -> bool {
         self.server
     }
@@ -422,7 +438,7 @@ pub trait TitlebarControls: Send + Sync {
     fn start_move(&self);
 
     /// Begin an interactive, compositor-driven resize from the given edge.
-    /// `edge` is the xdg_toplevel resize-edge mask: top=1, bottom=2, left=4,
+    /// `edge` is the `xdg_toplevel` resize-edge mask: top=1, bottom=2, left=4,
     /// right=8, corners are the ORs.
     fn start_resize(&self, edge: c_int);
 }
@@ -478,16 +494,24 @@ pub trait Platform: Send + Sync {
         &'a self,
         access: &'a LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), DetachError>>;
+    /// # Errors
+    /// Fails when the backend cannot release host state.
     fn post_window_cleanup(&self, access: &LifecycleAccess) -> Result<(), HostReleaseError>;
 
     // Per-surface
     /// The surface starts in `initial`; no surface is born at a default.
     fn alloc_surface(&self, initial: Visibility, placement: SurfacePlacement) -> SurfaceHandle;
-    /// An error when a thread that served the surface panicked; the surface
-    /// is freed either way.
+    /// The surface is freed either way.
+    ///
+    /// # Errors
+    /// Fails when a thread that served the surface panicked.
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), DetachError>;
     /// Presents `frame`, or hands it back undischarged when this surface has no
     /// commit stream for it.
+    ///
+    /// # Errors
+    /// Hands `frame` back undischarged when this surface has no commit
+    /// stream for it.
     fn surface_present<'a>(
         &self,
         s: SurfaceHandle,
@@ -516,6 +540,9 @@ pub trait Platform: Send + Sync {
 
     /// Applies the whole order, bottom first, in one transaction, and pins the
     /// video plane below every named surface.
+    ///
+    /// # Errors
+    /// Fails when the backend cannot apply the order.
     fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), StackError>;
 
     /// How this backend delivers `kind`; `Host` names the backend's own menu
@@ -540,6 +567,8 @@ pub trait Platform: Send + Sync {
     /// sink.
     fn media_session(&self) -> &dyn MediaSink;
 
+    /// # Errors
+    /// Fails when the CEF resource paths cannot be resolved.
     fn cef_paths(&self) -> std::io::Result<CefPaths>;
 
     // Fullscreen
@@ -560,17 +589,24 @@ pub trait Platform: Send + Sync {
     fn resize_gate(&self) -> Option<&dyn ResizeGate>;
 
     /// The display scale this backend reports for the app window.
+    ///
+    /// # Errors
+    /// Fails when the window does not exist yet or reports no usable scale.
     fn scale(&self) -> Result<Scale, WindowStateError>;
 
     /// The display scale this backend reports for the display holding `at`,
     /// or for its own default display when `at` is `None`.
     fn display_scale(&self, at: Option<WindowPos>) -> Scale;
 
+    /// # Errors
+    /// Fails when the window does not exist yet or its state is incoherent.
     fn window_position(&self) -> Result<Option<WindowPlacement>, WindowStateError>;
 
     /// Who creates the app window, and the live geometry authority for it.
     fn window_owner(&self) -> WindowOwner<'_>;
 
+    /// # Errors
+    /// Fails when the screen bounds cannot be read.
     fn clamp_window_geometry(
         &self,
         g: &WindowGeometry,
@@ -585,7 +621,7 @@ pub trait Platform: Send + Sync {
     }
     /// Release [`run_main_loop`] so main can run the teardown tail. Safe from
     /// any thread. Default signals [`main_park_signal`]; macOS overrides to
-    /// stop the NSApp loop.
+    /// stop the `NSApp` loop.
     fn wake_main_loop(&self) {
         main_park_signal();
     }
@@ -662,8 +698,11 @@ pub trait Platform: Send + Sync {
 static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 
 /// Install the platform backend. Must be called exactly once during boot,
-/// before any other code dispatches through [`get`]. Panics if called
-/// twice — there is no "swap backend at runtime" path.
+/// before any other code dispatches through [`get`]. There is no "swap
+/// backend at runtime" path.
+///
+/// # Panics
+/// When called twice.
 #[allow(clippy::expect_used)] // boot invariant: install exactly once
 pub fn install(p: Box<dyn Platform>) {
     let leaked: &'static dyn Platform = Box::leak(p);
@@ -673,8 +712,10 @@ pub fn install(p: Box<dyn Platform>) {
         .expect("install() called twice");
 }
 
-/// Returns the installed platform backend. Panics if [`install`] hasn't
-/// been called yet.
+/// Returns the installed platform backend.
+///
+/// # Panics
+/// When [`install`] hasn't been called yet.
 ///
 /// # Safety
 /// The caller must own the platform lifecycle phase or a live dependent lease
@@ -688,7 +729,7 @@ pub unsafe fn get() -> &'static dyn Platform {
         .expect("jfn_platform_abi::get() called before install()")
 }
 
-/// Like [`get`] but returns `None` before install. Used by jfn_cef's
+/// Like [`get`] but returns `None` before install. Used by `jfn_cef`'s
 /// `OnConsoleMessage` and similar paths that may fire during early CEF
 /// helper-process boot when no platform is installed.
 ///
@@ -721,6 +762,9 @@ pub fn try_lease() -> Option<PlatformLease> {
 
 /// Resolve configuration through the backend's data-only policy. This exposes
 /// no native handle and is valid during preparation, before runtime publication.
+///
+/// # Panics
+/// When [`install`] hasn't been called yet.
 #[allow(clippy::expect_used)]
 pub fn resolve_window_decorations(configured: Option<WindowDecorations>) -> WindowDecorations {
     PLATFORM
@@ -773,7 +817,7 @@ pub fn notify_decorations_changed() {
     DECORATIONS_LISTENERS.notify();
 }
 
-/// Backend lifecycle authority. Only PlatformRuntime can construct this token.
+/// Backend lifecycle authority. Only `PlatformRuntime` can construct this token.
 /// Ordinary platform references cannot initialize or destroy the backend.
 ///
 /// ```compile_fail
@@ -875,6 +919,7 @@ impl PlatformLease {
     ///     lease.platform()
     /// }
     /// ```
+    #[must_use]
     pub fn platform(&self) -> &dyn Platform {
         self.platform
     }
@@ -916,6 +961,9 @@ pub struct PreparedPlatform {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl PreparedPlatform {
+    /// # Errors
+    /// Fails when the platform was already claimed, or, on macOS, when not
+    /// called on the main thread.
     pub fn claim(platform: &'static dyn Platform) -> Result<Self, PlatformInitError> {
         #[cfg(target_os = "macos")]
         {
@@ -936,6 +984,9 @@ impl PreparedPlatform {
             _thread: std::marker::PhantomData,
         })
     }
+    /// # Errors
+    /// Fails when backend initialization fails or panics; the error returns
+    /// `self` for rollback.
     pub async fn initialize(
         self,
         rt: &tokio::runtime::Handle,
@@ -978,6 +1029,9 @@ impl PreparedPlatform {
             _thread: std::marker::PhantomData,
         })
     }
+    /// # Errors
+    /// Fails when backend detachment, window termination or host release
+    /// fails.
     pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PreparedCleanupError<E>>
     where
         F: Future<Output = Result<(), E>>,
@@ -997,9 +1051,11 @@ impl PreparedPlatform {
     }
 }
 impl PlatformRuntime {
+    #[must_use]
     pub fn platform(&self) -> &dyn Platform {
         self.lease.platform
     }
+    #[must_use]
     pub fn lease(&self) -> PlatformLease {
         self.lease.clone()
     }
@@ -1013,6 +1069,10 @@ impl PlatformRuntime {
     /// `terminate_window` is polled after backend cleanup. While dependents are
     /// alive, cleanup returns `Busy` and leaves it unpolled. No new lease is
     /// admitted once cleanup starts.
+    ///
+    /// # Errors
+    /// Fails with `Busy` while dependents are alive, or when window
+    /// termination or host release fails.
     pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
     where
         F: Future<Output = Result<(), E>>,
@@ -1132,13 +1192,19 @@ impl DetachError {
         }
     }
 
-    /// A thread joined while detaching: an error when it panicked.
+    /// A thread joined while detaching.
+    ///
+    /// # Errors
+    /// Fails when the thread panicked.
     pub fn joined(thread: &'static str, joined: std::thread::Result<()>) -> Result<(), Self> {
         joined.map_err(|_panic| Self::new(thread, "thread panicked"))
     }
 
     /// The first failure of `results`. Detaching reports one error, so each
     /// later failure is logged here.
+    ///
+    /// # Errors
+    /// Fails with the first failure of `results`.
     pub fn first(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
         let mut failures = results.into_iter().filter_map(Result::err);
         let first = failures.next();
@@ -1229,6 +1295,10 @@ pub struct PostWindowCleanup {
 impl PostWindowCleanup {
     /// Retry only the remaining termination, without detaching the backend a
     /// second time. Host cleanup runs only on successful termination.
+    ///
+    /// # Errors
+    /// Fails when window termination fails, retaining the host for another
+    /// retry, or when host release fails.
     pub async fn retry<E>(
         self,
         terminate_window: impl Future<Output = Result<(), E>>,
@@ -1243,6 +1313,9 @@ impl PostWindowCleanup {
     }
     /// The owner calls this only after successfully running retained window
     /// termination work. No other backend cleanup operation is repeated.
+    ///
+    /// # Errors
+    /// Fails when the backend cannot release host state.
     pub fn finish(self) -> Result<(), HostReleaseError> {
         self.platform
             .post_window_cleanup(&LifecycleAccess { _private: () })

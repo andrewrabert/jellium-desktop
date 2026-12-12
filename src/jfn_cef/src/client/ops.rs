@@ -33,7 +33,7 @@ impl Inner {
 
     pub(crate) fn set_focus(&self, focus: bool) {
         if let Some(host) = self.host() {
-            host.set_focus(if focus { 1 } else { 0 });
+            host.set_focus(i32::from(focus));
         }
     }
 
@@ -51,13 +51,14 @@ impl Inner {
         let Some(host) = self.host() else {
             return;
         };
-        let raw_type: sys::cef_key_event_type_t = unsafe { std::mem::transmute(type_ as u32) };
+        let raw_type: sys::cef_key_event_type_t =
+            unsafe { std::mem::transmute(type_.cast_unsigned()) };
         let ev = KeyEvent {
             type_: raw_type.into(),
             modifiers,
             windows_key_code,
             native_key_code,
-            is_system_key: if is_system_key { 1 } else { 0 },
+            is_system_key: i32::from(is_system_key),
             character,
             unmodified_character,
             ..KeyEvent::default()
@@ -78,11 +79,12 @@ impl Inner {
             return;
         };
         let me = MouseEvent { x, y, modifiers };
-        let raw_btn: sys::cef_mouse_button_type_t = unsafe { std::mem::transmute(button as u32) };
+        let raw_btn: sys::cef_mouse_button_type_t =
+            unsafe { std::mem::transmute(button.cast_unsigned()) };
         host.send_mouse_click_event(
             Some(&me),
             MouseButtonType::from(raw_btn),
-            if mouse_up { 1 } else { 0 },
+            i32::from(mouse_up),
             click_count,
         );
     }

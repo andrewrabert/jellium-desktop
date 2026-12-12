@@ -57,8 +57,10 @@ impl Importer {
     pub(crate) fn new() -> Self {
         Self
     }
+}
 
-    pub(crate) fn import(
+impl super::Import for Importer {
+    fn import(
         &mut self,
         device: &wgpu::Device,
         frame: &SharedTexture,

@@ -87,10 +87,12 @@ enum Icon {
 pub struct Titlebar;
 
 impl Titlebar {
+    #[must_use]
     pub fn new() -> Titlebar {
         Titlebar
     }
 
+    #[must_use]
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let height = Length::Fixed(jfn_platform_abi::TITLEBAR_LOGICAL_HEIGHT as f32);
         container(

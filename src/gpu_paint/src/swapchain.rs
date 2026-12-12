@@ -108,11 +108,12 @@ impl Swapchain {
     /// configuration. Under [`ConfigureSite::Owner`] every stale outcome
     /// returns `Deferred`.
     pub fn acquire(&mut self) -> Acquired {
-        use wgpu::CurrentSurfaceTexture::*;
+        use wgpu::CurrentSurfaceTexture::{
+            Lost, Occluded, Outdated, Suboptimal, Success, Timeout, Validation,
+        };
         let mut reconfigured = false;
         loop {
             let texture = match self.surface.get_current_texture() {
-                Success(texture) => texture,
                 // The owner configures, and it is not this thread; its next
                 // resize rebuilds the swapchain.
                 Suboptimal(_) | Lost | Outdated if self.configure_site == ConfigureSite::Owner => {
@@ -120,7 +121,7 @@ impl Swapchain {
                 }
                 // Usable, but the swapchain no longer matches the surface.
                 // Present it; the next acquire reconfigures.
-                Suboptimal(texture) => texture,
+                Success(texture) | Suboptimal(texture) => texture,
                 // Stale swapchain, typically a resize.
                 Lost | Outdated if !reconfigured => {
                     reconfigured = true;
@@ -159,6 +160,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[must_use]
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
     }

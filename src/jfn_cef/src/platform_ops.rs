@@ -12,6 +12,7 @@ pub use jfn_platform_abi::{
 /// Returns the installed platform backend, or `None` if no backend has
 /// been installed yet (e.g. early CEF helper-process boot before
 /// `jfn_app_main` runs).
+#[must_use]
 pub fn ops() -> Option<jfn_platform_abi::PlatformLease> {
     jfn_platform_abi::try_lease()
 }

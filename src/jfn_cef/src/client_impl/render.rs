@@ -56,12 +56,11 @@ wrap_render_handler! {
                 _ => return,
             };
             let rects: Vec<platform_ops::JfnRect> = dirty_rects
-                .map(|d| {
+                .map_or_default(|d| {
                     d.iter()
                         .map(|r| platform_ops::JfnRect { x: r.x, y: r.y, w: r.width, h: r.height })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             self.inner.on_paint(is_popup, &rects, buffer, width, height);
         }
         fn on_accelerated_paint(

@@ -1105,6 +1105,7 @@ pub fn entry_for(locale: &str) -> &'static Entry {
 
 /// Per-field fallback to [`FALLBACK_LANGUAGE`], with "Server Address" as the
 /// last resort for the host label.
+#[must_use]
 pub fn strings_for(locale: &str) -> Strings {
     let e = entry_for(locale);
     let f = fallback();
@@ -1156,6 +1157,7 @@ pub fn strings() -> &'static Strings {
 
 /// `LC_ALL`, `LC_MESSAGES`, `LANG`, lowercased, `_` folded to `-`, encoding and
 /// modifier suffixes stripped; [`FALLBACK_LANGUAGE`] when none is set.
+#[must_use]
 pub fn system_locale() -> String {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         let Ok(raw) = std::env::var(key) else {

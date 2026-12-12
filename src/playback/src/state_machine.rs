@@ -1,16 +1,25 @@
 //! Pure deterministic state machine. No threads, globals, or I/O.
 
-use crate::types::*;
+use crate::types::{
+    EndReason, MediaType, PlaybackAction, PlaybackActionKind, PlaybackBufferedRange, PlaybackEvent,
+    PlaybackEventKind, PlaybackPhase, PlaybackSnapshot, PlayerPresence, ScreenMode,
+};
 
 pub struct PlaybackStateMachine {
     s: PlaybackSnapshot,
     pending_load: bool,
     pause_requested: bool,
-    paused_for_cache: bool,
-    core_idle: bool,
+    stall: Stall,
     frame_available: bool,
     last_known_item_id: String,
     pending_actions: Vec<PlaybackAction>,
+}
+
+/// What mpv reports as holding playback back; either one means buffering.
+#[derive(Clone, Copy, Default)]
+struct Stall {
+    paused_for_cache: bool,
+    core_idle: bool,
 }
 
 impl Default for PlaybackStateMachine {
@@ -20,19 +29,20 @@ impl Default for PlaybackStateMachine {
 }
 
 impl PlaybackStateMachine {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             s: PlaybackSnapshot::fresh(),
             pending_load: false,
             pause_requested: false,
-            paused_for_cache: false,
-            core_idle: false,
+            stall: Stall::default(),
             frame_available: false,
             last_known_item_id: String::new(),
             pending_actions: Vec::new(),
         }
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.s.clone()
     }
@@ -45,7 +55,7 @@ impl PlaybackStateMachine {
         self.s.presence = PlayerPresence::Present;
         self.s.phase = PlaybackPhase::Starting;
         self.s.seeking = false;
-        self.s.buffering = self.paused_for_cache || self.core_idle;
+        self.s.buffering = self.stall.paused_for_cache || self.stall.core_idle;
         // variant_switch_pending intentionally NOT cleared — mpv loads
         // paused after FILE_LOADED and the flag must span until the new
         // variant's first frame promotes to Playing.
@@ -63,7 +73,7 @@ impl PlaybackStateMachine {
         self.s.presence = PlayerPresence::Present;
         self.s.phase = PlaybackPhase::Starting;
         self.s.seeking = false;
-        self.s.buffering = self.paused_for_cache || self.core_idle;
+        self.s.buffering = self.stall.paused_for_cache || self.stall.core_idle;
         self.s.variant_switch_pending = !item_id.is_empty() && item_id == self.last_known_item_id;
         if !item_id.is_empty() {
             self.last_known_item_id = item_id;
@@ -173,37 +183,25 @@ impl PlaybackStateMachine {
     }
 
     pub fn on_paused_for_cache(&mut self, pfc: bool) -> Vec<PlaybackEvent> {
-        if self.paused_for_cache == pfc {
+        if self.stall.paused_for_cache == pfc {
             return vec![];
         }
-        self.paused_for_cache = pfc;
+        self.stall.paused_for_cache = pfc;
         if !self.s.phase.is_active() {
             return vec![];
         }
-        apply_buffering_change(
-            &mut self.s,
-            self.paused_for_cache,
-            self.core_idle,
-            self.pause_requested,
-            self.frame_available,
-        )
+        apply_buffering_change(self)
     }
 
     pub fn on_core_idle(&mut self, core_idle: bool) -> Vec<PlaybackEvent> {
-        if self.core_idle == core_idle {
+        if self.stall.core_idle == core_idle {
             return vec![];
         }
-        self.core_idle = core_idle;
+        self.stall.core_idle = core_idle;
         if !self.s.phase.is_active() {
             return vec![];
         }
-        apply_buffering_change(
-            &mut self.s,
-            self.paused_for_cache,
-            self.core_idle,
-            self.pause_requested,
-            self.frame_available,
-        )
+        apply_buffering_change(self)
     }
 
     pub fn on_position(&mut self, position_us: i64) -> Vec<PlaybackEvent> {
@@ -263,7 +261,7 @@ impl PlaybackStateMachine {
     }
 
     pub fn on_speed(&mut self, rate: f64) -> Vec<PlaybackEvent> {
-        if self.s.rate == rate {
+        if self.s.rate.total_cmp(&rate).is_eq() {
             return vec![];
         }
         self.s.rate = rate;
@@ -279,11 +277,14 @@ impl PlaybackStateMachine {
     }
 
     pub fn on_fullscreen(&mut self, fullscreen: bool, was_maximized: bool) -> Vec<PlaybackEvent> {
-        if self.s.fullscreen == fullscreen {
+        if matches!(self.s.screen, ScreenMode::Fullscreen { .. }) == fullscreen {
             return vec![];
         }
-        self.s.fullscreen = fullscreen;
-        self.s.maximized_before_fullscreen = if fullscreen { was_maximized } else { false };
+        self.s.screen = if fullscreen {
+            ScreenMode::Fullscreen { was_maximized }
+        } else {
+            ScreenMode::Windowed
+        };
         vec![PlaybackEvent::new(PlaybackEventKind::FullscreenChanged)]
     }
 
@@ -296,7 +297,7 @@ impl PlaybackStateMachine {
     }
 
     pub fn on_display_hz(&mut self, hz: f64) -> Vec<PlaybackEvent> {
-        if self.s.display_hz == hz {
+        if self.s.display_hz.total_cmp(&hz).is_eq() {
             return vec![];
         }
         self.s.display_hz = hz;
@@ -314,14 +315,10 @@ fn transition_to_playing(s: &mut PlaybackSnapshot, out: &mut Vec<PlaybackEvent>)
     out.push(PlaybackEvent::new(PlaybackEventKind::Started));
 }
 
-fn apply_buffering_change(
-    s: &mut PlaybackSnapshot,
-    pfc: bool,
-    core_idle: bool,
-    pause_requested: bool,
-    frame_available: bool,
-) -> Vec<PlaybackEvent> {
-    let combined = pfc || core_idle;
+fn apply_buffering_change(sm: &mut PlaybackStateMachine) -> Vec<PlaybackEvent> {
+    let (pause_requested, frame_available) = (sm.pause_requested, sm.frame_available);
+    let combined = sm.stall.paused_for_cache || sm.stall.core_idle;
+    let s = &mut sm.s;
     if s.buffering == combined {
         return vec![];
     }
@@ -737,8 +734,8 @@ mod tests {
         sm.on_file_loaded();
         sm.on_pause_changed(false);
         sm.on_seeking_changed(true);
-        let out = sm.on_position(1234567);
-        assert_eq!(sm.snapshot().position_us, 1234567);
+        let out = sm.on_position(1_234_567);
+        assert_eq!(sm.snapshot().position_us, 1_234_567);
         assert!(!sm.snapshot().seeking);
         assert!(
             out.iter()

@@ -109,14 +109,17 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Deadline(Option<Instant>);
 
 impl Deadline {
+    #[must_use]
     pub fn none() -> Deadline {
         Deadline(None)
     }
 
+    #[must_use]
     pub fn at(when: Instant) -> Deadline {
         Deadline(Some(when))
     }
 
+    #[must_use]
     pub fn merge(self, other: Deadline) -> Deadline {
         match (self.0, other.0) {
             (Some(a), Some(b)) => Deadline(Some(a.min(b))),
@@ -124,11 +127,13 @@ impl Deadline {
         }
     }
 
+    #[must_use]
     pub fn elapsed(self, now: Instant) -> bool {
         self.0.is_some_and(|at| now >= at)
     }
 
     /// `None` blocks until the next posted work; `Some` is the bounded wait.
+    #[must_use]
     pub fn wait_for(self, now: Instant) -> Option<Duration> {
         self.0.map(|at| at.saturating_duration_since(now))
     }
@@ -148,6 +153,7 @@ impl Default for Channel {
 }
 
 impl Channel {
+    #[must_use]
     pub fn new() -> Channel {
         let (tx, rx) = unbounded_channel();
         Channel {
@@ -201,6 +207,11 @@ impl Actor {
     ///
     /// The thread calls [`crate::shell::wait_fonts_ready`] before its first draw and
     /// never again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::shell::StartError`] when the channel's receiver was
+    /// already taken, or the runtime or the thread cannot be created.
     pub fn spawn(
         surface: SurfaceHandle,
         channel: &Channel,
@@ -253,6 +264,7 @@ pub enum JoinOutcome {
     JoinerUnavailable,
 }
 impl JoinOutcome {
+    #[must_use]
     pub fn terminated(self) -> bool {
         matches!(self, Self::Terminated | Self::Panicked)
     }
@@ -443,12 +455,12 @@ impl FocusMemory {
         let identity = model.stack.identity();
         let cache_was_lost = self.cache_lost;
         let restoration = model.stack.settings_overlay_mut().and_then(|overlay| {
-            if overlay.active() != crate::shell::settings_overlay::Tab::Settings {
-                None
-            } else {
+            if overlay.active() == crate::shell::settings_overlay::Tab::Settings {
                 overlay
                     .take_restoration()
                     .or_else(|| cache_was_lost.then(|| overlay.restoration()))
+            } else {
+                None
             }
         });
         let tab = model.stack.active_settings_tab();
@@ -807,10 +819,10 @@ impl Loop {
                         None => connection.probe_failed(cycle),
                     },
                     jfn_cef::WebEvent::NavigationFailed(navigation) => {
-                        connection.navigation_failed(navigation)
+                        connection.navigation_failed(navigation);
                     }
                     jfn_cef::WebEvent::FramePresented(presented) => {
-                        connection.frame_presented(presented)
+                        connection.frame_presented(presented);
                     }
                 }
                 connection.flush_requests();
@@ -877,16 +889,7 @@ impl Loop {
             &this.wake_tx,
         );
         this.pending = this.pending.merge(updated.redraw);
-        let settled_fields = Fields::collect(&mut ui, painter.renderer());
-        let mut focused = controls::focused_id();
-        ui.operate(painter.renderer(), &mut focused);
-        this.focus.prior = focused.get();
-        publish_primary(&settled_fields, &mut this.last_primary);
-        jfn_input::publish_field_edit(
-            settled_fields
-                .focused()
-                .map(crate::shell::fields::Snapshot::edit_state),
-        );
+        this.focus.prior = publish_settled(&mut ui, painter.renderer(), &mut this.last_primary);
         crate::shell::router_sink::set_interaction(updated.interaction);
 
         // Asked while the widget tree still borrows the model, because applying
@@ -908,7 +911,7 @@ impl Loop {
                     return;
                 }
             }
-            match paint(
+            if let Painted::Deferred(retry_at) = paint(
                 painter,
                 this.surface,
                 &mut ui,
@@ -918,10 +921,7 @@ impl Loop {
             )
             .await
             {
-                Painted::Shown(_) | Painted::Hidden | Painted::Requested => {}
-                Painted::Deferred(retry_at) => {
-                    this.pending = this.pending.merge(Deadline::at(retry_at));
-                }
+                this.pending = this.pending.merge(Deadline::at(retry_at));
             }
         }
         this.cache = ui.into_cache();
@@ -1132,13 +1132,14 @@ async fn paint(
     match apply_visibility(surface, model).await {
         Visibility::Hidden => Painted::Hidden,
         Visibility::Shown => match painter.acquire() {
-            Acquired::Deferred(deferred) => match deferred.retry_at() {
-                Some(at) => Painted::Deferred(at),
-                None => {
+            Acquired::Deferred(deferred) => {
+                if let Some(at) = deferred.retry_at() {
+                    Painted::Deferred(at)
+                } else {
                     redraw.request_frame();
                     Painted::Requested
                 }
-            },
+            }
             Acquired::Frame(frame) => {
                 ui.draw(
                     painter.renderer(),
@@ -1271,6 +1272,22 @@ fn write_clipboard(clipboard: &clipboard::Clipboard) {
 /// Writes the focused field's selection to the primary selection whenever the
 /// selection changed and is not empty; a selection replaced by an identical
 /// one is a change, and a backend that serves none writes nothing.
+/// Publishes what the settled tree reports about its fields — the primary
+/// selection and the focused field's edit state — and returns the control
+/// that holds keyboard focus.
+fn publish_settled(
+    ui: &mut Ui<'_>,
+    renderer: &iced_wgpu::Renderer,
+    last_primary: &mut Option<(Id, u64)>,
+) -> Option<Id> {
+    let fields = Fields::collect(ui, renderer);
+    let mut focused = controls::focused_id();
+    ui.operate(renderer, &mut focused);
+    publish_primary(&fields, last_primary);
+    jfn_input::publish_field_edit(fields.focused().map(|field| field.edit));
+    focused.get()
+}
+
 fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;

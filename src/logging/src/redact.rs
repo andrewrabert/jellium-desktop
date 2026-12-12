@@ -43,8 +43,7 @@ fn find_token_end(buf: &[u8], from: usize, terminators: &[u8]) -> usize {
     buf[from..]
         .iter()
         .position(|c| terminators.contains(c))
-        .map(|p| p + from)
-        .unwrap_or(buf.len())
+        .map_or(buf.len(), |p| p + from)
 }
 
 fn elide(buf: &mut [u8], rule: &PatternRule) {

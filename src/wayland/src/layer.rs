@@ -100,7 +100,7 @@ impl LayerSurface {
         }
     }
 
-    pub(crate) fn present(&self, frame: FrameCommit<'_>) {
+    pub(crate) fn present(&self, frame: &FrameCommit<'_>) {
         self.set_viewport(frame.src_w, frame.src_h, frame.dst_w, frame.dst_h);
         frame.buf.attach_to(&self.surface);
         self.surface.damage_buffer(0, 0, frame.buf_w, frame.buf_h);

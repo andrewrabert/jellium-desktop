@@ -27,11 +27,12 @@ impl Palette {
 }
 
 fn write_color_scheme(r: u8, g: u8, b: u8, path: &std::path::Path) -> std::io::Result<()> {
-    let bg = format!("{},{},{}", r, g, b);
+    let bg = format!("{r},{g},{b}");
 
     // BT.709 luminance — choose readable foreground.
-    let lum =
-        0.2126 * (r as f64 / 255.0) + 0.7152 * (g as f64 / 255.0) + 0.0722 * (b as f64 / 255.0);
+    let lum = 0.2126 * (f64::from(r) / 255.0)
+        + 0.7152 * (f64::from(g) / 255.0)
+        + 0.0722 * (f64::from(b) / 255.0);
     let active_fg = if lum < 0.5 { "252,252,252" } else { "35,38,41" };
     let inactive_fg = if lum < 0.5 { "126,126,126" } else { "35,38,41" };
 
@@ -86,17 +87,13 @@ pub(crate) fn set_color(
     };
 
     let mut guard = rt.palette().state.lock();
-    let state = match guard.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
+    let Some(state) = guard.as_mut() else { return };
 
     let mut new_path = state.colors_dir.clone();
-    new_path.push(format!("JelliumDesktop-{}.colors", hex_str));
+    new_path.push(format!("JelliumDesktop-{hex_str}.colors"));
 
-    let new_path_c = match CString::new(new_path.as_os_str().as_encoded_bytes()) {
-        Ok(c) => c,
-        Err(_) => return,
+    let Ok(new_path_c) = CString::new(new_path.as_os_str().as_encoded_bytes()) else {
+        return;
     };
     if state.current_path.as_ref() == Some(&new_path_c) {
         return;
@@ -118,10 +115,7 @@ pub(crate) fn set_color(
 
 pub(crate) fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
     let mut guard = rt.palette().state.lock();
-    let state = match guard.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
+    let Some(state) = guard.as_mut() else { return };
     if let Some(old) = state.current_path.take() {
         let old_path = std::path::Path::new(std::ffi::OsStr::from_bytes(old.as_bytes()));
         let _ = fs::remove_file(old_path);

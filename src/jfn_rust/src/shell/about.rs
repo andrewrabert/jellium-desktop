@@ -28,18 +28,24 @@ pub struct About {
 impl About {
     /// Rows: app version, CEF version, config directory, current log file.
     /// The two path rows are absolute and clickable.
+    #[must_use]
     pub fn new(metadata: crate::shell::metadata::ApplicationMetadata) -> About {
         About { metadata }
     }
 
+    #[must_use]
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let mut rows = column![
-            self.row(VERSION_LABEL, &self.metadata.app_version, None),
-            self.row(CEF_LABEL, &self.metadata.cef_version.to_string(), None),
+            Self::row(VERSION_LABEL, &self.metadata.app_version, None),
+            Self::row(CEF_LABEL, &self.metadata.cef_version, None),
         ]
         .spacing(8);
         for (label, id, path) in self.path_actions() {
-            rows = rows.push(self.row(label, &path.to_string_lossy(), Some((id, path.clone()))));
+            rows = rows.push(Self::row(
+                label,
+                &path.to_string_lossy(),
+                Some((id, path.clone())),
+            ));
         }
 
         about_layout(
@@ -62,7 +68,6 @@ impl About {
     }
 
     fn row<'a>(
-        &self,
         label: &'a str,
         value: &str,
         action: Option<(Id, PathBuf)>,

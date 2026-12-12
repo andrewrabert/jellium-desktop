@@ -1,5 +1,5 @@
 //! Browser playback sink. Forwards UI-affecting events to the embedded
-//! web view via the exec_js callback installed at boot. Reads only
+//! web view via the `exec_js` callback installed at boot. Reads only
 //! from the event snapshot.
 
 use parking_lot::Mutex;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 
 use crate::exec_js::call as call_exec_js;
-use crate::types::{PlaybackEvent, PlaybackEventKind};
+use crate::types::{PlaybackEvent, PlaybackEventKind, ScreenMode};
 
 #[derive(Serialize)]
 struct BufferedRange {
@@ -72,12 +72,12 @@ pub(crate) fn deliver(ev: &PlaybackEvent) {
             }
         }
         PlaybackEventKind::PositionChanged => {
-            let ms = (snap.position_us / 1000) as i32;
-            call_exec_js(&format!("window._nativeUpdatePosition({})", ms));
+            let ms = snap.position_us / 1000;
+            call_exec_js(&format!("window._nativeUpdatePosition({ms})"));
         }
         PlaybackEventKind::DurationChanged => {
-            let ms = (snap.duration_us / 1000) as i32;
-            call_exec_js(&format!("window._nativeUpdateDuration({})", ms));
+            let ms = snap.duration_us / 1000;
+            call_exec_js(&format!("window._nativeUpdateDuration({ms})"));
         }
         PlaybackEventKind::RateChanged => {
             call_exec_js(&format!("window._nativeSetRate({})", snap.rate));
@@ -85,11 +85,12 @@ pub(crate) fn deliver(ev: &PlaybackEvent) {
         PlaybackEventKind::FullscreenChanged => {
             // Mirror was-maximized so the geometry-save tail in main can
             // read it after coord shutdown without keeping coord alive.
-            WAS_MAXIMIZED.store(snap.maximized_before_fullscreen, Ordering::Relaxed);
-            call_exec_js(&format!(
-                "window._nativeFullscreenChanged({})",
-                if snap.fullscreen { "true" } else { "false" }
-            ));
+            let (fullscreen, was_maximized) = match snap.screen {
+                ScreenMode::Windowed => (false, false),
+                ScreenMode::Fullscreen { was_maximized } => (true, was_maximized),
+            };
+            WAS_MAXIMIZED.store(was_maximized, Ordering::Relaxed);
+            call_exec_js(&format!("window._nativeFullscreenChanged({fullscreen})"));
         }
         PlaybackEventKind::DisplayHzChanged => {
             if let Some(cb) = slot().lock().set_hz {

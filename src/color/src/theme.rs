@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const DEFAULT_BG_RGB: u32 = 0x101010; // kBgColor
+const DEFAULT_BG_RGB: u32 = 0x0010_1010; // kBgColor
 
 /// The colour `apply` last resolved to. Readable without the instance lock so
 /// the titlebar can paint it from its own thread.
@@ -37,7 +37,7 @@ pub fn jfn_theme_color_subscribe<F: Fn(u32) + Send + Sync + 'static>(f: F) {
 }
 
 struct ThemeColor {
-    on_set_theme_color: Option<unsafe extern "C" fn(u32)>,
+    on_set_titlebar_tint: Option<unsafe extern "C" fn(u32)>,
     on_set_bg_hex: unsafe extern "C" fn(*const c_char),
     video_bg_rgb: u32,
     current_rgb: u32,
@@ -65,12 +65,12 @@ impl ThemeColor {
         for f in LISTENERS.lock().iter() {
             f(rgb);
         }
-        if let Some(f) = self.on_set_theme_color {
+        if let Some(f) = self.on_set_titlebar_tint {
             unsafe { f(rgb) };
         }
         let mut hex = [0u8; 8];
         format_hex_rgb(rgb, &mut hex);
-        unsafe { (self.on_set_bg_hex)(hex.as_ptr() as *const c_char) };
+        unsafe { (self.on_set_bg_hex)(hex.as_ptr().cast::<c_char>()) };
     }
 }
 
@@ -103,7 +103,7 @@ pub unsafe fn jfn_theme_color_init(
         return;
     };
     let mut tc = ThemeColor {
-        on_set_theme_color,
+        on_set_titlebar_tint: on_set_theme_color,
         on_set_bg_hex,
         video_bg_rgb: DEFAULT_BG_RGB,
         current_rgb: DEFAULT_BG_RGB,
@@ -167,11 +167,11 @@ mod tests {
     #[test]
     fn hex_format() {
         let mut buf = [0u8; 8];
-        format_hex_rgb(0x101010, &mut buf);
+        format_hex_rgb(0x0010_1010, &mut buf);
         assert_eq!(&buf[..7], b"#101010");
-        format_hex_rgb(0xabcdef, &mut buf);
+        format_hex_rgb(0x00ab_cdef, &mut buf);
         assert_eq!(&buf[..7], b"#abcdef");
-        format_hex_rgb(0x000000, &mut buf);
+        format_hex_rgb(0x0000_0000, &mut buf);
         assert_eq!(&buf[..7], b"#000000");
     }
 }

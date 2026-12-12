@@ -42,7 +42,7 @@ impl Inner {
         pending.clear();
     }
 
-    pub(crate) fn handle_on_after_created(self: &Arc<Self>, browser: Browser) {
+    pub(crate) fn handle_on_after_created(self: &Arc<Self>, browser: &Browser) {
         let formatted = format!("CefLayer::OnAfterCreated name={}", self.name_str());
         jfn_logging::log(
             jfn_logging::Category::Cef,
@@ -100,7 +100,7 @@ impl Inner {
         }
     }
 
-    pub(crate) fn on_before_popup(&self, url: &str) -> bool {
+    pub(crate) fn on_before_popup(url: &str) -> bool {
         // Leading '-' guard blocks argv-style option smuggling into xdg-open.
         if url.is_empty() || url.starts_with('-') {
             return true;

@@ -13,12 +13,14 @@ pub struct Error {
 }
 
 impl Error {
+    #[must_use]
     pub fn new(code: i32) -> Self {
         Self { code }
     }
 
     /// Human-readable error string from libmpv. Never null — libmpv falls
     /// back to "unknown error" for out-of-range codes.
+    #[must_use]
     pub fn message(&self) -> &'static str {
         // SAFETY: mpv_error_string returns a pointer to a static string.
         let ptr = unsafe { sys::mpv_error_string(self.code) };

@@ -75,6 +75,9 @@ impl Surfaces {
     /// connection on the real server. It also completes before mpv's VO thread
     /// is spawned; otherwise two threads read a half-populated ICD dispatch
     /// table and the NVIDIA proprietary driver crashes.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when no adapter or device can be opened.
     #[cfg(target_os = "linux")]
     pub async fn open(display: DisplayServer) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
@@ -165,6 +168,9 @@ impl Surfaces {
 
     /// Bind a swapchain to one window. `size` seeds the swapchain extent; the
     /// surface takes its frame kind from the first frame presented to it.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_surface(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -177,6 +183,9 @@ impl Surfaces {
     ///
     /// Format, present mode and composite-alpha mode come from the same
     /// per-target policy [`Surface`] uses.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_swapchain(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -283,12 +292,12 @@ fn build_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             buffers: &[],
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: FORMAT,
                 blend: None,

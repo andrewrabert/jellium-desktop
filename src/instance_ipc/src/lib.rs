@@ -24,12 +24,15 @@ pub struct Name {
 }
 
 impl Name {
+    /// # Errors
+    /// Fails when the listener path cannot be resolved.
     pub fn for_instance(instance: &Instance) -> io::Result<Self> {
         Ok(Self {
             path: jfn_paths::instance_listener_path(instance.id())?,
         })
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -44,6 +47,9 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// # Errors
+    /// Fails when the listener path cannot be resolved or no listener accepts
+    /// the connection.
     pub async fn connect(instance: &Instance) -> io::Result<Self> {
         let name = Name::for_instance(instance)?;
         let stream = SocketStream::connect(name.to_socket()?).await?;
@@ -56,6 +62,8 @@ impl Stream {
         }
     }
 
+    /// # Errors
+    /// Fails when `msg` cannot be serialized or the write fails.
     pub async fn send<M: Serialize>(&mut self, msg: &M) -> io::Result<()> {
         let mut bytes =
             serde_json::to_vec(msg).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
@@ -65,6 +73,8 @@ impl Stream {
         stream.flush().await
     }
 
+    /// # Errors
+    /// Fails when the read fails or the line is not a valid `M`.
     pub async fn recv<M: DeserializeOwned>(&mut self) -> io::Result<Option<M>> {
         let mut line = String::new();
         if self.inner.read_line(&mut line).await? == 0 {

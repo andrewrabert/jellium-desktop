@@ -14,7 +14,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::state_machine::PlaybackStateMachine;
-use crate::types::*;
+use crate::types::{
+    EndReason, MediaMetadata, MediaType, PlaybackAction, PlaybackBufferedRange, PlaybackEvent,
+    PlaybackEventKind, PlaybackSnapshot,
+};
 
 #[derive(Debug)]
 pub enum Input {
@@ -130,8 +133,10 @@ impl PlaybackCoordinator {
     }
 
     /// Close the input queue and wait until the worker has drained it and
-    /// every batch it produced has been delivered. An error is the panic of
-    /// the worker or of the delivery thread.
+    /// every batch it produced has been delivered.
+    ///
+    /// # Errors
+    /// Fails with the panic of the worker or of the delivery thread.
     pub async fn stop(&mut self) -> std::thread::Result<()> {
         self.close();
         let Some((worker, delivery)) = self.worker.take() else {
@@ -153,6 +158,7 @@ impl PlaybackCoordinator {
         drop(self.shared.tx.lock().take());
     }
 
+    #[must_use]
     pub fn handle(&self) -> CoordinatorHandle {
         CoordinatorHandle(Arc::clone(&self.shared))
     }
@@ -161,12 +167,14 @@ impl PlaybackCoordinator {
         self.handle().enqueue(in_);
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.handle().snapshot()
     }
 
     /// A queue that receives every event dispatched from now on, each exactly
     /// once and in order.
+    #[must_use]
     pub fn subscribe_events(&self) -> UnboundedReceiver<PlaybackEvent> {
         let (tx, rx) = unbounded_channel();
         self.shared.sinks.lock().events.push(tx);
@@ -175,6 +183,7 @@ impl PlaybackCoordinator {
 
     /// A queue that receives every action dispatched from now on, each exactly
     /// once and in order.
+    #[must_use]
     pub fn subscribe_actions(&self) -> UnboundedReceiver<PlaybackAction> {
         let (tx, rx) = unbounded_channel();
         self.shared.sinks.lock().actions.push(tx);
@@ -353,6 +362,7 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{PlaybackActionKind, PlaybackPhase, PlayerPresence};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()

@@ -157,10 +157,10 @@ impl Connection {
     /// where it is: there is nothing to resolve.
     pub(crate) fn connect(&mut self) {
         let url = match &self.phase {
-            Phase::Editing { url } => url.clone(),
-            Phase::Probing { url, .. } => url.clone(),
             Phase::Loading { base, .. } => base.clone(),
-            Phase::Failed { url, .. } => url.clone(),
+            Phase::Editing { url } | Phase::Probing { url, .. } | Phase::Failed { url, .. } => {
+                url.clone()
+            }
             Phase::Retiring { .. } | Phase::Connected { .. } => jfn_config::server_url(),
         };
         if url.trim().is_empty() {
@@ -442,7 +442,7 @@ mod tests {
         assert!(connection.finish_navigation(id, now));
         assert!(!connection.finish_navigation(id, now + Duration::from_millis(1)));
         assert_eq!(connection.deadline(), Some(now + FADE));
-        connection.tick(now + FADE - Duration::from_millis(1));
+        connection.tick(now + FADE.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(connection.screen(), Screen::Retiring { .. }));
         connection.tick(now + FADE);
         assert!(matches!(connection.screen(), Screen::Gone));

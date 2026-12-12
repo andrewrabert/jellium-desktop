@@ -569,7 +569,7 @@ impl Dispatch<WlBuffer, ()> for DispatchState {
         state: &mut Self,
         buffer: &WlBuffer,
         event: <WlBuffer as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -774,6 +774,7 @@ pub(crate) fn size_in_tolerance(rt: &crate::runtime::WlRuntime, vw: i32, vh: i32
 // Dmabuf buffer creation
 // =====================================================================
 
+#[derive(Clone, Copy)]
 pub(crate) struct DmabufPlane<'a> {
     pub(crate) fd: BorrowedFd<'a>,
     pub(crate) stride: u32,
@@ -782,13 +783,13 @@ pub(crate) struct DmabufPlane<'a> {
     pub(crate) h: i32,
 }
 
-/// Create a dmabuf-backed wl_buffer from a single-plane fd.
+/// Create a dmabuf-backed `wl_buffer` from a single-plane fd.
 pub(crate) fn create_dmabuf_buffer(
     reg: &'static DmabufRegistry,
     dmabuf: &ZwpLinuxDmabufV1,
     qh: &QueueHandle<DispatchState>,
     plane: DmabufPlane<'_>,
-) -> Option<DmabufBuffer> {
+) -> DmabufBuffer {
     let params: ZwpLinuxBufferParamsV1 = dmabuf.create_params(qh, ());
     params.add(
         plane.fd,
@@ -807,5 +808,5 @@ pub(crate) fn create_dmabuf_buffer(
         (),
     );
     params.destroy();
-    Some(reg.adopt(buf))
+    reg.adopt(buf)
 }

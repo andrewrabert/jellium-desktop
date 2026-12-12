@@ -32,6 +32,7 @@ pub enum PlaybackPhase {
 
 impl PlaybackPhase {
     /// Whether media is loaded: every phase but `Stopped`.
+    #[must_use]
     pub fn is_active(self) -> bool {
         matches!(self, Self::Starting | Self::Playing | Self::Paused)
     }
@@ -65,6 +66,17 @@ pub struct PlaybackBufferedRange {
     pub end_ticks: i64,
 }
 
+/// Whether the window is fullscreen, and when it is, the maximized state to
+/// restore on leaving it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScreenMode {
+    #[default]
+    Windowed,
+    Fullscreen {
+        was_maximized: bool,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackSnapshot {
     pub presence: PlayerPresence,
@@ -76,8 +88,7 @@ pub struct PlaybackSnapshot {
     pub variant_switch_pending: bool,
     pub rate: f64,
     pub duration_us: i64,
-    pub fullscreen: bool,
-    pub maximized_before_fullscreen: bool,
+    pub screen: ScreenMode,
     pub display_hz: f64,
     pub buffered: Vec<PlaybackBufferedRange>,
 }

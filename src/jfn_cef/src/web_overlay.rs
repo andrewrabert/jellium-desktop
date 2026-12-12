@@ -30,13 +30,13 @@ struct Overlay {
     close: tokio::sync::Mutex<()>,
     window_subscription: Mutex<Option<jfn_platform_abi::WindowSubscription>>,
     /// CEF is the sole strong authority after a creation request is accepted.
-    /// Written and read on TID_UI only (`ensure_browser`, `SetRefreshTask`).
+    /// Written and read on `TID_UI` only (`ensure_browser`, `SetRefreshTask`).
     client: OnceLock<Weak<Inner>>,
     deferred_navigation: Arc<DeferredNavigation>,
     /// Fixed for the process; seeds every `Inner` this overlay creates.
     paint_mode: PaintMode,
     /// The rate the next-created `Inner` is seeded with; `None` leaves CEF's
-    /// default. Written and read on TID_UI only (`ensure_browser`,
+    /// default. Written and read on `TID_UI` only (`ensure_browser`,
     /// `SetRefreshTask`).
     frame_rate: Mutex<Option<FrameRate>>,
 }
@@ -87,6 +87,9 @@ enum SyncError {
 static STARTED: Mutex<Weak<Overlay>> = Mutex::new(Weak::new());
 
 impl WebOverlay {
+    /// # Errors
+    /// Fails when the session already owns a web overlay or CEF rejects the
+    /// first sync.
     pub fn start(
         runtime: &crate::InitializedCef,
         config: WebOverlayConfig,
@@ -135,7 +138,7 @@ impl WebOverlay {
     }
 
     /// Re-derives the size, creates the browser at the first size, and shows
-    /// the surface — on TID_UI, so every acknowledgement it awaits is delivered
+    /// the surface — on `TID_UI`, so every acknowledgement it awaits is delivered
     /// by a thread that is not this one.
     fn sync_on_ui(&self) -> Result<(), SyncError> {
         if !self.inner.session.is_active() {
@@ -210,7 +213,10 @@ impl WebOverlay {
         Ok(())
     }
 
-    /// Thread-agnostic; posts a TID_UI task.
+    /// Thread-agnostic; posts a `TID_UI` task.
+    ///
+    /// # Errors
+    /// Fails when CEF's UI thread rejects the task.
     pub fn set_refresh_rate(
         &self,
         rate: RefreshRate,
@@ -226,7 +232,10 @@ impl WebOverlay {
             .unwrap_or(Ok(()))
     }
 
-    /// Thread-agnostic; posts a TID_UI task that calls `WasHidden(hidden)`.
+    /// Thread-agnostic; posts a `TID_UI` task that calls `WasHidden(hidden)`.
+    ///
+    /// # Errors
+    /// Fails when CEF's UI thread rejects the task.
     pub fn set_hidden(&self, hidden: bool) -> Result<(), crate::ui_task::UiTaskRejected> {
         self.inner
             .session
@@ -247,6 +256,9 @@ impl WebOverlay {
     }
 
     /// Queue a probe using Chromium's proxy and TLS configuration.
+    ///
+    /// # Errors
+    /// Fails when the CEF session cannot accept the operation.
     pub fn probe(&self, cycle: u64, url: &str) -> Result<(), crate::ready::ReadinessError> {
         self.post_operation(Operation::Probe {
             cycle,
@@ -254,11 +266,16 @@ impl WebOverlay {
         })
     }
 
+    /// # Errors
+    /// Fails when the CEF session cannot accept the operation.
     pub fn cancel_probe(&self) -> Result<(), crate::ready::ReadinessError> {
         self.post_operation(Operation::CancelProbe)
     }
 
     /// Queue a navigation, retaining it until a browser exists.
+    ///
+    /// # Errors
+    /// Fails when the CEF session cannot accept the operation.
     pub fn navigate(
         &self,
         navigation: crate::Navigation,
@@ -270,6 +287,8 @@ impl WebOverlay {
         })
     }
 
+    /// # Errors
+    /// Fails when the CEF session cannot accept the operation.
     pub fn abandon(
         &self,
         navigation: crate::Navigation,
@@ -316,8 +335,12 @@ impl WebOverlay {
         });
     }
 
-    /// Posts one TID_UI close and resolves once `OnBeforeClose` has fired.
-    /// Awaited from a task, never from TID_UI.
+    /// Posts one `TID_UI` close and resolves once `OnBeforeClose` has fired.
+    /// Awaited from a task, never from `TID_UI`.
+    ///
+    /// # Errors
+    /// Fails when called on the CEF UI thread, when the close task is rejected
+    /// or canceled, or when the close times out.
     pub async fn close(&self) -> Result<(), CloseDeliveryError> {
         // Retained overlay handles remain harmless after CefShutdown.
         if self.inner.session.is_drained() {
@@ -412,7 +435,7 @@ impl WebOverlaySurface {
     }
 
     /// Returns once the commit carrying `visibility` has landed. The caller
-    /// is TID_UI.
+    /// is `TID_UI`.
     pub(crate) fn set_visibility(
         &self,
         session: &crate::runtime::Session,
@@ -559,7 +582,7 @@ fn probe(overlay: &WebOverlay, cycle: u64, url: &str) {
         return;
     };
     let probe = crate::server_probe::Probe::start(
-        Arc::clone(&overlay.inner.session),
+        &overlay.inner.session,
         url,
         Box::new(move |base| handler(crate::WebEvent::ProbeFinished { cycle, base })),
     );

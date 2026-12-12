@@ -234,7 +234,7 @@ fn popup_thread(surface: &Arc<X11PopupSurface>, mut rx: UnboundedReceiver<Op>) {
     let raw_root = match conn
         .xinput_xi_query_version(2, 1)
         .map_err(ReplyError::from)
-        .and_then(|cookie| cookie.reply())
+        .and_then(x11rb::cookie::Cookie::reply)
     {
         Ok(version) => ((version.major_version, version.minor_version) >= (2, 1))
             .then(|| conn.setup().roots[screen].root),
@@ -255,18 +255,15 @@ fn popup_thread(surface: &Arc<X11PopupSurface>, mut rx: UnboundedReceiver<Op>) {
         loop {
             tokio::select! {
                 event = source.next() => match event {
-                    Ok(event) => state.on_event(event),
+                    Ok(event) => state.on_event(&event),
                     Err(e) => {
                         tracing::error!(target: "x11::menu", "popup: loop error: {e}");
                         break;
                     }
                 },
-                op = rx.recv() => match op {
-                    Some(op) => state.on_op(op),
-                    None => {
-                        state.tear_down_reporting("channel closed");
-                        break;
-                    }
+                op = rx.recv() => if let Some(op) = op { state.on_op(op) } else {
+                    state.tear_down_reporting("channel closed");
+                    break;
                 },
                 generation = grab_deadline(&mut state.grab_timeout) => {
                     state.on_grab_deadline(generation);
@@ -328,7 +325,7 @@ impl PopupLoop {
             Op::Create { generation, place } => self.create(generation, place),
             Op::Present(paint) => {
                 let generation = paint.generation;
-                if let Err(e) = self.present(paint) {
+                if let Err(e) = self.present(&paint) {
                     tracing::error!(target: "x11::menu", "present {generation}: {e}");
                 }
             }
@@ -410,9 +407,9 @@ impl PopupLoop {
         generation: Generation,
         place: MenuPlacement,
     ) -> Result<Window, BuildError> {
-        let (anchor, size) = (place.anchor, place.view.physical());
+        let (anchor, extent) = (place.anchor, place.view.physical());
         let site = menu_site(&self.conn).ok_or(BuildError::NoMenuSite)?;
-        let (wx, wy) = self.place(&site, anchor, size)?;
+        let (wx, wy) = Self::place(&site, anchor, extent)?;
         let win = self.conn.generate_id()?;
         let aux = CreateWindowAux::new()
             .background_pixel(0)
@@ -426,8 +423,8 @@ impl PopupLoop {
             site.root,
             wx as i16,
             wy as i16,
-            size.w as u16,
-            size.h as u16,
+            extent.w as u16,
+            extent.h as u16,
             0,
             WindowClass::INPUT_OUTPUT,
             site.visual,
@@ -471,22 +468,21 @@ impl PopupLoop {
             conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         conn.get_geometry(win)
             .map_err(ReplyError::from)
-            .and_then(|cookie| cookie.reply())?;
+            .and_then(x11rb::cookie::Cookie::reply)?;
         create_gc.check()?;
         map.check()?;
         raise.check()?;
         Ok(())
     }
 
-    /// The root-relative top-left of a window of `size` whose anchor is
+    /// The root-relative top-left of a window of `extent` whose anchor is
     /// `anchor`, kept inside the root.
     fn place(
-        &self,
         site: &MenuSite,
         anchor: WindowPoint,
-        size: PhysicalSize,
+        extent: PhysicalSize,
     ) -> Result<(i32, i32), Unrepresentable> {
-        let (w, h) = (size.w, size.h);
+        let (w, h) = (extent.w, extent.h);
         let (anchor_x, anchor_y) = anchor.floor();
         let mut x = site.parent_x + site.scale.to_physical(anchor_x)?;
         let mut y = site.parent_y + site.scale.to_physical(anchor_y)?;
@@ -504,7 +500,7 @@ impl PopupLoop {
         Ok((x.max(0), y.max(0)))
     }
 
-    fn present(&mut self, paint: MenuPaint) -> Result<(), PresentError> {
+    fn present(&mut self, paint: &MenuPaint) -> Result<(), PresentError> {
         if !self.owns(paint.generation) {
             return Ok(());
         }
@@ -576,8 +572,8 @@ impl PopupLoop {
         }
     }
 
-    fn on_event(&mut self, ev: Event) {
-        if matches!(self.phase, Phase::Grabbing(_)) && grab_wakeup(&ev) {
+    fn on_event(&mut self, ev: &Event) {
+        if matches!(self.phase, Phase::Grabbing(_)) && grab_wakeup(ev) {
             self.report_grab();
             return;
         }
@@ -659,8 +655,8 @@ fn menu_site(conn: &RustConnection) -> Option<MenuSite> {
         parent_x: parent.origin_x,
         parent_y: parent.origin_y,
         scale: parent.scale,
-        root_w: screen.width_in_pixels as i32,
-        root_h: screen.height_in_pixels as i32,
+        root_w: i32::from(screen.width_in_pixels),
+        root_h: i32::from(screen.height_in_pixels),
     })
 }
 
@@ -749,8 +745,7 @@ impl Keymap {
             .get_keyboard_mapping(min, count)
             .ok()
             .and_then(|c| c.reply().ok())
-            .map(|r| (r.keysyms_per_keycode, r.keysyms))
-            .unwrap_or((0, Vec::new()));
+            .map_or((0, Vec::new()), |r| (r.keysyms_per_keycode, r.keysyms));
         Self {
             min_keycode: min,
             per: syms.0,
@@ -821,32 +816,16 @@ mod grab_tests {
         assert_eq!(grab_modal(&popup, win), GrabAttempt::Busy);
         // Raw release must reach the waiting client even while the other
         // connection owns the pointer. A core ButtonRelease cannot do this.
-        owner
-            .xtest_fake_input(
-                x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
-                1,
-                x11rb::CURRENT_TIME,
-                root,
-                0,
-                0,
-                0,
-            )
-            .unwrap()
-            .check()
-            .unwrap();
-        owner
-            .xtest_fake_input(
-                x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
-                1,
-                x11rb::CURRENT_TIME,
-                root,
-                0,
-                0,
-                0,
-            )
-            .unwrap()
-            .check()
-            .unwrap();
+        for event in [
+            x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+            x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+        ] {
+            owner
+                .xtest_fake_input(event, 1, x11rb::CURRENT_TIME, root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()

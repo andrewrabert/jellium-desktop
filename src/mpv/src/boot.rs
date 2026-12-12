@@ -88,7 +88,7 @@ unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
 
 /// Set a string option, tolerating options absent from the linked libmpv build
 /// (e.g. wayland-app-id on the windows build). Warns and continues on
-/// MPV_ERROR_OPTION_NOT_FOUND; propagates other errors after logging the name.
+/// `MPV_ERROR_OPTION_NOT_FOUND`; propagates other errors after logging the name.
 fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error::Result<()> {
     match handle.set_option_string(name, value) {
         Ok(()) => Ok(()),
@@ -405,12 +405,14 @@ pub fn jfn_mpv_handle_terminate() {
 /// Borrow the live raw `mpv_handle*`. Returns null before
 /// [`jfn_mpv_handle_init`] succeeds and after
 /// [`jfn_mpv_handle_terminate`].
+#[must_use]
 pub fn jfn_mpv_handle_get() -> *mut sys::mpv_handle {
     current_raw_handle().unwrap_or(ptr::null_mut())
 }
 
 /// Returns the live mpv handle. `None` until [`jfn_mpv_handle_init`]
 /// has succeeded.
+#[must_use]
 pub fn current_raw_handle() -> Option<*mut sys::mpv_handle> {
     handle_slot().lock().as_ref().map(|h| h.raw())
 }

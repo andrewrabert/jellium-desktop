@@ -10,8 +10,16 @@ use jfn_input::{HistoryDirection, jfn_input_dispatch_history_nav, jfn_input_disp
 
 // The compose state is fed from the key-dispatch thread and read back on the
 // same call, so it lives on that thread rather than behind a lock.
+/// The locale's compose state, built on first use.
+enum Compose {
+    Unbuilt,
+    /// The locale has no compose table.
+    Unavailable,
+    Active(State),
+}
+
 thread_local! {
-    static COMPOSE: RefCell<Option<Option<State>>> = const { RefCell::new(None) };
+    static COMPOSE: RefCell<Compose> = const { RefCell::new(Compose::Unbuilt) };
 }
 
 /// Build the compose table from the current locale. Called once from key
@@ -20,10 +28,10 @@ thread_local! {
 pub fn compose_init() {
     COMPOSE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot.is_some() {
+        if !matches!(*slot, Compose::Unbuilt) {
             return;
         }
-        *slot = Some(build_state());
+        *slot = build_state().map_or(Compose::Unavailable, Compose::Active);
     });
 }
 
@@ -42,11 +50,14 @@ fn build_state() -> Option<State> {
 /// `Some` is the composed text for a completed sequence; `None` means the
 /// sequence is still composing, or composing is not active for this keysym
 /// and the caller falls back to the xkb-state UTF-8.
+#[must_use]
 pub fn compose_feed(keysym: u32) -> Option<String> {
     compose_init();
     COMPOSE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let state = slot.as_mut()?.as_mut()?;
+        let Compose::Active(state) = &mut *slot else {
+            return None;
+        };
         state.feed(xkb::Keysym::new(keysym));
         match state.status() {
             Status::Composed => {
@@ -65,19 +76,17 @@ pub fn compose_feed(keysym: u32) -> Option<String> {
 
 /// Whether the compose state is mid-sequence, so the caller must not fall
 /// back to the xkb-state UTF-8 for this key.
+#[must_use]
 pub fn compose_pending() -> bool {
-    COMPOSE.with(|slot| {
-        let slot = slot.borrow();
-        slot.as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|s| s.status() == Status::Composing)
-    })
+    COMPOSE.with(
+        |slot| matches!(&*slot.borrow(), Compose::Active(s) if s.status() == Status::Composing),
+    )
 }
 
 pub fn jfn_input_dispatch_key_raw(keysym: u32, native_code: u32, mods: u32, pressed: c_int) {
     // XKB_KEY_XF86Back / XKB_KEY_XF86Forward.
-    const XF86_BACK: u32 = 0x1008FF26;
-    const XF86_FORWARD: u32 = 0x1008FF27;
+    const XF86_BACK: u32 = 0x1008_FF26;
+    const XF86_FORWARD: u32 = 0x1008_FF27;
     if keysym == XF86_BACK || keysym == XF86_FORWARD {
         if pressed != 0 {
             jfn_input_dispatch_history_nav(match keysym {
@@ -94,7 +103,7 @@ pub fn jfn_input_dispatch_key_raw(keysym: u32, native_code: u32, mods: u32, pres
         pressed: pressed != 0,
         modifiers: mods,
         windows_key_code: keysym::keysym_to_vkey(keysym),
-        native_key_code: xkb_code as c_int,
+        native_key_code: xkb_code.cast_signed(),
         is_system_key: false,
         character: 0,
         unmodified_character: 0,
@@ -104,6 +113,7 @@ pub fn jfn_input_dispatch_key_raw(keysym: u32, native_code: u32, mods: u32, pres
 }
 
 /// The character `keysym` produces with no modifier applied.
+#[must_use]
 pub fn keysym_logical_char(keysym: u32) -> Option<char> {
     jfn_input::key::logical_char(xkb::keysym_to_utf32(xkb::Keysym::new(keysym)))
 }

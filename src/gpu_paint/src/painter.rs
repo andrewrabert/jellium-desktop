@@ -15,6 +15,7 @@ use raw_window_handle::{
 
 use crate::context::{FORMAT, Surfaces};
 use crate::error::{Kind, SurfaceLost};
+use crate::shared::Import as _;
 use crate::shared::Importer;
 use crate::types::{Deferred, PaintMode, Pixels, Presented, WindowTarget};
 use crate::{FrameSize, SharedTexture};
@@ -26,7 +27,7 @@ use crate::{FrameSize, SharedTexture};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SizePolicy {
     /// Track each incoming frame's size. Used where another layer (Wayland's
-    /// `wp_viewport`, DirectComposition's 1:1 visual) shows the buffer at the
+    /// `wp_viewport`, `DirectComposition`'s 1:1 visual) shows the buffer at the
     /// surface's logical size, so presenting at the producer's size keeps
     /// content 1:1.
     FollowFrame,
@@ -42,14 +43,17 @@ enum SizePolicy {
 impl SizePolicy {
     const fn for_target(target: &WindowTarget) -> Self {
         match target {
-            // The swapchain is the window drawable.
-            WindowTarget::Xcb { .. } => Self::FollowTarget,
-            // `wp_viewport` rescales the buffer to the surface's logical size.
-            WindowTarget::Wayland { .. } => Self::FollowFrame,
-            // DirectComposition shows the swapchain 1:1 under the visual.
-            WindowTarget::CompositionVisual { .. } => Self::FollowFrame,
-            // The layer is the drawable, and its owner sizes it.
-            WindowTarget::CoreAnimationLayer { .. } => Self::FollowTarget,
+            // Xcb: the swapchain is the window drawable. CoreAnimationLayer:
+            // the layer is the drawable, and its owner sizes it.
+            WindowTarget::Xcb { .. } | WindowTarget::CoreAnimationLayer { .. } => {
+                Self::FollowTarget
+            }
+            // Wayland: `wp_viewport` rescales the buffer to the surface's
+            // logical size. CompositionVisual: DirectComposition shows the
+            // swapchain 1:1 under the visual.
+            WindowTarget::Wayland { .. } | WindowTarget::CompositionVisual { .. } => {
+                Self::FollowFrame
+            }
         }
     }
 }
@@ -137,7 +141,7 @@ pub struct Surface {
     // 'static is a lie that wgpu accepts via `create_surface_unsafe`;
     // the caller guarantees the window outlives the painter (X11 owns
     // the xcb_window for the surface lifetime, Wayland likewise).
-    surface: wgpu::Surface<'static>,
+    swapchain: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     importer: Importer,
     // Persistent upload texture sized to the swapchain. Recreated on
@@ -194,8 +198,8 @@ struct UploadTexture {
 
 impl UploadTexture {
     fn write(&mut self, queue: &wgpu::Queue, frame: &Pixels<'_>, cw: u32, ch: u32) {
-        let bound_w = frame.size.w.min(cw as i32);
-        let bound_h = frame.size.h.min(ch as i32);
+        let bound_w = frame.size.w.min(i32::try_from(cw).unwrap_or(i32::MAX));
+        let bound_h = frame.size.h.min(i32::try_from(ch).unwrap_or(i32::MAX));
         if self.needs_base || frame.dirty.is_empty() {
             write_rect(queue, self, frame, 0, 0, bound_w, bound_h);
             self.needs_base = false;
@@ -233,7 +237,7 @@ impl Surface {
         }
 
         // SAFETY: the caller of `Surfaces::new_surface` guarantees the
-        // target's window/layer outlives this painter (see the `surface`
+        // target's window/layer outlives this painter (see the `swapchain`
         // field note).
         let surface = unsafe { create_surface(&ctx.instance, target)? };
 
@@ -258,7 +262,7 @@ impl Surface {
 
         let painter = Self {
             ctx,
-            surface,
+            swapchain: surface,
             config,
             importer: Importer::new(),
             upload: None,
@@ -281,8 +285,9 @@ impl Surface {
 
     /// Configure the swapchain and restore anything wgpu overwrote doing it.
     fn configure_now(&self) {
-        self.ctx.configure_surface(&self.surface, &self.config);
+        self.ctx.configure_surface(&self.swapchain, &self.config);
         self.configured.set(true);
+        #[cfg(target_os = "macos")]
         self.after_configure();
     }
 
@@ -309,9 +314,6 @@ impl Surface {
             let _: () = objc2::msg_send![layer, setAllowsNextDrawableTimeout: true];
         }
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn after_configure(&self) {}
 
     fn clamp_extent(&self, size: (u32, u32)) -> (u32, u32) {
         let max = self.ctx.max_texture_dim.max(1);
@@ -418,20 +420,24 @@ impl Surface {
     /// state against the frame actually being shown (Wayland sets its viewport
     /// source there) without that state applying to a frame that never
     /// commits.
+    ///
+    /// # Errors
+    /// [`PresentFailed`] when the frame does not match the surface's latched
+    /// kind or its buffer, or the swapchain yields no frame to draw into.
     pub fn present_pixels(
         &mut self,
-        frame: Pixels<'_>,
+        frame: &Pixels<'_>,
         on_present: impl FnOnce(),
     ) -> Result<Presented, PresentFailed> {
         self.latch(PaintMode::Copied)?;
         let (fw, fh) = self.frame_extent(frame.size)?;
-        check_buffer(&frame, fw, fh)?;
+        check_buffer(frame, fw, fh)?;
 
         let (cw, ch) = self.extent_for((fw, fh));
 
         // Upload matches the swapchain, so the fullscreen quad is always 1:1.
         let mut upload = self.take_upload(cw, ch);
-        upload.write(&self.ctx.queue, &frame, cw, ch);
+        upload.write(&self.ctx.queue, frame, cw, ch);
         let bind_group = upload.bind_group.clone();
         self.upload = Some(upload);
         self.draw_and_present(&bind_group, None, None, on_present)
@@ -439,6 +445,10 @@ impl Surface {
 
     /// Present a shared texture, latching the shared kind on this surface's
     /// first frame. `on_present` runs as for [`Surface::present_pixels`].
+    ///
+    /// # Errors
+    /// [`PresentFailed`] when the frame does not match the surface's latched
+    /// kind, its import fails, or the swapchain yields no frame to draw into.
     pub fn present_shared(
         &mut self,
         frame: &SharedTexture,
@@ -455,7 +465,14 @@ impl Surface {
         // stretch. FollowFrame draws fullscreen (swapchain == frame).
         let viewport = match self.policy {
             SizePolicy::FollowFrame => None,
-            SizePolicy::FollowTarget => Some((0.0, 0.0, fw.min(cw) as f32, fh.min(ch) as f32)),
+            SizePolicy::FollowTarget => {
+                let texels = |v: u32| {
+                    u16::try_from(v)
+                        .map(f32::from)
+                        .map_err(|_| SurfaceLost::from(Kind::BadDimensions(frame.coded())))
+                };
+                Some((0.0, 0.0, texels(fw.min(cw))?, texels(fh.min(ch))?))
+            }
         };
 
         // A failed import is not a lost surface: a shared frame has no CPU
@@ -520,10 +537,12 @@ impl Surface {
     /// if the swapchain is stale. A swapchain with no texture this cycle is a
     /// [`PresentFailed::Deferred`], never a fault.
     fn acquire_frame(&self) -> Result<AcquiredFrame, PresentFailed> {
-        use wgpu::CurrentSurfaceTexture::*;
+        use wgpu::CurrentSurfaceTexture::{
+            Lost, Occluded, Outdated, Suboptimal, Success, Timeout, Validation,
+        };
         let mut reconfigured = false;
         loop {
-            match self.surface.get_current_texture() {
+            match self.swapchain.get_current_texture() {
                 Success(frame) => {
                     return Ok(AcquiredFrame {
                         frame,
@@ -774,6 +793,14 @@ fn write_rect(
     w: i32,
     h: i32,
 ) {
+    let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+        u32::try_from(x),
+        u32::try_from(y),
+        u32::try_from(w),
+        u32::try_from(h),
+    ) else {
+        return;
+    };
     let stride = frame.stride as usize;
     let start = (y as usize) * stride + (x as usize) * 4;
     let end = start + ((h - 1) as usize) * stride + (w as usize) * 4;
@@ -782,29 +809,25 @@ fn write_rect(
         wgpu::TexelCopyTextureInfo {
             texture: &upload.tex,
             mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: x as u32,
-                y: y as u32,
-                z: 0,
-            },
+            origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
         slice,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(frame.stride),
-            rows_per_image: NonZeroU32::new(h as u32).map(|n| n.get()),
+            rows_per_image: NonZeroU32::new(h).map(NonZeroU32::get),
         },
         wgpu::Extent3d {
-            width: w as u32,
-            height: h as u32,
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
     );
 }
 
 pub(crate) fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
-    use wgpu::CompositeAlphaMode::*;
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
     [PreMultiplied, PostMultiplied, Inherit, Opaque, Auto]
         .into_iter()
         .find(|m| caps.alpha_modes.contains(m))

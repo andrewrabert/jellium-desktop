@@ -1,5 +1,5 @@
-//! Theme-color sink. Resets ThemeColor video mode on terminal playback
-//! events. Active-true setVideoMode fires from the web_browser path
+//! Theme-color sink. Resets `ThemeColor` video mode on terminal playback
+//! events. Active-true setVideoMode fires from the `web_browser` path
 //! on metadata arrival; that's not mpv-derived and stays out of the
 //! playback event stream.
 
@@ -15,7 +15,7 @@ fn cb_slot() -> &'static Mutex<Option<SetCb>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// Install the ThemeColor::setVideoMode setter. `cb == None` disables.
+/// Install the `ThemeColor::setVideoMode` setter. `cb == None` disables.
 pub fn jfn_playback_set_theme_video_mode_handler(cb: Option<SetCb>) {
     *cb_slot().lock() = cb;
 }

@@ -1,4 +1,4 @@
-//! OS media-session integration (MPRIS / MPNowPlaying / SMTC).
+//! OS media-session integration (MPRIS / `MPNowPlaying` / SMTC).
 //!
 //! Sinks are consumers of playback state only — mpv remains the
 //! authoritative source; a sink never determines playback state.
@@ -8,6 +8,7 @@ pub trait MediaSink: Send + Sync {
     /// register their event delivery with the coordinator here, and
     /// registration on a missing coordinator is silently dropped.
     fn start(&self, instance: &crate::Instance);
-    /// An error is the panic of a sink thread that was joined.
+    /// # Errors
+    /// Fails with the panic of a sink thread that was joined.
     fn stop(&self) -> std::thread::Result<()>;
 }

@@ -2,6 +2,9 @@ use jfn_platform_abi::{
     ExtentError, LogicalSize, PhysicalSize, SurfaceSize, WindowExtent, WindowState,
 };
 
+/// # Errors
+/// Fails when the web top does not convert to physical pixels at the
+/// window's scale.
 pub fn view_size(window: &WindowState) -> Result<Option<SurfaceSize>, ExtentError> {
     let extent = window.extent;
     let logical = extent.logical();

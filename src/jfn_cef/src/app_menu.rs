@@ -20,7 +20,7 @@ pub(crate) fn build_closure(
         if raw.is_null() {
             return;
         }
-        let model: MenuModel = (raw as *mut sys::_cef_menu_model_t).wrap_result();
+        let model: MenuModel = raw.cast::<sys::_cef_menu_model_t>().wrap_result();
         for item in &items {
             if item.separator {
                 model.add_separator();

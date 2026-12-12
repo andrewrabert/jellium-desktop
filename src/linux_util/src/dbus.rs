@@ -64,13 +64,12 @@ fn log_task_end(task: &str, end: Result<(), JoinError>) {
 }
 
 pub(crate) fn mpris(work: mpris::service::Work) {
-    match RUNNING.lock().as_ref() {
-        Some(running) => {
-            if running.mpris.send(work).is_err() {
-                tracing::error!("dbus: MPRIS consumer gone; work dropped");
-            }
+    if let Some(running) = RUNNING.lock().as_ref() {
+        if running.mpris.send(work).is_err() {
+            tracing::error!("dbus: MPRIS consumer gone; work dropped");
         }
-        None => tracing::error!("dbus: not running; MPRIS work dropped"),
+    } else {
+        tracing::error!("dbus: not running; MPRIS work dropped");
     }
 }
 
@@ -93,12 +92,11 @@ pub(crate) fn mpris_subscribe_once(
 }
 
 pub(crate) fn inhibit(level: u32) {
-    match RUNNING.lock().as_ref() {
-        Some(running) => {
-            if running.inhibit.send(level).is_err() {
-                tracing::error!("dbus: idle-inhibit consumer gone; level {level} dropped");
-            }
+    if let Some(running) = RUNNING.lock().as_ref() {
+        if running.inhibit.send(level).is_err() {
+            tracing::error!("dbus: idle-inhibit consumer gone; level {level} dropped");
         }
-        None => tracing::error!("dbus: not running; idle-inhibit level {level} dropped"),
+    } else {
+        tracing::error!("dbus: not running; idle-inhibit level {level} dropped");
     }
 }

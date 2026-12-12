@@ -19,7 +19,7 @@ const SKIP_PAINTS_AFTER_RESIZE: i32 = 1;
 
 // After each window resize, keep producing compositor frames until
 // `CefLayer::noteStableSize` calls `window.__cefStopRaf`.
-const JS_PAINT_NUDGE: &str = r#"
+const JS_PAINT_NUDGE: &str = r"
 (function () {
     console.debug('CEF paint nudge installed');
     var running = false;
@@ -41,7 +41,7 @@ const JS_PAINT_NUDGE: &str = r#"
     });
     window.__cefStopRaf = function () { stop = true; };
 })();
-"#;
+";
 
 struct PaintState {
     /// The rate the boost displaced; `None` while no boost is live.
@@ -112,11 +112,11 @@ impl PaintMode {
         Self { shared_textures }
     }
 
-    pub(crate) fn shared_textures(&self) -> bool {
+    pub(crate) fn shared_textures(self) -> bool {
         self.shared_textures
     }
 
-    pub(crate) fn make_scheduler(&self) -> PaintScheduler {
+    pub(crate) fn make_scheduler(self) -> PaintScheduler {
         PaintScheduler::new(self.shared_textures)
     }
 }
@@ -337,8 +337,10 @@ fn active_invalidate_tick(
     }
     if inner.browser_alive() {
         inner.invalidate_view();
-        let external_bf = jfn_platform_abi::try_lease()
-            .is_some_and(|p| p.cef_host().is_some_and(|h| h.external_begin_frame()));
+        let external_bf = jfn_platform_abi::try_lease().is_some_and(|p| {
+            p.cef_host()
+                .is_some_and(jfn_platform_abi::CefHost::external_begin_frame)
+        });
         if external_bf {
             inner.send_external_begin_frame();
         }
@@ -350,7 +352,7 @@ fn active_invalidate_tick(
         stop_invalidate(state, inner);
         return Ok(());
     };
-    let delay_ms = (period.as_millis() as i64).max(1);
+    let delay_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX).max(1);
     let next = Arc::clone(inner);
     let posted = inner
         .session
@@ -379,7 +381,7 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
         // wiping the counter before any paint clears the skip threshold.
         let now_ns_val = now_ns();
         let period_ns = jfn_gpu_paint::refresh_interval().map_or(i64::MAX, |period| {
-            period.as_nanos().min(i64::MAX as u128) as i64
+            i64::try_from(period.as_nanos()).unwrap_or(i64::MAX)
         });
         if now_ns_val - state.last_skip_reset_ns.load(Ordering::Acquire) >= period_ns {
             state

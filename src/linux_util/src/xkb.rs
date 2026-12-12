@@ -7,6 +7,7 @@ use jfn_platform_abi::event_flags::{
 use xkbcommon::xkb;
 
 /// Map the effective xkb modifier state to CEF event-flag bits.
+#[must_use]
 pub fn to_cef_mods(st: &xkb::State) -> u32 {
     let mut m = 0u32;
     if st.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE) {

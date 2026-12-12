@@ -108,7 +108,7 @@ impl Layer {
         let Some(painter) = self.painter.as_mut() else {
             return false;
         };
-        let outcome = painter.present_pixels(pixels, || {});
+        let outcome = painter.present_pixels(&pixels, || {});
         self.settle(outcome)
     }
 

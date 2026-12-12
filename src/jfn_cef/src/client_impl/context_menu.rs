@@ -37,9 +37,9 @@ wrap_context_menu_handler! {
             model: Option<&mut MenuModel>,
         ) {
             let Some(m) = model else { return };
-            m.remove(MenuId::PRINT.get_raw() as c_int);
-            m.remove(MenuId::VIEW_SOURCE.get_raw() as c_int);
-            let reload_id: c_int = MenuId::RELOAD.get_raw() as c_int;
+            m.remove(MenuId::PRINT.get_raw().cast_signed());
+            m.remove(MenuId::VIEW_SOURCE.get_raw().cast_signed());
+            let reload_id: c_int = MenuId::RELOAD.get_raw().cast_signed();
             if m.index_of(reload_id) < 0 {
                 m.add_item(reload_id, Some(&CefString::from("Reload")));
             }
@@ -59,7 +59,7 @@ wrap_context_menu_handler! {
                 m.add_separator();
                 // C++ thunk uses CefMenuModelCToCpp::Wrap which adopts one ref.
                 unsafe { Rc::add_ref(m) };
-                let raw = ImplMenuModel::get_raw(m) as *mut c_void;
+                let raw = ImplMenuModel::get_raw(m).cast::<c_void>();
                 self.inner.invoke_context_menu_builder(raw);
             }
         }

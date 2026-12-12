@@ -17,7 +17,7 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             fullscreen: c_int,
         ) {
-            self.inner.on_fullscreen_mode_change(fullscreen != 0);
+            crate::client::Inner::on_fullscreen_mode_change(fullscreen != 0);
         }
         fn on_cursor_change(
             &self,
@@ -28,7 +28,7 @@ wrap_display_handler! {
         ) -> c_int {
             let t: sys::cef_cursor_type_t = type_.into();
             if let Some(shape) = CursorShape::from_cef(t as i32) {
-                self.inner.emit_cursor(shape);
+                crate::client::Inner::emit_cursor(shape);
             }
             1
         }
@@ -41,9 +41,9 @@ wrap_display_handler! {
             line: c_int,
         ) -> c_int {
             let lvl: sys::cef_log_severity_t = level.into();
-            let msg = message.map(|s| s.to_string()).unwrap_or_default();
-            let src = source.map(|s| s.to_string()).unwrap_or_default();
-            self.inner.on_console_message(lvl as c_int, &msg, &src, line);
+            let msg = message.map_or_default(std::string::ToString::to_string);
+            let src = source.map_or_default(std::string::ToString::to_string);
+            crate::client::Inner::on_console_message(lvl as c_int, &msg, &src, line);
             1
         }
     }

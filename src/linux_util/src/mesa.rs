@@ -48,6 +48,7 @@ fn debug_value_for(cef_major: u32, current: Option<&str>, flag: &str) -> Option<
 /// an affected major (156+). Earlier majors leave the environment alone. Must
 /// run on the main thread before CEF initialization and mpv boot, so both
 /// inherit it. Returns each variable it set, with its new value.
+#[must_use]
 pub fn apply_compression_workarounds(cef_major: u32) -> Vec<(&'static str, String)> {
     let mut applied = Vec::new();
     for Workaround { var, flag } in WORKAROUNDS {

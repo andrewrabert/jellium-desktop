@@ -140,7 +140,8 @@ impl WebInput for WebSink {
     }
 
     fn is_alive(&self) -> bool {
-        crate::web_overlay::with_current_client(|client| client.browser_alive()).unwrap_or(false)
+        crate::web_overlay::with_current_client(super::client::Inner::browser_alive)
+            .unwrap_or(false)
     }
 }
 

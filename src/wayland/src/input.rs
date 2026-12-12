@@ -126,9 +126,9 @@ struct KeyRepeat {
 pub(crate) struct State {
     pub(crate) rt: &'static WlRuntime,
     cb: Callbacks,
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
     pub(crate) compositor: CompositorState,
     shm: Shm,
     pointer: Option<ThemedPointer>,
@@ -179,7 +179,7 @@ impl State {
     }
 
     fn apply_cursor(&mut self, conn: &Connection) {
-        let cef = CursorShape::from_cef(self.cursor_type.load(Ordering::Relaxed) as i32)
+        let cef = CursorShape::from_cef(self.cursor_type.load(Ordering::Relaxed).cast_signed())
             .unwrap_or(CursorShape::Pointer);
         let Some(pointer) = &self.pointer else { return };
         // set_cursor/hide_cursor reuse the pointer's last enter serial, so they
@@ -202,7 +202,9 @@ impl State {
         self.disarm_repeat();
         // A zero delay would fire the first repeat in the same breath as the
         // press, so a reported delay/rate of 0 must not reach 0ms.
-        let period = Duration::from_millis(u64::from((1000u32 / self.repeat_rate as u32).max(1)));
+        let period = Duration::from_millis(u64::from(
+            (1000u32 / self.repeat_rate.cast_unsigned()).max(1),
+        ));
         let delay = Duration::from_millis(self.repeat_delay.max(1) as u64);
         self.repeat = Some(KeyRepeat {
             key,
@@ -262,14 +264,14 @@ impl State {
 
 impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
+        &mut self.registry
     }
     registry_handlers![SeatState, OutputState];
 }
 
 impl SeatHandler for State {
     fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
+        &mut self.seats
     }
 
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -288,7 +290,7 @@ impl SeatHandler for State {
             Capability::Pointer if self.pointer.is_none() => {
                 let cursor_surface = self.compositor.create_surface(qh);
                 self.pointer = self
-                    .seat_state
+                    .seats
                     .get_pointer_with_theme::<_, ()>(
                         qh,
                         &seat,
@@ -300,11 +302,11 @@ impl SeatHandler for State {
                     .ok();
             }
             Capability::Keyboard if self.keyboard.is_none() => {
-                self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+                self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
             }
             Capability::Touch if self.touch.is_none() => {
                 self.touch = self
-                    .seat_state
+                    .seats
                     .get_touch(qh, &seat)
                     .inspect_err(|e| tracing::error!(target: "Main", "input: touch: {e}"))
                     .ok();
@@ -368,7 +370,7 @@ impl SeatHandler for State {
 
 impl OutputHandler for State {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.outputs
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -531,8 +533,8 @@ impl State {
             dy = scaled_y as i32;
             // Carry the sub-step remainder into the next frame; zeroing it
             // rounds slow continuous scrolling away to nothing.
-            self.scroll_dx = -(scaled_x - dx as f64) / 12.0;
-            self.scroll_dy = -(scaled_y - dy as f64) / 12.0;
+            self.scroll_dx = -(scaled_x - f64::from(dx)) / 12.0;
+            self.scroll_dy = -(scaled_y - f64::from(dy)) / 12.0;
         } else {
             self.scroll_dx = 0.0;
             self.scroll_dy = 0.0;
@@ -745,8 +747,8 @@ impl KeyboardHandler for State {
     ) {
         match info {
             RepeatInfo::Repeat { rate, delay } => {
-                self.repeat_rate = rate.get() as i32;
-                self.repeat_delay = delay as i32;
+                self.repeat_rate = rate.get().cast_signed();
+                self.repeat_delay = delay.cast_signed();
             }
             RepeatInfo::Disable => {
                 self.repeat_rate = 0;
@@ -779,7 +781,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         _: &mut Self,
         _: &wl_surface::WlSurface,
         _: wl_surface::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -910,10 +912,10 @@ async fn input_loop(
 }
 
 fn run_input_loop(
-    conn: Connection,
+    conn: &Connection,
     mut queue: EventQueue<State>,
     mut state: State,
-    wake: Arc<Notify>,
+    wake: &Arc<Notify>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -942,7 +944,7 @@ fn run_input_loop(
             return;
         }
     };
-    runtime.block_on(input_loop(&conn, &mut queue, &mut state, &socket, &wake));
+    runtime.block_on(input_loop(conn, &mut queue, &mut state, &socket, wake));
     state.protocol.cancel_pointer();
     state.protocol.cancel_keyboard(state.modifiers);
     state.protocol.cancel_touch(state.modifiers);
@@ -958,7 +960,7 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
         return None;
     }
     let wake = Arc::new(Notify::new());
-    let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
+    let backend = unsafe { Backend::from_foreign_display(display.cast()) };
     let conn = Connection::from_backend(backend);
     let (globals, queue) = registry_queue_init::<State>(&conn)
         .inspect_err(|e| tracing::error!(target: "Main", "input: registry: {e}"))
@@ -975,7 +977,9 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
         .inspect_err(|e| tracing::error!(target: "Main", "input: wl_shm: {e}"))
         .ok()?;
 
-    let cursor_type = Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32));
+    let cursor_type = Arc::new(AtomicU32::new(
+        CursorShape::Pointer.as_raw().cast_unsigned(),
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let (popup_tx, popup_commands) = unbounded_channel();
     let xdg_shell = XdgShell::bind(&globals, &qh)
@@ -1002,9 +1006,9 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
     let state = State {
         rt,
         cb,
-        registry_state: RegistryState::new(&globals),
-        seat_state,
-        output_state,
+        registry: RegistryState::new(&globals),
+        seats: seat_state,
+        outputs: output_state,
         compositor,
         shm,
         pointer: None,
@@ -1035,7 +1039,7 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
     };
 
     let loop_wake = wake.clone();
-    let worker = thread::spawn(move || run_input_loop(conn, queue, state, loop_wake));
+    let worker = thread::spawn(move || run_input_loop(&conn, queue, state, &loop_wake));
     Some(InputThread {
         cursor_type,
         stop,
@@ -1137,7 +1141,7 @@ impl InputTarget for ContentInput {
                 event.keysym.raw(),
                 event.raw_code,
                 modifiers,
-                if pressed { 1 } else { 0 },
+                i32::from(pressed),
             );
         }
         if !pressed {
@@ -1195,8 +1199,8 @@ impl State {
                     place,
                     input,
                     parent,
-                } => self.create_popup(generation, place, input, parent),
-                PopupCommand::Paint(paint) => self.paint_popup(paint),
+                } => self.create_popup(generation, place, &input, &parent),
+                PopupCommand::Paint(paint) => self.paint_popup(&paint),
                 PopupCommand::Destroy { generation } => self.destroy_popup(generation),
             }
         }

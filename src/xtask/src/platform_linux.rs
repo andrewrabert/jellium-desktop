@@ -38,7 +38,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
     xfs::copy_executable(&bin_src, &bin_dst)?;
 
     if args.cef_path.is_none() {
-        let cef = cef::discover(&args.external_cef)?;
+        let cef = cef::discover(args.external_cef.as_ref())?;
         xfs::copy_glob(&cef.dir, prefix, &["*.so*", "*.bin"])?;
         xfs::copy_glob(&cef.dir, prefix, &["*.pak", "*.dat"])?;
         xfs::copy_dir_recursive(&cef.dir.join("locales"), &prefix.join("locales"))?;

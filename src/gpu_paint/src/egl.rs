@@ -11,6 +11,8 @@ use libloading::Library;
 /// `eglGetProcAddress` must all resolve at load time.
 pub type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
+/// # Errors
+/// The reason, when `libEGL.so.1` cannot be loaded or lacks EGL 1.4.
 pub fn load() -> Result<Egl, String> {
     unsafe { Egl::load_required_from_filename("libEGL.so.1") }
         .map_err(|e| format!("libEGL not available: {e}"))
@@ -74,6 +76,9 @@ pub struct X11Display<'egl> {
 }
 
 impl<'egl> X11Display<'egl> {
+    /// # Errors
+    /// The reason, when the X server cannot be reached or its EGL display
+    /// cannot be obtained or initialised.
     pub fn open(egl: &'egl Egl) -> Result<Self, String> {
         let connection = XConnection::open()?;
 
@@ -105,11 +110,13 @@ impl<'egl> X11Display<'egl> {
         })
     }
 
+    #[must_use]
     pub fn display(&self) -> Display {
         self.display
     }
 
     /// The EGL version the display initialised at, as `(major, minor)`.
+    #[must_use]
     pub fn version(&self) -> (Int, Int) {
         self.version
     }
@@ -124,6 +131,7 @@ impl Drop for X11Display<'_> {
 }
 
 /// The path of the DRM render node behind `display`, when its EGL names one.
+#[must_use]
 pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
     let query_display_ptr = egl.get_proc_address("eglQueryDisplayAttribEXT")?;
     let query_device_str_ptr = egl.get_proc_address("eglQueryDeviceStringEXT")?;
@@ -133,7 +141,7 @@ pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
         unsafe { std::mem::transmute(query_device_str_ptr) };
 
     let mut device_attrib: isize = 0;
-    let ok = unsafe { query_display(display.as_ptr(), EGL_DEVICE_EXT, &mut device_attrib) };
+    let ok = unsafe { query_display(display.as_ptr(), EGL_DEVICE_EXT, &raw mut device_attrib) };
     if ok == 0 || device_attrib == 0 {
         return None;
     }
@@ -174,5 +182,7 @@ fn node_major_minor(path: &CStr) -> Result<(i64, i64), String> {
         nix::sys::stat::stat(path).map_err(|e| format!("stat {}: {e}", path.to_string_lossy()))?;
     let major = nix::sys::stat::major(st.st_rdev);
     let minor = nix::sys::stat::minor(st.st_rdev);
-    Ok((major as i64, minor as i64))
+    let major = i64::try_from(major).map_err(|e| format!("major {major}: {e}"))?;
+    let minor = i64::try_from(minor).map_err(|e| format!("minor {minor}: {e}"))?;
+    Ok((major, minor))
 }
