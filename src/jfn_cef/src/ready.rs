@@ -2,8 +2,7 @@
 //! Callbacks always execute on `TID_UI`. Before readiness they are queued; after
 //! stop they are dropped. No callback is invoked while holding the state lock.
 
-use cef::rc::Rc;
-use cef::{ImplTask, Task, WrapTask, wrap_task};
+use crate::cef_object::CefObject;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -59,7 +58,10 @@ pub(crate) fn on_cef_ready(
             let Some(callback) = state.register(f)? else {
                 return Ok(());
             };
-            let mut task = ReadyCallbackTask::new(Arc::new(Mutex::new(Some(callback))));
+            let mut task = cef::Task::new(ReadyCallbackTask {
+                callback: Arc::new(Mutex::new(Some(callback))),
+                cef: CefObject::default(),
+            });
             let accepted = crate::ui_task::post_ui(&mut task).is_ok();
             // Callback destructors are user code too; release the lock before a rejected
             // task drops its callback. Posting stays serialized with stop().
@@ -74,7 +76,9 @@ pub(crate) fn on_cef_ready(
 }
 
 pub(crate) fn post_cef_ready() -> Result<(), ReadinessError> {
-    let mut task = MarkReadyTask::new();
+    let mut task = cef::Task::new(MarkReadyTask {
+        cef: CefObject::default(),
+    });
     if crate::ui_task::post_ui(&mut task).is_err() {
         stop();
         return Err(ReadinessError::PostRejected);
@@ -87,25 +91,68 @@ pub(crate) fn stop() {
     drop(old);
 }
 
-wrap_task! {
-    struct MarkReadyTask {}
-    impl Task {
-        fn execute(&self) {
-            let waiting = STATE.lock().mark_ready();
-            for callback in waiting {
-                if matches!(*STATE.lock(), Readiness::Stopped) { break; }
-                callback();
-            }
-        }
+#[derive(Clone)]
+struct MarkReadyTask {
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for MarkReadyTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
-wrap_task! {
-    struct ReadyCallbackTask { callback: Arc<Mutex<Option<Callback>>> }
-    impl Task {
-        fn execute(&self) {
-            if matches!(*STATE.lock(), Readiness::Stopped) { return; }
-            if let Some(callback) = self.callback.lock().take() { callback(); }
+
+impl cef::rc::Rc for MarkReadyTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for MarkReadyTask {
+    fn execute(&self) {
+        let waiting = STATE.lock().mark_ready();
+        for callback in waiting {
+            if matches!(*STATE.lock(), Readiness::Stopped) {
+                break;
+            }
+            callback();
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+#[derive(Clone)]
+struct ReadyCallbackTask {
+    callback: Arc<Mutex<Option<Callback>>>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for ReadyCallbackTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for ReadyCallbackTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for ReadyCallbackTask {
+    fn execute(&self) {
+        if matches!(*STATE.lock(), Readiness::Stopped) {
+            return;
+        }
+        if let Some(callback) = self.callback.lock().take() {
+            callback();
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 

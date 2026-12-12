@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
@@ -12,7 +12,7 @@ use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use super::projection;
 use jfn_playback::sink_core;
-use jfn_playback::{MediaMetadata, PlaybackEvent, PlaybackEventKind, PlaybackSnapshot};
+use jfn_playback::{MediaMetadata, PlaybackEvent, PlaybackEventKind, PlaybackSnapshot, ScreenMode};
 
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 // MPRIS clients poll Position and every event moves it, so it is never
@@ -137,86 +137,137 @@ impl State {
 // D-Bus interface impls
 // ============================================================================
 
-struct Root;
+struct Root {
+    /// The name MPRIS clients show for this player.
+    identity: &'static str,
+    /// What this player offers beyond playback control; it has no window
+    /// raise, quit or fullscreen path and no track list.
+    offers: Offers,
+    state: Arc<Mutex<State>>,
+}
 
-// zbus dispatches every interface member through `&self`, so a member that
-// answers a constant still takes it.
-#[warn(clippy::unused_self)]
+struct Offers {
+    window: WindowOffers,
+    track_list: bool,
+    uri_schemes: Vec<String>,
+    mime_types: Vec<String>,
+}
+
+/// What MPRIS clients may do to the window.
+struct WindowOffers {
+    raise: bool,
+    quit: bool,
+    set_fullscreen: bool,
+}
+
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
-    fn raise(&self) {}
-    fn quit(&self) {}
+    fn raise(&self) -> fdo::Result<()> {
+        Err(fdo::Error::NotSupported(format!(
+            "{} cannot raise its window",
+            self.identity
+        )))
+    }
+    fn quit(&self) -> fdo::Result<()> {
+        Err(fdo::Error::NotSupported(format!(
+            "{} cannot be quit over MPRIS",
+            self.identity
+        )))
+    }
 
     #[zbus(property)]
     fn identity(&self) -> &'static str {
-        "Jellium Desktop"
+        self.identity
     }
     #[zbus(property)]
     fn can_quit(&self) -> bool {
-        false
+        self.offers.window.quit
     }
     #[zbus(property)]
     fn can_raise(&self) -> bool {
-        true
+        self.offers.window.raise
     }
     #[zbus(property)]
     fn can_set_fullscreen(&self) -> bool {
-        true
+        self.offers.window.set_fullscreen
     }
     #[zbus(property)]
     fn fullscreen(&self) -> bool {
-        false
+        matches!(
+            self.state.lock().snapshot.screen,
+            ScreenMode::Fullscreen { .. }
+        )
     }
     #[zbus(property)]
     fn has_track_list(&self) -> bool {
-        false
+        self.offers.track_list
     }
     #[zbus(property)]
     fn supported_uri_schemes(&self) -> Vec<String> {
-        Vec::new()
+        self.offers.uri_schemes.clone()
     }
     #[zbus(property)]
     fn supported_mime_types(&self) -> Vec<String> {
-        Vec::new()
+        self.offers.mime_types.clone()
     }
 }
 
 struct Player {
     state: Arc<Mutex<State>>,
+    requests: UnboundedSender<Request>,
+    rates: RateRange,
 }
 
-// zbus dispatches every interface member through `&self`, so a member that
-// forwards to the playback core still takes it.
-#[warn(clippy::unused_self)]
+/// What an MPRIS client asks of playback; the service loop carries it out.
+enum Request {
+    Transport(sink_core::MediaCommand),
+    SeekToMs(i64),
+    SetRate(f64),
+}
+
+/// The playback rates MPRIS clients may set.
+struct RateRange {
+    min: f64,
+    max: f64,
+}
+
+impl Player {
+    fn request(&self, request: Request) -> fdo::Result<()> {
+        self.requests
+            .send(request)
+            .map_err(|e| fdo::Error::Failed(format!("playback request: {e}")))
+    }
+}
+
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Player {
-    fn play(&self) {
-        sink_core::execute(sink_core::MediaCommand::Play);
+    fn play(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Play))
     }
-    fn pause(&self) {
-        sink_core::execute(sink_core::MediaCommand::Pause);
+    fn pause(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Pause))
     }
-    fn play_pause(&self) {
-        sink_core::execute(sink_core::MediaCommand::PlayPause);
+    fn play_pause(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::PlayPause))
     }
-    fn stop(&self) {
-        sink_core::execute(sink_core::MediaCommand::Stop);
+    fn stop(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Stop))
     }
-    fn next(&self) {
-        sink_core::execute(sink_core::MediaCommand::Next);
+    fn next(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Next))
     }
-    fn previous(&self) {
-        sink_core::execute(sink_core::MediaCommand::Previous);
+    fn previous(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Previous))
     }
-    fn seek(&self, offset: i64) {
+    fn seek(&self, offset: i64) -> fdo::Result<()> {
         let cur = self.state.lock().snapshot.position_us;
         let new_pos = (cur + offset).max(0);
-        sink_core::seek_to_ms(new_pos / 1000);
+        self.request(Request::SeekToMs(new_pos / 1000))
     }
-    fn set_position(&self, track: ObjectPath<'_>, position_us: i64) {
+    fn set_position(&self, track: ObjectPath<'_>, position_us: i64) -> fdo::Result<()> {
         // Seeking applies to the current track whatever path MPRIS names.
         drop(track);
-        sink_core::seek_to_ms(position_us / 1000);
+        self.request(Request::SeekToMs(position_us / 1000))
     }
 
     #[zbus(signal)]
@@ -231,17 +282,18 @@ impl Player {
         self.state.lock().derived().rate
     }
     #[zbus(property)]
-    fn set_rate(&self, value: f64) {
-        let clamped = value.clamp(0.25, 2.0);
-        jfn_mpv::api::jfn_mpv_set_speed(clamped);
+    fn set_rate(&self, value: f64) -> fdo::Result<()> {
+        self.request(Request::SetRate(
+            value.clamp(self.rates.min, self.rates.max),
+        ))
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        0.25
+        self.rates.min
     }
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        2.0
+        self.rates.max
     }
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedVariant> {
@@ -318,6 +370,7 @@ async fn next_event(
 }
 
 pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
+    let (requests_tx, mut requests) = unbounded_channel();
     let mut bus: Option<Bus> = None;
     let mut events: Option<UnboundedReceiver<PlaybackEvent>> = None;
     loop {
@@ -328,7 +381,7 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
             work = rx.recv() => match work {
                 Some(Work::Start { service_name }) => {
                     if bus.is_none() {
-                        bus = connect(service_name).await;
+                        bus = connect(service_name, requests_tx.clone()).await;
                     }
                 }
                 Some(Work::Events(subscription)) => events = Some(subscription),
@@ -338,6 +391,11 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
                     }
                 }
                 None => break,
+            },
+            Some(request) = requests.recv() => match request {
+                Request::Transport(command) => sink_core::execute(command),
+                Request::SeekToMs(ms) => sink_core::seek_to_ms(ms),
+                Request::SetRate(rate) => jfn_mpv::api::jfn_mpv_set_speed(rate),
             },
             ev = next_event(&mut events) => match ev {
                 Some(ev) => {
@@ -355,7 +413,7 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
     }
 }
 
-async fn connect(service_name: String) -> Option<Bus> {
+async fn connect(service_name: String, requests: UnboundedSender<Request>) -> Option<Bus> {
     let conn = match Connection::session().await {
         Ok(c) => c,
         Err(e) => {
@@ -364,14 +422,33 @@ async fn connect(service_name: String) -> Option<Bus> {
         }
     };
 
-    if let Err(e) = conn.object_server().at(MPRIS_PATH, Root).await {
+    let state = Arc::new(Mutex::new(State::fresh()));
+    let root = Root {
+        identity: "Jellium Desktop",
+        offers: Offers {
+            window: WindowOffers {
+                raise: false,
+                quit: false,
+                set_fullscreen: false,
+            },
+            track_list: false,
+            uri_schemes: Vec::new(),
+            mime_types: Vec::new(),
+        },
+        state: Arc::clone(&state),
+    };
+    if let Err(e) = conn.object_server().at(MPRIS_PATH, root).await {
         eprintln!("mpris: register root iface: {e}");
         return None;
     }
 
-    let state = Arc::new(Mutex::new(State::fresh()));
     let player = Player {
         state: Arc::clone(&state),
+        requests,
+        rates: RateRange {
+            min: 0.25,
+            max: 2.0,
+        },
     };
     if let Err(e) = conn.object_server().at(MPRIS_PATH, player).await {
         eprintln!("mpris: register player iface: {e}");

@@ -1,9 +1,9 @@
-use cef::rc::Rc;
+use crate::cef_object::CefObject;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
-use cef::{CefString, Frame, ImplFrame, ImplTask, Task, WrapTask, wrap_task};
+use cef::{CefString, Frame, ImplFrame};
 
 use crate::client::{Inner, now_ns};
 use crate::frame_rate::FrameRate;
@@ -276,7 +276,13 @@ fn start_invalidate_loop(
     let next = Arc::clone(inner);
     let posted = inner
         .session
-        .dispatch(|| post_ui(&mut KickTask::new(scheduler, next)))
+        .dispatch(|| {
+            post_ui(&mut cef::Task::new(KickTask {
+                scheduler,
+                inner: next,
+                cef: CefObject::default(),
+            }))
+        })
         .unwrap_or(Ok(()));
     if posted.is_err() {
         stop_invalidate(state, inner);
@@ -356,7 +362,16 @@ fn active_invalidate_tick(
     let next = Arc::clone(inner);
     let posted = inner
         .session
-        .dispatch(|| post_ui_delayed(&mut TickTask::new(scheduler, next), delay_ms))
+        .dispatch(|| {
+            post_ui_delayed(
+                &mut cef::Task::new(TickTask {
+                    scheduler,
+                    inner: next,
+                    cef: CefObject::default(),
+                }),
+                delay_ms,
+            )
+        })
         .unwrap_or(Ok(()));
     if posted.is_err() {
         stop_invalidate(state, inner);
@@ -412,38 +427,80 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
     verdict
 }
 
-wrap_task! {
-    struct KickTask {
-        scheduler: PaintScheduler,
-        inner: Arc<Inner>,
-    }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) = self.inner.session.dispatch(|| self.scheduler.kick_task(&self.inner)) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("invalidate loop kick: {e}"),
-                );
-            }
-        }
+#[derive(Clone)]
+struct KickTask {
+    scheduler: PaintScheduler,
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for KickTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
 
-wrap_task! {
-    struct TickTask {
-        scheduler: PaintScheduler,
-        inner: Arc<Inner>,
+impl cef::rc::Rc for KickTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
     }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) = self.inner.session.dispatch(|| self.scheduler.tick_task(&self.inner)) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("invalidate loop tick: {e}"),
-                );
-            }
+}
+
+impl cef::ImplTask for KickTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.scheduler.kick_task(&self.inner))
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("invalidate loop kick: {e}"),
+            );
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct TickTask {
+    scheduler: PaintScheduler,
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for TickTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for TickTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for TickTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.scheduler.tick_task(&self.inner))
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("invalidate loop tick: {e}"),
+            );
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }

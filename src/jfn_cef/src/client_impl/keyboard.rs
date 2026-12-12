@@ -1,3 +1,4 @@
+use crate::cef_object::CefObject;
 use cef::*;
 use std::os::raw::c_int;
 use std::sync::Arc;
@@ -26,24 +27,40 @@ fn is_paste_shortcut(e: &KeyEvent) -> bool {
     e.windows_key_code == i32::from(b'V')
 }
 
-wrap_keyboard_handler! {
-    pub struct JfnKeyboardHandlerBuilder {
-        inner: Arc<Inner>,
+#[derive(Clone)]
+pub struct JfnKeyboardHandlerBuilder {
+    pub(super) inner: Arc<Inner>,
+    pub(super) cef: CefObject<cef::sys::_cef_keyboard_handler_t, Self>,
+}
+
+impl cef::WrapKeyboardHandler for JfnKeyboardHandlerBuilder {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_keyboard_handler_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for JfnKeyboardHandlerBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplKeyboardHandler for JfnKeyboardHandlerBuilder {
+    fn on_pre_key_event(
+        &self,
+        _browser: Option<&mut Browser>,
+        event: Option<&KeyEvent>,
+        _os_event: OsKeyEvent<'_>,
+        _is_keyboard_shortcut: Option<&mut c_int>,
+    ) -> c_int {
+        let Some(e) = event else { return 0 };
+        if !is_paste_shortcut(e) {
+            return 0;
+        }
+        i32::from(self.inner.try_paste())
     }
 
-    impl KeyboardHandler {
-        fn on_pre_key_event(
-            &self,
-            _browser: Option<&mut Browser>,
-            event: Option<&KeyEvent>,
-            _os_event: OsKeyEvent<'_>,
-            _is_keyboard_shortcut: Option<&mut c_int>,
-        ) -> c_int {
-            let Some(e) = event else { return 0 };
-            if !is_paste_shortcut(e) {
-                return 0;
-            }
-            i32::from(self.inner.try_paste())
-        }
+    fn get_raw(&self) -> *mut cef::sys::_cef_keyboard_handler_t {
+        self.cef.raw()
     }
 }

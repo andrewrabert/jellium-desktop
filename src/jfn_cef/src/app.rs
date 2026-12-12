@@ -3,6 +3,7 @@
 //! App is constructed in every process and CEF dispatches based on the
 //! `--type=` switch.
 
+use crate::cef_object::CefObject;
 use cef::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -96,123 +97,165 @@ impl JfnApp {
     }
 }
 
-wrap_app! {
-    pub struct JfnAppBuilder {
-        inner: JfnApp,
+#[derive(Clone)]
+pub struct JfnAppBuilder {
+    pub(crate) inner: JfnApp,
+    pub(crate) cef: CefObject<cef::sys::_cef_app_t, Self>,
+}
+
+impl cef::WrapApp for JfnAppBuilder {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_app_t, Self>) {
+        self.cef = object.into();
     }
+}
 
-    impl App {
-        fn on_before_command_line_processing(
-            &self,
-            process_type: Option<&CefStringUtf16>,
-            command_line: Option<&mut CommandLine>,
-        ) {
-            let Some(cl) = command_line else { return };
+impl cef::rc::Rc for JfnAppBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
 
-            // Disable all Google services.
-            for sw in [
-                "disable-background-networking",
-                "disable-client-side-phishing-detection",
-                "disable-default-apps",
-                "disable-extensions",
-                "disable-component-update",
-                "disable-sync",
-                "disable-translate",
-                "disable-domain-reliability",
-                "disable-breakpad",
-                "disable-notifications",
-                "disable-spell-checking",
-                "no-pings",
-                "bwsi",
-            ] {
-                cl.append_switch(Some(&CefString::from(sw)));
-            }
+impl cef::ImplApp for JfnAppBuilder {
+    fn on_before_command_line_processing(
+        &self,
+        process_type: Option<&CefStringUtf16>,
+        command_line: Option<&mut CommandLine>,
+    ) {
+        let Some(cl) = command_line else { return };
 
-            for (name, value) in [
-                ("google-api-key", ""),
-                ("google-default-client-id", ""),
-                ("google-default-client-secret", ""),
-            ] {
-                cl.append_switch_with_value(
-                    Some(&CefString::from(name)),
-                    Some(&CefString::from(value)),
-                );
-            }
-
-            // Chromium keeps only the last `disable-features` occurrence, so
-            // every contributor merges into one value appended exactly once:
-            // whatever is already on the command line (Chromium forwards the
-            // browser's set to subprocesses), the baseline below, and any
-            // pending switch.
-            let mut disable_features: Vec<String> = DISABLED_FEATURES
-                .iter()
-                .map(|f| (*f).to_string())
-                .collect();
-
-            // Browser-process-only switches from CefRuntime::Set*().
-            let is_browser_process = process_type
-                .is_none_or(|s| s.to_string().is_empty());
-            if is_browser_process {
-                for sw in state::snapshot_switches() {
-                    match (sw.name.as_str(), sw.value) {
-                        ("disable-features", Some(v)) => {
-                            disable_features.extend(split_features(&v));
-                        }
-                        (name, None) => cl.append_switch(Some(&CefString::from(name))),
-                        (name, Some(v)) => cl.append_switch_with_value(
-                            Some(&CefString::from(name)),
-                            Some(&CefString::from(v.as_str())),
-                        ),
-                    }
-                }
-            }
-
-            append_merged_features(cl, "disable-features", disable_features);
+        // Disable all Google services.
+        for sw in [
+            "disable-background-networking",
+            "disable-client-side-phishing-detection",
+            "disable-default-apps",
+            "disable-extensions",
+            "disable-component-update",
+            "disable-sync",
+            "disable-translate",
+            "disable-domain-reliability",
+            "disable-breakpad",
+            "disable-notifications",
+            "disable-spell-checking",
+            "no-pings",
+            "bwsi",
+        ] {
+            cl.append_switch(Some(&CefString::from(sw)));
         }
 
-        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-            let Some(reg) = registrar else { return };
-            let name = CefString::from("app");
-            reg.add_custom_scheme(
-                Some(&name),
-                SCHEME_OPTION_STANDARD
-                    | SCHEME_OPTION_SECURE
-                    | SCHEME_OPTION_LOCAL
-                    | SCHEME_OPTION_CORS_ENABLED
-                    | SCHEME_OPTION_FETCH_ENABLED,
+        for (name, value) in [
+            ("google-api-key", ""),
+            ("google-default-client-id", ""),
+            ("google-default-client-secret", ""),
+        ] {
+            cl.append_switch_with_value(
+                Some(&CefString::from(name)),
+                Some(&CefString::from(value)),
             );
         }
 
-        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(BphBuilder::new(JfnBph))
+        // Chromium keeps only the last `disable-features` occurrence, so
+        // every contributor merges into one value appended exactly once:
+        // whatever is already on the command line (Chromium forwards the
+        // browser's set to subprocesses), the baseline below, and any
+        // pending switch.
+        let mut disable_features: Vec<String> =
+            DISABLED_FEATURES.iter().map(|f| (*f).to_string()).collect();
+
+        // Browser-process-only switches from CefRuntime::Set*().
+        let is_browser_process = process_type.is_none_or(|s| s.to_string().is_empty());
+        if is_browser_process {
+            for sw in state::snapshot_switches() {
+                match (sw.name.as_str(), sw.value) {
+                    ("disable-features", Some(v)) => {
+                        disable_features.extend(split_features(&v));
+                    }
+                    (name, None) => cl.append_switch(Some(&CefString::from(name))),
+                    (name, Some(v)) => cl.append_switch_with_value(
+                        Some(&CefString::from(name)),
+                        Some(&CefString::from(v.as_str())),
+                    ),
+                }
+            }
         }
 
-        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
-            Some(RphBuilder::new(JfnRph { profiles: self.inner.profiles.clone() }))
-        }
+        append_merged_features(cl, "disable-features", disable_features);
+    }
+
+    fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+        let Some(reg) = registrar else { return };
+        let name = CefString::from("app");
+        reg.add_custom_scheme(
+            Some(&name),
+            SCHEME_OPTION_STANDARD
+                | SCHEME_OPTION_SECURE
+                | SCHEME_OPTION_LOCAL
+                | SCHEME_OPTION_CORS_ENABLED
+                | SCHEME_OPTION_FETCH_ENABLED,
+        );
+    }
+
+    fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+        Some(cef::BrowserProcessHandler::new(BphBuilder {
+            cef: CefObject::default(),
+        }))
+    }
+
+    fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+        Some(cef::RenderProcessHandler::new(RphBuilder {
+            inner: JfnRph {
+                profiles: self.inner.profiles.clone(),
+            },
+            cef: CefObject::default(),
+        }))
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_app_t {
+        self.cef.raw()
     }
 }
 
 // ----- BrowserProcessHandler ------------------------------------------------
 
 #[derive(Clone)]
-struct JfnBph;
+struct BphBuilder {
+    cef: CefObject<cef::sys::_cef_browser_process_handler_t, Self>,
+}
 
-wrap_browser_process_handler! {
-    struct BphBuilder { inner: JfnBph, }
+impl cef::WrapBrowserProcessHandler for BphBuilder {
+    fn wrap_rc(
+        &mut self,
+        object: *mut cef::rc::RcImpl<cef::sys::_cef_browser_process_handler_t, Self>,
+    ) {
+        self.cef = object.into();
+    }
+}
 
-    impl BrowserProcessHandler {
-        fn on_context_initialized(&self) {
-            jfn_logging::log(jfn_logging::Category::Cef, jfn_logging::Level::Info, "CEF context initialized");
-            crate::resource::register();
+impl cef::rc::Rc for BphBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplBrowserProcessHandler for BphBuilder {
+    fn on_context_initialized(&self) {
+        jfn_logging::log(
+            jfn_logging::Category::Cef,
+            jfn_logging::Level::Info,
+            "CEF context initialized",
+        );
+        crate::resource::register();
+    }
+
+    fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+        if let Some(platform) = jfn_platform_abi::try_lease()
+            && let Some(host) = platform.cef_host()
+        {
+            host.pump_schedule(delay_ms);
         }
+    }
 
-        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
-            if let Some(platform) = jfn_platform_abi::try_lease()
-                && let Some(host) = platform.cef_host() {
-                host.pump_schedule(delay_ms);
-            }
-        }
+    fn get_raw(&self) -> *mut cef::sys::_cef_browser_process_handler_t {
+        self.cef.raw()
     }
 }
 
@@ -227,119 +270,147 @@ struct JfnRph {
     profiles: ProfileMap,
 }
 
-wrap_render_process_handler! {
-    struct RphBuilder { inner: JfnRph, }
+#[derive(Clone)]
+struct RphBuilder {
+    inner: JfnRph,
+    cef: CefObject<cef::sys::_cef_render_process_handler_t, Self>,
+}
 
-    impl RenderProcessHandler {
-        fn on_browser_created(
-            &self,
-            browser: Option<&mut Browser>,
-            extra_info: Option<&mut DictionaryValue>,
-        ) {
-            let (Some(browser), Some(extra)) = (browser, extra_info) else { return };
-            let id = browser.identifier();
-            self.inner
-                .profiles
-                .lock()
-                .insert(id, ExtraInfo::from_dictionary(extra));
+impl cef::WrapRenderProcessHandler for RphBuilder {
+    fn wrap_rc(
+        &mut self,
+        object: *mut cef::rc::RcImpl<cef::sys::_cef_render_process_handler_t, Self>,
+    ) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for RphBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplRenderProcessHandler for RphBuilder {
+    fn on_browser_created(
+        &self,
+        browser: Option<&mut Browser>,
+        extra_info: Option<&mut DictionaryValue>,
+    ) {
+        let (Some(browser), Some(extra)) = (browser, extra_info) else {
+            return;
+        };
+        let id = browser.identifier();
+        self.inner
+            .profiles
+            .lock()
+            .insert(id, ExtraInfo::from_dictionary(extra));
+    }
+
+    fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
+        let Some(browser) = browser else { return };
+        let id = browser.identifier();
+        self.inner.profiles.lock().remove(&id);
+    }
+
+    fn on_context_created(
+        &self,
+        browser: Option<&mut Browser>,
+        frame: Option<&mut Frame>,
+        context: Option<&mut V8Context>,
+    ) {
+        let (Some(browser), Some(frame), Some(ctx)) = (browser, frame, context) else {
+            return;
+        };
+        // Top-frame only. jmpNative + player shim must not pollute iframes.
+        if frame.is_main() != 1 {
+            return;
         }
 
-        fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
-            let Some(browser) = browser else { return };
+        let profile = {
             let id = browser.identifier();
-            self.inner.profiles.lock().remove(&id);
-        }
+            self.inner.profiles.lock().get(&id).cloned()
+        };
+        let Some(profile) = profile else { return };
 
-        fn on_context_created(
-            &self,
-            browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            context: Option<&mut V8Context>,
-        ) {
-            let (Some(browser), Some(frame), Some(ctx)) = (browser, frame, context) else {
-                return;
-            };
-            // Top-frame only. jmpNative + player shim must not pollute iframes.
-            if frame.is_main() != 1 {
-                return;
+        inject_jmp_native(browser, &profile, ctx);
+        PaintScheduler::on_context_created(profile.shared_textures_enabled(), frame);
+        run_user_scripts(&profile, frame);
+    }
+
+    fn on_process_message_received(
+        &self,
+        _browser: Option<&mut Browser>,
+        frame: Option<&mut Frame>,
+        _source_process: ProcessId,
+        message: Option<&mut ProcessMessage>,
+    ) -> ::std::os::raw::c_int {
+        let (Some(frame), Some(msg)) = (frame, message) else {
+            return 0;
+        };
+        let name = userfree_to_string(&msg.name());
+        let args = msg.argument_list();
+
+        match name.as_str() {
+            "savedServerUrl" => {
+                let Some(args) = args else { return 1 };
+                let url = userfree_to_string(&args.string(0));
+                call_js_global_string(frame, "_onSavedServerUrl", &[Arg::Str(&url)]);
+                1
             }
-
-            let profile = {
-                let id = browser.identifier();
-                self.inner.profiles.lock().get(&id).cloned()
-            };
-            let Some(profile) = profile else { return };
-
-            inject_jmp_native(browser, &profile, ctx);
-            PaintScheduler::on_context_created(profile.shared_textures_enabled(), frame);
-            run_user_scripts(&profile, frame);
-        }
-
-        fn on_process_message_received(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _source_process: ProcessId,
-            message: Option<&mut ProcessMessage>,
-        ) -> ::std::os::raw::c_int {
-            let (Some(frame), Some(msg)) = (frame, message) else { return 0 };
-            let name = userfree_to_string(&msg.name());
-            let args = msg.argument_list();
-
-            match name.as_str() {
-                "savedServerUrl" => {
-                    let Some(args) = args else { return 1 };
-                    let url = userfree_to_string(&args.string(0));
-                    call_js_global_string(frame, "_onSavedServerUrl", &[Arg::Str(&url)]);
-                    1
-                }
-                "serverConnectivityResult" => {
-                    let Some(args) = args else { return 1 };
-                    let url = userfree_to_string(&args.string(0));
-                    let ok = args.bool(1) != 0;
-                    let detail = userfree_to_string(&args.string(2));
-                    call_js_global_string(
-                        frame,
-                        "_onServerConnectivityResult",
-                        &[Arg::Str(&url), Arg::Bool(ok), Arg::Str(&detail)],
-                    );
-                    1
-                }
-                "getPopupOptions" => {
-                    let popup = collect_popup_options(frame);
-                    let Some(mut reply) = process_message_create(Some(&CefString::from("popupOptions")))
-                    else { return 1 };
-                    if let Some(reply_args) = reply.argument_list() {
-                        if let Some(mut list) = list_value_create() {
-                            for (i, opt) in popup.options.iter().enumerate() {
-                                list.set_string(i, Some(&CefString::from(opt.as_str())));
-                            }
-                            reply_args.set_list(0, Some(&mut list));
+            "serverConnectivityResult" => {
+                let Some(args) = args else { return 1 };
+                let url = userfree_to_string(&args.string(0));
+                let ok = args.bool(1) != 0;
+                let detail = userfree_to_string(&args.string(2));
+                call_js_global_string(
+                    frame,
+                    "_onServerConnectivityResult",
+                    &[Arg::Str(&url), Arg::Bool(ok), Arg::Str(&detail)],
+                );
+                1
+            }
+            "getPopupOptions" => {
+                let popup = collect_popup_options(frame);
+                let Some(mut reply) =
+                    process_message_create(Some(&CefString::from("popupOptions")))
+                else {
+                    return 1;
+                };
+                if let Some(reply_args) = reply.argument_list() {
+                    if let Some(mut list) = list_value_create() {
+                        for (i, opt) in popup.options.iter().enumerate() {
+                            list.set_string(i, Some(&CefString::from(opt.as_str())));
                         }
-                        reply_args.set_int(1, popup.selected);
-                        if let Some(mut sel_list) = list_value_create() {
-                            for (i, idx) in popup.selectable.iter().enumerate() {
-                                sel_list.set_int(i, *idx);
-                            }
-                            reply_args.set_list(2, Some(&mut sel_list));
-                        }
-                        if let Some((ax, ay)) = popup.anchor {
-                            reply_args.set_int(3, ax);
-                            reply_args.set_int(4, ay);
-                            reply_args.set_int(5, 1);
-                        } else {
-                            reply_args.set_int(5, 0);
-                        }
+                        reply_args.set_list(0, Some(&mut list));
                     }
-                    frame.send_process_message(
-                        ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
-                        Some(&mut reply),
-                    );
-                    1
+                    reply_args.set_int(1, popup.selected);
+                    if let Some(mut sel_list) = list_value_create() {
+                        for (i, idx) in popup.selectable.iter().enumerate() {
+                            sel_list.set_int(i, *idx);
+                        }
+                        reply_args.set_list(2, Some(&mut sel_list));
+                    }
+                    if let Some((ax, ay)) = popup.anchor {
+                        reply_args.set_int(3, ax);
+                        reply_args.set_int(4, ay);
+                        reply_args.set_int(5, 1);
+                    } else {
+                        reply_args.set_int(5, 0);
+                    }
                 }
-                _ => 0,
+                frame.send_process_message(
+                    ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
+                    Some(&mut reply),
+                );
+                1
             }
+            _ => 0,
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_render_process_handler_t {
+        self.cef.raw()
     }
 }
 
@@ -513,7 +584,9 @@ fn inject_jmp_native(browser: &mut Browser, profile: &ExtraInfo, context: &mut V
     for function in profile.functions() {
         let cef_name = CefString::from(function.name());
         let _ = browser_id;
-        let mut handler = NativeHandlerBuilder::new(crate::v8_handler::NativeHandler);
+        let mut handler = cef::V8Handler::new(NativeHandlerBuilder {
+            cef: CefObject::default(),
+        });
         let Some(mut fn_val) = v8_value_create_function(Some(&cef_name), Some(&mut handler)) else {
             continue;
         };

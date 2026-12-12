@@ -1,5 +1,5 @@
-use cef::rc::Rc;
-use cef::{ImplBrowserHost, ImplTask, KeyEvent, Task, WrapTask, sys, wrap_task};
+use crate::cef_object::CefObject;
+use cef::{ImplBrowserHost, KeyEvent, sys};
 use jfn_platform_abi::{MenuOpenError, WindowStateError};
 use std::sync::Arc;
 
@@ -177,7 +177,13 @@ impl Inner {
         let on_selected = MenuSelection::new(move |idx| {
             let authority = Arc::clone(&inner.session);
             authority.dispatch(|| {
-                let mut task = DispatchPopupTask::new(inner, idx, selected, selectable.clone());
+                let mut task = cef::Task::new(DispatchPopupTask {
+                    inner,
+                    index: idx,
+                    current: selected,
+                    selectable: selectable.clone(),
+                    cef: CefObject::default(),
+                });
                 if crate::ui_task::post_ui(&mut task).is_err() {
                     jfn_logging::log(
                         jfn_logging::Category::Cef,
@@ -319,20 +325,36 @@ impl Inner {
     }
 }
 
-wrap_task! {
-    struct DispatchPopupTask {
-        inner: Arc<Inner>,
-        index: i32,
-        current: i32,
-        selectable: Vec<i32>,
+#[derive(Clone)]
+struct DispatchPopupTask {
+    inner: Arc<Inner>,
+    index: i32,
+    current: i32,
+    selectable: Vec<i32>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for DispatchPopupTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            self.inner.session.dispatch(|| self.inner.dispatch_popup_selection(
-                self.index,
-                self.current,
-                &self.selectable,
-            ));
-        }
+}
+
+impl cef::rc::Rc for DispatchPopupTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for DispatchPopupTask {
+    fn execute(&self) {
+        self.inner.session.dispatch(|| {
+            self.inner
+                .dispatch_popup_selection(self.index, self.current, &self.selectable);
+        });
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }

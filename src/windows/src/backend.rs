@@ -4,7 +4,9 @@ use std::ffi::{OsStr, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 
 use cef::rc::Rc;
-use cef::{ImplTask, Task, ThreadId, WrapTask, post_task, wrap_task};
+use cef::rc::RcImpl;
+use cef::sys::{_cef_task_t, cef_base_ref_counted_t};
+use cef::{ImplTask, Task, ThreadId, WrapTask, post_task};
 use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::System::DataExchange::{
@@ -33,14 +35,48 @@ use crate::platform::{win_clamp_window_geometry, win_early_init};
 
 fn win_pump() {}
 
-wrap_task! {
-    struct ExecutionStateTask {
-        flags: EXECUTION_STATE,
+/// Applies an execution state on the CEF UI thread, which keeps it for the
+/// life of the thread.
+struct ExecutionStateTask {
+    flags: EXECUTION_STATE,
+    /// The CEF object this task lives inside; null until `wrap_rc`.
+    cef: *mut RcImpl<_cef_task_t, Self>,
+}
+
+impl WrapTask for ExecutionStateTask {
+    fn wrap_rc(&mut self, object: *mut RcImpl<_cef_task_t, Self>) {
+        self.cef = object;
     }
-    impl Task {
-        fn execute(&self) {
-            unsafe { SetThreadExecutionState(self.flags) };
+}
+
+impl Clone for ExecutionStateTask {
+    fn clone(&self) -> Self {
+        // SAFETY: the clone is a new owner of the CEF object, so it takes a
+        // reference that CEF's release of the clone gives back.
+        unsafe { self.as_base().add_ref() };
+        Self {
+            flags: self.flags,
+            cef: self.cef,
         }
+    }
+}
+
+impl Rc for ExecutionStateTask {
+    fn as_base(&self) -> &cef_base_ref_counted_t {
+        // SAFETY: `wrap_rc` set the pointer to the live `RcImpl` that owns
+        // this task, and `_cef_task_t` is a `#[repr(C)]` struct whose first
+        // field is its `cef_base_ref_counted_t`.
+        unsafe { &*(&raw const (*self.cef).cef_object).cast::<cef_base_ref_counted_t>() }
+    }
+}
+
+impl ImplTask for ExecutionStateTask {
+    fn execute(&self) {
+        unsafe { SetThreadExecutionState(self.flags) };
+    }
+
+    fn get_raw(&self) -> *mut _cef_task_t {
+        self.cef.cast()
     }
 }
 
@@ -73,7 +109,10 @@ fn win_set_idle_inhibit(level: c_int) {
         1 => flags |= ES_SYSTEM_REQUIRED,
         _ => {}
     }
-    let mut task = ExecutionStateTask::new(flags);
+    let mut task = Task::new(ExecutionStateTask {
+        flags,
+        cef: std::ptr::null_mut(),
+    });
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
