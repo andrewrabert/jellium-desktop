@@ -300,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "cef"
-version = "158.0.0+158.0.6"
+version = "158.1.0+158.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "641d21feb20ed187b127c2ec63a3448acc8c70e45368ffcc69b34a7b6c029f86"
+checksum = "a3b51d945d25a84637b352200f9f328059f8567f39911f650738b62958415ecb"
 dependencies = [
  "cef-dll-sys",
  "libloading 0.9.1",
@@ -312,9 +312,9 @@ dependencies = [
 
 [[package]]
 name = "cef-dll-sys"
-version = "158.0.0+158.0.6"
+version = "158.1.0+158.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06c4e45ae58fd251e0e9722b5f495f536adf77811ecb81ce5fabdb65ab68b43c"
+checksum = "e96183c69b273e0ac70c5db529f1933ff97d79cfffea71248859f0dab8f46662"
 dependencies = [
  "anyhow",
  "cc",
@@ -1377,7 +1377,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.17.2",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
