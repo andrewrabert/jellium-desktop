@@ -42,10 +42,7 @@ pub fn ensure(root: &Path) -> Result<PathBuf> {
 
 pub fn discover(external: Option<&PathBuf>) -> Result<Cef> {
     let version = version::cef_package_version()?;
-    let root = match external {
-        Some(dir) => dir.clone(),
-        None => paths::cef_cache_dir(),
-    };
+    let root = external.cloned().unwrap_or_else(paths::cef_cache_dir);
     let dir = ensure(&root)?;
     if !dir.exists() {
         bail!("CEF not found at {}", dir.display());

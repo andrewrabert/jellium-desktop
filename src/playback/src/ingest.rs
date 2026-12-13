@@ -194,16 +194,13 @@ fn digest_property<C: IngestCtx>(
             .map_or_default(|d| vec![IngestOut::Input(Input::Position((d * 1_000_000.0) as i64))]),
         DURATION => as_double(value)
             .map_or_default(|d| vec![IngestOut::Input(Input::Duration((d * 1_000_000.0) as i64))]),
-        FULLSCREEN => match as_flag(value) {
-            Some(f) => {
-                state.fullscreen.store(f, Ordering::Relaxed);
-                vec![IngestOut::Input(Input::Fullscreen {
-                    fullscreen: f,
-                    was_maximized: if f { state.window_maximized() } else { false },
-                })]
-            }
-            None => Vec::new(),
-        },
+        FULLSCREEN => as_flag(value).map_or_else(Vec::new, |f| {
+            state.fullscreen.store(f, Ordering::Relaxed);
+            vec![IngestOut::Input(Input::Fullscreen {
+                fullscreen: f,
+                was_maximized: if f { state.window_maximized() } else { false },
+            })]
+        }),
         SPEED => as_double(value).map_or_default(|d| vec![IngestOut::Input(Input::Speed(d))]),
         SEEKING => {
             as_flag(value).map_or_default(|f| vec![IngestOut::Input(Input::SeekingChanged(f))])
@@ -262,10 +259,13 @@ fn digest_osd_dims<C: IngestCtx>(
     let (w, h) = (i32::try_from(w)?, i32::try_from(h)?);
     let physical = PhysicalSize { w, h };
     let scale = ctx.scale()?;
-    let extent = match ctx.os_logical_size().filter(|l| l.w > 0 && l.h > 0) {
-        Some(logical) => extent_at(scale, logical),
-        None => extent_of(scale, physical),
-    };
+    let extent = ctx
+        .os_logical_size()
+        .filter(|l| l.w > 0 && l.h > 0)
+        .map_or_else(
+            || extent_of(scale, physical),
+            |logical| extent_at(scale, logical),
+        );
     let extent = extent?;
     state.set_window_extent(extent);
     Ok(vec![IngestOut::WindowExtentChanged])

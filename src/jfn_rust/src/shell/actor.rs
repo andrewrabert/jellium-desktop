@@ -1136,14 +1136,13 @@ async fn paint(
     match apply_visibility(surface, model).await {
         Visibility::Hidden => Painted::Hidden,
         Visibility::Shown => match painter.acquire() {
-            Acquired::Deferred(deferred) => {
-                if let Some(at) = deferred.retry_at() {
-                    Painted::Deferred(at)
-                } else {
+            Acquired::Deferred(deferred) => deferred.retry_at().map_or_else(
+                || {
                     redraw.request_frame();
                     Painted::Requested
-                }
-            }
+                },
+                Painted::Deferred,
+            ),
             Acquired::Frame(frame) => {
                 ui.draw(
                     painter.renderer(),

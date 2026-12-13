@@ -236,59 +236,60 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     let dmabuf_fd = (raw_dmabuf_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw_dmabuf_fd) });
     let stride = unsafe { (gbm.bo_get_stride)(bo) };
 
-    let result = if let Some(dmabuf_fd) = &dmabuf_fd {
-        let img_attrs: [egl::Int; 13] = [
-            khronos_egl::WIDTH,
-            64,
-            khronos_egl::HEIGHT,
-            64,
-            EGL_LINUX_DRM_FOURCC_EXT,
-            DrmFourcc::Argb8888 as egl::Int,
-            EGL_DMA_BUF_PLANE0_FD_EXT,
-            dmabuf_fd.as_raw_fd() as egl::Int,
-            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-            0,
-            EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            stride.cast_signed(),
-            khronos_egl::NONE,
-        ];
-        let image = unsafe {
-            create_image(
-                display.as_ptr(),
-                ptr::null_mut(),
-                EGL_LINUX_DMA_BUF_EXT,
-                ptr::null_mut(),
-                img_attrs.as_ptr(),
-            )
-        };
-        if image.is_null() {
-            tracing::warn!(
-                "dmabuf probe: eglCreateImageKHR failed ({:?})",
-                egl.get_error()
-            );
-            Ok(false)
-        } else {
-            let mut tex: c_uint = 0;
-            unsafe {
-                gen_tex(1, &raw mut tex);
-                bind_tex(GL_TEXTURE_2D, tex);
-                img_target(GL_TEXTURE_2D, image);
-                let err = get_err();
-                let ok = err == GL_NO_ERROR;
-                if !ok {
-                    tracing::warn!(
-                        "dmabuf probe: glEGLImageTargetTexture2DOES failed (0x{:x})",
-                        err
-                    );
+    let result = dmabuf_fd.as_ref().map_or_else(
+        || Err("gbm_bo_get_fd failed".to_string()),
+        |dmabuf_fd| {
+            let img_attrs: [egl::Int; 13] = [
+                khronos_egl::WIDTH,
+                64,
+                khronos_egl::HEIGHT,
+                64,
+                EGL_LINUX_DRM_FOURCC_EXT,
+                DrmFourcc::Argb8888 as egl::Int,
+                EGL_DMA_BUF_PLANE0_FD_EXT,
+                dmabuf_fd.as_raw_fd() as egl::Int,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+                0,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT,
+                stride.cast_signed(),
+                khronos_egl::NONE,
+            ];
+            let image = unsafe {
+                create_image(
+                    display.as_ptr(),
+                    ptr::null_mut(),
+                    EGL_LINUX_DMA_BUF_EXT,
+                    ptr::null_mut(),
+                    img_attrs.as_ptr(),
+                )
+            };
+            if image.is_null() {
+                tracing::warn!(
+                    "dmabuf probe: eglCreateImageKHR failed ({:?})",
+                    egl.get_error()
+                );
+                Ok(false)
+            } else {
+                let mut tex: c_uint = 0;
+                unsafe {
+                    gen_tex(1, &raw mut tex);
+                    bind_tex(GL_TEXTURE_2D, tex);
+                    img_target(GL_TEXTURE_2D, image);
+                    let err = get_err();
+                    let ok = err == GL_NO_ERROR;
+                    if !ok {
+                        tracing::warn!(
+                            "dmabuf probe: glEGLImageTargetTexture2DOES failed (0x{:x})",
+                            err
+                        );
+                    }
+                    del_tex(1, &raw const tex);
+                    destroy_image(display.as_ptr(), image);
+                    Ok(ok)
                 }
-                del_tex(1, &raw const tex);
-                destroy_image(display.as_ptr(), image);
-                Ok(ok)
             }
-        }
-    } else {
-        Err("gbm_bo_get_fd failed".to_string())
-    };
+        },
+    );
 
     drop(dmabuf_fd);
     unsafe {

@@ -65,17 +65,16 @@ pub fn step(
             }
             // In-bounds press on a separator/disabled row or the padding band is
             // ignored, not a dismiss.
-            match layout.row_at(x, y).and_then(|idx| items.get(idx)) {
-                Some(item) => vec![MenuEffect::Close(item.id)],
-                None => vec![],
-            }
+            layout
+                .row_at(x, y)
+                .and_then(|idx| items.get(idx))
+                .map_or_else(Vec::new, |item| vec![MenuEffect::Close(item.id)])
         }
         MenuEvent::Key(keysym) => match keysym {
             XK_ESCAPE | XK_TAB => vec![MenuEffect::Close(-1)],
-            XK_RETURN | XK_KP_ENTER | XK_SPACE => match selectable(items, s.active) {
-                Some(id) => vec![MenuEffect::Close(id)],
-                None => vec![],
-            },
+            XK_RETURN | XK_KP_ENTER | XK_SPACE => {
+                selectable(items, s.active).map_or_else(Vec::new, |id| vec![MenuEffect::Close(id)])
+            }
             XK_DOWN | XK_UP => {
                 let Some(layout) = layout else {
                     return vec![];

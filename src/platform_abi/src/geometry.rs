@@ -530,10 +530,10 @@ impl BootGeometry {
     #[must_use]
     pub fn mpv_geometry_string(&self) -> String {
         let (w, h) = (self.physical.w, self.physical.h);
-        match self.position() {
-            Some(p) => format!("{w}x{h}+{}+{}", p.x, p.y),
-            None => format!("{w}x{h}"),
-        }
+        self.position().map_or_else(
+            || format!("{w}x{h}"),
+            |p| format!("{w}x{h}+{}+{}", p.x, p.y),
+        )
     }
 
     #[must_use]
@@ -715,10 +715,7 @@ pub fn clamp_to_screen(
     {
         return Ok(clamp_to_bounds(g, Some(target.mpv), target.bounds));
     }
-    Ok(match primary()? {
-        Some(bounds) => clamp_to_bounds(g, None, bounds),
-        None => g.on_primary(),
-    })
+    Ok(primary()?.map_or_else(|| g.on_primary(), |bounds| clamp_to_bounds(g, None, bounds)))
 }
 
 fn clamp_to_bounds(
@@ -731,13 +728,13 @@ fn clamp_to_bounds(
     let w = g.w.min(vw);
     let h = g.h.min(vh);
     // Center an unset position; otherwise start from the requested one.
-    let mut position = match &g.placement {
-        Some(p) => p.position,
-        None => WindowPos {
+    let mut position = g.placement.as_ref().map_or_else(
+        || WindowPos {
             x: (vw - w) / 2,
             y: (vh - h) / 2,
         },
-    };
+        |p| p.position,
+    );
     if position.x + w > vw {
         position.x = vw - w;
     }

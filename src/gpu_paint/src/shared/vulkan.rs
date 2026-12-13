@@ -32,17 +32,17 @@ pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost>
     let limits = adapter.limits();
 
     let (want_import, extra_exts) = unsafe {
-        match adapter.as_hal::<vulkan::Api>() {
-            Some(hal) => {
+        adapter.as_hal::<vulkan::Api>().map_or_else(
+            || (false, Vec::new()),
+            |hal| {
                 let ash_instance = hal.shared_instance().raw_instance();
                 let phys = hal.raw_physical_device();
                 (
                     import_supported(ash_instance, phys),
                     extra_device_extensions(ash_instance, phys),
                 )
-            }
-            None => (false, Vec::new()),
-        }
+            },
+        )
     };
 
     let open_device = unsafe {
@@ -500,13 +500,8 @@ unsafe fn import_memory(
         .memory_type_index(mem_type_index)
         .push_next(&mut dedicated)
         .push_next(&mut import_info);
-    match unsafe { ash_device.allocate_memory(&alloc_info, None) } {
-        Ok(memory) => {
-            // fd consumed by Vulkan — relinquish without closing.
-            let _relinquished = import_fd.into_raw_fd();
-            Ok(memory)
-        }
-        // fd not consumed on failure — dropping the dup closes it.
-        Err(_) => Err(ImportFailed("vkAllocateMemory")),
-    }
+    let memory = unsafe { ash_device.allocate_memory(&alloc_info, None) }
+        .map_err(|_| ImportFailed("vkAllocateMemory"))?;
+    let _relinquished = import_fd.into_raw_fd();
+    Ok(memory)
 }

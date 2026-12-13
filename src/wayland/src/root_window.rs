@@ -378,13 +378,16 @@ mod presentation {
     ) -> Option<WindowSize> {
         let pick =
             |pending: Option<NonZeroI32>, cur: Option<i32>, floating: Option<i32>| -> Option<i32> {
-                if let Some(p) = pending {
-                    Some(p.get())
-                } else if mode.uses_floating_restore() {
-                    floating
-                } else {
-                    cur.or(floating)
-                }
+                pending.map_or_else(
+                    || {
+                        if mode.uses_floating_restore() {
+                            floating
+                        } else {
+                            cur.or(floating)
+                        }
+                    },
+                    |p| Some(p.get()),
+                )
             };
         let w = pick(
             pending.0,

@@ -225,10 +225,9 @@ impl WindowState {
 
     pub(crate) fn representable(&self, logical: WindowSize) -> Result<(), BuildError> {
         let scale = self.inner.read().scale;
-        match scale {
-            Some(scale) => WindowExtent::build(logical, scale, WindowMode::Floating, 0).map(|_| ()),
-            None => Ok(()),
-        }
+        scale.map_or(Ok(()), |scale| {
+            WindowExtent::build(logical, scale, WindowMode::Floating, 0).map(|_| ())
+        })
     }
 
     pub(crate) fn stated_scale(&self) -> Option<Scale120> {
@@ -243,12 +242,13 @@ impl WindowState {
             let st = self.inner.read();
             st.extent.map(|e| e.scale).or(st.scale)
         };
-        if let Some(scale) = stated {
-            scale.scale()
-        } else {
-            let mut st = self.inner.write();
-            crate::scale::unstated(&mut st.unstated).scale()
-        }
+        stated.map_or_else(
+            || {
+                let mut st = self.inner.write();
+                crate::scale::unstated(&mut st.unstated).scale()
+            },
+            super::scale::Scale120::scale,
+        )
     }
 
     /// Records [`crate::scale::unstated`] as the scale this backend states, for

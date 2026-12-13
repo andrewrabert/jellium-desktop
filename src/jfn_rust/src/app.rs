@@ -192,10 +192,9 @@ fn resolve_startup_options(cli: &cli::Cli) -> StartupOptions {
     let saved_audio_exclusive = jfn_config::audio_exclusive();
 
     // An unknown CLI value falls back to the mpv default.
-    let hwdec = match cli.hwdec.as_deref() {
-        Some(value) => value.parse::<jfn_config::Hwdec>().unwrap_or_default(),
-        None => saved_hwdec,
-    };
+    let hwdec = cli.hwdec.as_deref().map_or(saved_hwdec, |value| {
+        value.parse::<jfn_config::Hwdec>().unwrap_or_default()
+    });
     let mut audio_passthrough = saved_pass;
     let mut audio_exclusive = saved_audio_exclusive;
     let mut audio_channels = saved_chans;

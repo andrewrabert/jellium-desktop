@@ -15,27 +15,23 @@ pub(super) fn on_process_message_received(
     let args = msg.argument_list();
     if name.as_str() == "popupOptions" {
         if let Some(args) = args {
-            let opts = if let Some(list) = args.list(0) {
+            let opts = args.list(0).map_or_else(Vec::new, |list| {
                 let n = list.size();
                 let mut v = Vec::with_capacity(n);
                 for i in 0..n {
                     v.push(userfree_to_string(&list.string(i)));
                 }
                 v
-            } else {
-                Vec::new()
-            };
+            });
             let selected = args.int(1);
-            let selectable = if let Some(list) = args.list(2) {
+            let selectable = args.list(2).map_or_else(Vec::new, |list| {
                 let n = list.size();
                 let mut v = Vec::with_capacity(n);
                 for i in 0..n {
                     v.push(list.int(i));
                 }
                 v
-            } else {
-                Vec::new()
-            };
+            });
             let anchor = (args.int(5) != 0).then(|| (args.int(3), args.int(4)));
             inner.set_popup_options(opts, selected, selectable, anchor);
         }

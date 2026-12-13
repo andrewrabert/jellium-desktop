@@ -433,19 +433,16 @@ pub fn jfn_log_init(path: &str, filter: &str) {
     let (file_nb, file_guard) = if path_str.is_empty() {
         (None, None)
     } else {
-        match RotatingFile::open(PathBuf::from(&path_str), MAX_FILE_BYTES, MAX_BACKUPS) {
-            Ok(rf) => {
+        RotatingFile::open(PathBuf::from(&path_str), MAX_FILE_BYTES, MAX_BACKUPS).map_or(
+            (None, None),
+            |rf| {
                 let (nb, g) = NonBlockingBuilder::default().lossy(true).finish(rf);
                 (Some(nb), Some(g))
-            }
-            Err(_) => (None, None),
-        }
+            },
+        )
     };
 
-    let env_filter = match EnvFilter::try_new(&filter_str) {
-        Ok(f) => f,
-        Err(_) => EnvFilter::new("info"),
-    };
+    let env_filter = EnvFilter::try_new(&filter_str).unwrap_or_else(|_| EnvFilter::new("info"));
 
     let trace_mode = filter_is_trace(&env_filter);
 

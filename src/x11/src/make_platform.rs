@@ -212,10 +212,10 @@ impl Platform for X11Platform {
         &self,
         g: &WindowGeometry,
     ) -> Result<jfn_platform_abi::PlacedGeometry, jfn_platform_abi::geometry::ClampError> {
-        Ok(match crate::lifecycle::screen_bounds() {
-            Some(bounds) => jfn_platform_abi::geometry::clamp_size_to_bounds(g, bounds),
-            None => g.on_primary(),
-        })
+        Ok(crate::lifecycle::screen_bounds().map_or_else(
+            || g.on_primary(),
+            |bounds| jfn_platform_abi::geometry::clamp_size_to_bounds(g, bounds),
+        ))
     }
 
     // the geometry and input threads own their own loops
