@@ -12,7 +12,6 @@ An unofficial [Jellyfin](https://jellyfin.org) desktop client built on [CEF](htt
 
 ### macOS
 - [Apple Silicon](https://nightly.link/andrewrabert/jellium-desktop/workflows/build-macos/main/macos-arm64.zip)
-- [Intel](https://nightly.link/andrewrabert/jellium-desktop/workflows/build-macos/main/macos-x86_64.zip)
 
 After installing, remove quarantine: 
 ```

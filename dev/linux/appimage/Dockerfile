@@ -36,8 +36,7 @@ RUN dnf -y upgrade && \
 ARG LIBPLACEBO_VERSION=v7.387.0
 ARG MPV_VERSION=v0.42.0
 
-# libplacebo for mpv; same tag as the Flatpak manifest and
-# build-macos-legacy.yml. Installed to /usr/local so it coexists with
+# libplacebo for mpv; same tag as the Flatpak manifest. Installed to /usr/local so it coexists with
 # Fedora's libplacebo that ffmpeg links. PKG_CONFIG_PATH makes mpv's meson
 # pick it; container-build.sh bundles the resulting .so into the AppDir.
 RUN git clone --depth 1 --recursive --branch "${LIBPLACEBO_VERSION}" \
