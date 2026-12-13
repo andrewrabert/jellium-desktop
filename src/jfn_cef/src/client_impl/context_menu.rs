@@ -54,9 +54,9 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
         model: Option<&mut MenuModel>,
     ) {
         let Some(m) = model else { return };
-        m.remove(MenuId::PRINT.get_raw().cast_signed());
-        m.remove(MenuId::VIEW_SOURCE.get_raw().cast_signed());
-        let reload_id: c_int = MenuId::RELOAD.get_raw().cast_signed();
+        m.remove(sys::cef_menu_id_t::MENU_ID_PRINT as c_int);
+        m.remove(sys::cef_menu_id_t::MENU_ID_VIEW_SOURCE as c_int);
+        let reload_id = sys::cef_menu_id_t::MENU_ID_RELOAD as c_int;
         if m.index_of(reload_id) < 0 {
             m.add_item(reload_id, Some(&CefString::from("Reload")));
         }
