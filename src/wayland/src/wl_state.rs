@@ -362,17 +362,6 @@ impl Callbacks {
         Acked { resolved }
     }
 
-    pub(crate) fn note_done(&self, callback: &WlCallback) {
-        let id = callback.id();
-        let mut armed = self.armed.lock();
-        let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
-            return;
-        };
-        let (_, resolve) = armed.swap_remove(pos);
-        drop(armed);
-        let _ = resolve.send(());
-    }
-
     /// Releases every waiter, so no acknowledgement outlives the connection.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -407,7 +396,19 @@ impl Dispatch<WlCallback, ()> for DispatchState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wayland_client::protocol::wl_callback::Event::Done { .. } = event {
-            state.callbacks.note_done(callback);
+            let id = callback.id();
+            let mut armed = state.callbacks.armed.lock();
+            let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
+                drop(armed);
+                tracing::error!(
+                    target: "Main",
+                    "wayland: callback {id} fired with no waiter armed"
+                );
+                return;
+            };
+            let (_, resolve) = armed.swap_remove(pos);
+            drop(armed);
+            let _ = resolve.send(());
         }
     }
 }
