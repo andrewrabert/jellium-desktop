@@ -11,7 +11,7 @@ const MILLIHERTZ_PER_HERTZ: u64 = 1000;
 /// A positive `windowless_frame_rate`; absence (`Option::None`) leaves CEF at
 /// its own default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FrameRate(i32);
+pub struct FrameRate(i32);
 
 /// Integer round-half-up in hertz; the one rounding rule between the two.
 impl From<RefreshRate> for FrameRate {
@@ -22,7 +22,7 @@ impl From<RefreshRate> for FrameRate {
 }
 
 impl FrameRate {
-    pub(crate) fn get(self) -> i32 {
+    pub(crate) const fn get(self) -> i32 {
         self.0
     }
 

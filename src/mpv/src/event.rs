@@ -14,7 +14,7 @@ use std::ffi::CStr;
 /// can dispatch without string-comparing property names.
 pub type ObserveId = u64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndFileReason {
     Eof,
     Stop,
@@ -87,7 +87,7 @@ impl PropertyValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogMessage {
     pub prefix: String,
     pub level: LogLevel,
@@ -149,15 +149,15 @@ impl Event {
     #[must_use]
     pub unsafe fn from_raw(ev: *const sys::mpv_event) -> Self {
         if ev.is_null() {
-            return Event::None;
+            return Self::None;
         }
         let ev = unsafe { &*ev };
         match ev.event_id {
-            sys::mpv_event_id::MPV_EVENT_NONE => Event::None,
-            sys::mpv_event_id::MPV_EVENT_SHUTDOWN => Event::Shutdown,
+            sys::mpv_event_id::MPV_EVENT_NONE => Self::None,
+            sys::mpv_event_id::MPV_EVENT_SHUTDOWN => Self::Shutdown,
             sys::mpv_event_id::MPV_EVENT_LOG_MESSAGE => unsafe {
                 let m = &*(ev.data as *const sys::mpv_event_log_message);
-                Event::LogMessage(LogMessage {
+                Self::LogMessage(LogMessage {
                     prefix: cstr_to_string(m.prefix),
                     level: LogLevel::from_raw(m.log_level),
                     text: cstr_to_string(m.text),
@@ -170,27 +170,27 @@ impl Event {
                 } else {
                     cstr_to_string((*p).name)
                 };
-                Event::GetPropertyReply {
+                Self::GetPropertyReply {
                     reply: ev.reply_userdata,
                     error: ev.error,
                     value: PropertyValue::from_raw(p),
                     name,
                 }
             },
-            sys::mpv_event_id::MPV_EVENT_SET_PROPERTY_REPLY => Event::SetPropertyReply {
+            sys::mpv_event_id::MPV_EVENT_SET_PROPERTY_REPLY => Self::SetPropertyReply {
                 reply: ev.reply_userdata,
                 error: ev.error,
             },
-            sys::mpv_event_id::MPV_EVENT_COMMAND_REPLY => Event::CommandReply {
+            sys::mpv_event_id::MPV_EVENT_COMMAND_REPLY => Self::CommandReply {
                 reply: ev.reply_userdata,
                 error: ev.error,
             },
-            sys::mpv_event_id::MPV_EVENT_START_FILE => Event::StartFile,
+            sys::mpv_event_id::MPV_EVENT_START_FILE => Self::StartFile,
             sys::mpv_event_id::MPV_EVENT_END_FILE => unsafe {
                 let d = &*(ev.data as *const sys::mpv_event_end_file);
-                Event::EndFile(EndFileReason::from_raw(d.reason, d.error))
+                Self::EndFile(EndFileReason::from_raw(d.reason, d.error))
             },
-            sys::mpv_event_id::MPV_EVENT_FILE_LOADED => Event::FileLoaded,
+            sys::mpv_event_id::MPV_EVENT_FILE_LOADED => Self::FileLoaded,
             sys::mpv_event_id::MPV_EVENT_CLIENT_MESSAGE => unsafe {
                 let m = &*(ev.data as *const sys::mpv_event_client_message);
                 let len = usize::try_from(m.num_args).unwrap_or(0);
@@ -199,12 +199,12 @@ impl Event {
                     let p = *m.args.add(i);
                     args.push(cstr_to_string(p));
                 }
-                Event::ClientMessage(args)
+                Self::ClientMessage(args)
             },
-            sys::mpv_event_id::MPV_EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
-            sys::mpv_event_id::MPV_EVENT_AUDIO_RECONFIG => Event::AudioReconfig,
-            sys::mpv_event_id::MPV_EVENT_SEEK => Event::Seek,
-            sys::mpv_event_id::MPV_EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
+            sys::mpv_event_id::MPV_EVENT_VIDEO_RECONFIG => Self::VideoReconfig,
+            sys::mpv_event_id::MPV_EVENT_AUDIO_RECONFIG => Self::AudioReconfig,
+            sys::mpv_event_id::MPV_EVENT_SEEK => Self::Seek,
+            sys::mpv_event_id::MPV_EVENT_PLAYBACK_RESTART => Self::PlaybackRestart,
             sys::mpv_event_id::MPV_EVENT_PROPERTY_CHANGE => unsafe {
                 let p = ev.data as *const sys::mpv_event_property;
                 let name = if p.is_null() {
@@ -212,21 +212,21 @@ impl Event {
                 } else {
                     cstr_to_string((*p).name)
                 };
-                Event::PropertyChange {
+                Self::PropertyChange {
                     id: ev.reply_userdata,
                     name,
                     value: PropertyValue::from_raw(p),
                 }
             },
-            sys::mpv_event_id::MPV_EVENT_QUEUE_OVERFLOW => Event::QueueOverflow,
+            sys::mpv_event_id::MPV_EVENT_QUEUE_OVERFLOW => Self::QueueOverflow,
             sys::mpv_event_id::MPV_EVENT_HOOK => unsafe {
                 let h = &*(ev.data as *const sys::mpv_event_hook);
-                Event::Hook {
+                Self::Hook {
                     reply: h.id,
                     name: cstr_to_string(h.name),
                 }
             },
-            other => Event::Other(other.0 as u32),
+            other => Self::Other(other.0 as u32),
         }
     }
 }

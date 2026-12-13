@@ -20,7 +20,7 @@ const CURRENT_OS: TargetOs = TargetOs::Windows;
 const CURRENT_OS: TargetOs = TargetOs::Macos;
 
 #[must_use]
-pub fn hwdec_options() -> &'static [&'static str] {
+pub const fn hwdec_options() -> &'static [&'static str] {
     match CURRENT_OS {
         TargetOs::Linux => &["auto", "no", "vaapi", "nvdec", "vulkan"],
         TargetOs::Windows => &["auto", "no", "d3d11va", "nvdec", "vulkan"],
@@ -35,14 +35,14 @@ pub struct Hwdec(&'static str);
 impl Hwdec {
     /// The mpv `hwdec` option value.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         self.0
     }
 }
 
 impl Default for Hwdec {
     fn default() -> Self {
-        Hwdec(HWDEC_DEFAULT)
+        Self(HWDEC_DEFAULT)
     }
 }
 
@@ -75,7 +75,7 @@ impl std::str::FromStr for Hwdec {
         hwdec_options()
             .iter()
             .find(|option| **option == value)
-            .map(|option| Hwdec(option))
+            .map(|option| Self(option))
             .ok_or_else(|| UnknownHwdec {
                 value: value.to_owned(),
             })

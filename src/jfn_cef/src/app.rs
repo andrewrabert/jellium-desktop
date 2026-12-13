@@ -61,7 +61,7 @@ fn split_features(value: &str) -> impl Iterator<Item = String> + '_ {
 
 // A feature-list switch is last-occurrence-wins in Chromium, so it must be
 // appended exactly once with every contributor's features merged in.
-fn append_merged_features(cl: &mut CommandLine, name: &str, mut features: Vec<String>) {
+fn append_merged_features(cl: &CommandLine, name: &str, mut features: Vec<String>) {
     let key = CefString::from(name);
     if cl.has_switch(Some(&key)) == 1 {
         let existing = userfree_to_string(&cl.switch_value(Some(&key)));
@@ -573,7 +573,7 @@ fn collect_popup_options(frame: &Frame) -> PopupOptions {
     out
 }
 
-fn inject_jmp_native(browser: &mut Browser, profile: &ExtraInfo, context: &mut V8Context) {
+fn inject_jmp_native(browser: &Browser, profile: &ExtraInfo, context: &V8Context) {
     let Some(global) = context.global() else {
         return;
     };

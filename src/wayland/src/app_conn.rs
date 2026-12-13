@@ -10,12 +10,12 @@ use wayland_backend::client::Backend;
 /// from the root thread. Callers take the raw pointer only at the FFI boundary
 /// via [`AppDisplay::as_ptr`], keeping the ownership contract in the type.
 #[derive(Clone, Copy)]
-pub(crate) struct AppDisplay(NonNull<c_void>);
+pub struct AppDisplay(NonNull<c_void>);
 unsafe impl Send for AppDisplay {}
 unsafe impl Sync for AppDisplay {}
 
 impl AppDisplay {
-    pub(crate) fn as_ptr(self) -> *mut c_void {
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -35,19 +35,19 @@ enum DisplayState {
     Failed,
 }
 
-pub(crate) struct AppConn {
+pub struct AppConn {
     display: Mutex<DisplayState>,
 }
 
 impl AppConn {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             display: Mutex::new(DisplayState::Unattempted),
         }
     }
 }
 
-pub(crate) fn app_display(rt: &crate::runtime::WlRuntime) -> Option<AppDisplay> {
+pub fn app_display(rt: &crate::runtime::WlRuntime) -> Option<AppDisplay> {
     let mut state = rt.app_conn().display.lock();
     match &*state {
         DisplayState::Connected { display, .. } => return Some(*display),

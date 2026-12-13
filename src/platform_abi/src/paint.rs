@@ -35,7 +35,7 @@ struct Held<F> {
 
 impl<F> Default for FrameRetry<F> {
     fn default() -> Self {
-        FrameRetry { held: None }
+        Self { held: None }
     }
 }
 
@@ -95,7 +95,7 @@ impl<'a> PaintFrame<'a> {
     pub fn accelerated(
         source: Arc<dyn FrameSource>,
         texture: jfn_gpu_paint::SharedTexture,
-    ) -> PaintFrame<'a> {
+    ) -> Self {
         PaintFrame {
             source,
             content: Content::Accelerated(texture),
@@ -107,7 +107,7 @@ impl<'a> PaintFrame<'a> {
         size: PhysicalSize,
         pixels: &'a [u8],
         dirty: &'a [JfnRect],
-    ) -> PaintFrame<'a> {
+    ) -> Self {
         PaintFrame {
             source,
             content: Content::Software {
@@ -119,7 +119,7 @@ impl<'a> PaintFrame<'a> {
     }
 
     #[must_use]
-    pub fn content(&self) -> &Content<'a> {
+    pub const fn content(&self) -> &Content<'a> {
         &self.content
     }
 

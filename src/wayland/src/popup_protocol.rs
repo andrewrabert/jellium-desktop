@@ -17,12 +17,12 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::{
     Anchor, ConstraintAdjustment, Gravity,
 };
 
-pub(crate) struct PopupParent {
+pub struct PopupParent {
     pub(crate) surface: wayland_client::protocol::wl_surface::WlSurface,
     pub(crate) xdg_surface: wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
 }
 
-pub(crate) struct Popups {
+pub struct Popups {
     xdg_shell: XdgShell,
     viewporter: WpViewporter,
     pool: Option<SlotPool>,
@@ -30,7 +30,7 @@ pub(crate) struct Popups {
     latest_generation: u64,
 }
 impl Popups {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         xdg_shell: XdgShell,
         viewporter: WpViewporter,
         pool: Option<SlotPool>,
@@ -45,7 +45,7 @@ impl Popups {
     }
 }
 
-pub(crate) enum PopupCommand {
+pub enum PopupCommand {
     Create {
         generation: Generation,
         place: MenuPlacement,
@@ -111,7 +111,7 @@ impl PopupMapping {
         Some(self.live()?.generation)
     }
 
-    fn live(&self) -> Option<&LivePopup> {
+    const fn live(&self) -> Option<&LivePopup> {
         match self {
             Self::None => None,
             Self::Created { live } | Self::Mapped { live, .. } => Some(live),

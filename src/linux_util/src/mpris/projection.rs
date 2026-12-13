@@ -47,7 +47,7 @@ pub struct MprisDerived {
     pub rate: f64,
 }
 
-fn status_for(phase: PlaybackPhase) -> MprisStatus {
+const fn status_for(phase: PlaybackPhase) -> MprisStatus {
     // MPRIS only recognizes Playing/Paused/Stopped. Pre-roll (Starting)
     // reflects user intent: the user pressed play, so PlaybackStatus reads
     // Playing. The fact that frames aren't actually rolling yet is signalled

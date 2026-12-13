@@ -12,9 +12,9 @@ use crate::shared::{ImportFailed, Imported, Opened};
 use crate::{DmabufFormat, SharedTexture};
 
 /// A DRM render node, as `(major, minor)`.
-pub(crate) type RenderNode = (i64, i64);
+pub type RenderNode = (i64, i64);
 
-pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
+pub fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
     unsafe { adapter.as_hal::<vulkan::Api>() }
         .and_then(|hal| {
             drm_render_node(
@@ -28,7 +28,7 @@ pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool
 /// Open the device with the dmabuf extensions wgpu-hal does not enable itself,
 /// injected through the device-create callback. The hal open is synchronous,
 /// so nothing here waits; it is `async` because the other backends' opens are.
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let limits = adapter.limits();
 
     let (want_import, extra_exts) = unsafe {
@@ -89,10 +89,10 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, Surfa
 }
 
 /// Stateless: a dmabuf import is per-frame and owns nothing across frames.
-pub(crate) struct Importer;
+pub struct Importer;
 
 impl Importer {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self
     }
 }
@@ -129,7 +129,7 @@ const REQUIRED_EXTENSIONS: [&CStr; 4] = [
     ext::queue_family_foreign::NAME,
 ];
 
-fn ext_name(props: &vk::ExtensionProperties) -> &CStr {
+const fn ext_name(props: &vk::ExtensionProperties) -> &CStr {
     // SAFETY: the array is a NUL-terminated C string filled by the driver.
     unsafe { CStr::from_ptr(props.extension_name.as_ptr()) }
 }
@@ -185,14 +185,14 @@ fn required_extensions_enabled(device: &wgpu::Device) -> bool {
     })
 }
 
-fn vk_format(format: DmabufFormat) -> vk::Format {
+const fn vk_format(format: DmabufFormat) -> vk::Format {
     match format {
         DmabufFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
         DmabufFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
     }
 }
 
-fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
+const fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
     match format {
         DmabufFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
         DmabufFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
@@ -309,11 +309,7 @@ unsafe fn import(
 /// samples an image it does not own and faults (device lost). Must use the
 /// raw HAL encoding API only: wgpu forbids mixing raw and normal wgpu
 /// commands in the same `CommandEncoder`.
-pub(crate) fn acquire_barrier(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    image: u64,
-) {
+pub fn acquire_barrier(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, image: u64) {
     let cmd = unsafe { encoder.as_hal_mut::<vulkan::Api, _, _>(|e| e.map(|e| e.raw_handle())) };
     let Some(cmd) = cmd else { return };
     let Some(hal_device) = (unsafe { device.as_hal::<vulkan::Api>() }) else {

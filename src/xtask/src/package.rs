@@ -64,7 +64,7 @@ fn write_archive(prefix: &Path, out: &Path) -> Result<()> {
     }
 }
 
-fn current_arch() -> &'static str {
+const fn current_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         if cfg!(target_os = "windows") {
             "arm64"

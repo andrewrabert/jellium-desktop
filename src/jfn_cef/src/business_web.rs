@@ -107,7 +107,7 @@ fn parse_metadata_json(json: &str) -> MediaMetadata {
     out
 }
 
-fn media_type_to_pb(t: u8) -> PbMediaType {
+const fn media_type_to_pb(t: u8) -> PbMediaType {
     match t {
         MT_AUDIO => PbMediaType::Audio,
         MT_VIDEO => PbMediaType::Video,

@@ -45,7 +45,7 @@ pub struct ShellKey {
 
 impl KeyReport {
     #[must_use]
-    pub fn shell_key(&self) -> ShellKey {
+    pub const fn shell_key(&self) -> ShellKey {
         ShellKey {
             pressed: self.pressed,
             modifiers: self.modifiers,

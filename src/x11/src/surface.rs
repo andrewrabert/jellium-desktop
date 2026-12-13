@@ -1,4 +1,6 @@
-//! CEF-facing per-surface ops. Every structure change is expressed as desired
+//! CEF-facing per-surface ops.
+//!
+//! Every structure change is expressed as desired
 //! state plus a [`GeometryCommand`] enqueued to the geometry thread (the sole
 //! structure writer); pixel presents route to the surface's [`OverlayActor`].
 //!
@@ -17,7 +19,9 @@ pub use jfn_platform_abi::JfnRect;
 use jfn_playback::shutdown::jfn_shutting_down;
 
 /// Reserve a surface id and its content actor, then ask the geometry thread to
-/// create the window at `initial`. Returns synchronously; the window lands
+/// create the window at `initial`.
+///
+/// Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
 pub fn alloc_surface(
     initial: Visibility,
@@ -36,7 +40,9 @@ pub fn alloc_surface(
 }
 
 /// Stop the content actor, invalidate the id, then ask the geometry thread to
-/// destroy the window. Order: (1) remove from the registry (invalidates the
+/// destroy the window.
+///
+/// Order: (1) remove from the registry (invalidates the
 /// public id), (2) stop+join the actor (frees content resources), (3) enqueue
 /// structure teardown on the geometry owner.
 ///
@@ -52,10 +58,12 @@ pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> 
     joined
 }
 
-/// Hand `frame` to this surface's content actor, or give it back when the
-/// surface has no commit stream for it: it is gone, externally presented, the
-/// process is shutting down, an accelerated frame is at a size the resize gate
-/// rejects, or a software frame's pixels do not cover its size.
+/// Hand `frame` to this surface's content actor.
+///
+/// The frame is given back when the surface has no commit stream for it: it
+/// is gone, externally presented, the process is shutting down, an
+/// accelerated frame is at a size the resize gate rejects, or a software
+/// frame's pixels do not cover its size.
 ///
 /// # Errors
 ///

@@ -1,5 +1,7 @@
 //! Test whether the GPU stack can import a GBM-allocated dmabuf as an EGL
-//! image and bind it to a GL texture. Run once during Wayland init to decide
+//! image and bind it to a GL texture.
+//!
+//! Run once during Wayland init to decide
 //! whether CEF's shared-texture path will work; if not, we fall back to
 //! software CEF rendering.
 //!
@@ -54,7 +56,9 @@ type FnEglCreateImageKhr = unsafe extern "C" fn(
 type FnEglDestroyImageKhr = unsafe extern "C" fn(egl::EGLDisplay, *mut c_void) -> c_uint;
 
 /// Returns true if a GBM-allocated ARGB8888 dmabuf can be imported as an EGL
-/// image and bound to a GL texture on the EGL display CEF will use. The
+/// image and bound to a GL texture on the EGL display CEF will use.
+///
+/// The
 /// `ozone_platform` selects which display type to test (`"wayland"` uses the
 /// passed `wayland_egl_dpy`; anything else opens an `XWayland` display).
 ///

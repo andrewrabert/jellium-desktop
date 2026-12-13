@@ -14,12 +14,12 @@ struct PaletteState {
     current_path: Option<CString>,
 }
 
-pub(crate) struct Palette {
+pub struct Palette {
     state: Mutex<Option<PaletteState>>,
 }
 
 impl Palette {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             state: Mutex::new(None),
         }
@@ -30,9 +30,10 @@ fn write_color_scheme(r: u8, g: u8, b: u8, path: &std::path::Path) -> std::io::R
     let bg = format!("{r},{g},{b}");
 
     // BT.709 luminance — choose readable foreground.
-    let lum = 0.2126 * (f64::from(r) / 255.0)
-        + 0.7152 * (f64::from(g) / 255.0)
-        + 0.0722 * (f64::from(b) / 255.0);
+    let lum = 0.0722f64.mul_add(
+        f64::from(b) / 255.0,
+        0.7152f64.mul_add(f64::from(g) / 255.0, 0.2126 * (f64::from(r) / 255.0)),
+    );
     let active_fg = if lum < 0.5 { "252,252,252" } else { "35,38,41" };
     let inactive_fg = if lum < 0.5 { "126,126,126" } else { "35,38,41" };
 
@@ -60,7 +61,7 @@ fn make_colors_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(crate) fn init(rt: &crate::runtime::WlRuntime) -> bool {
+pub fn init(rt: &crate::runtime::WlRuntime) -> bool {
     if rt.palette().state.lock().is_some() {
         return true;
     }
@@ -74,7 +75,7 @@ pub(crate) fn init(rt: &crate::runtime::WlRuntime) -> bool {
     true
 }
 
-pub(crate) fn set_color(
+pub fn set_color(
     rt: &'static crate::runtime::WlRuntime,
     r: u8,
     g: u8,
@@ -113,7 +114,7 @@ pub(crate) fn set_color(
     state.current_path = Some(new_path_c);
 }
 
-pub(crate) fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
+pub fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
     let mut guard = rt.palette().state.lock();
     let Some(state) = guard.as_mut() else { return };
     if let Some(old) = state.current_path.take() {

@@ -43,7 +43,7 @@ impl Painter {
         target: WindowTarget,
         extent: WindowExtent,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Painter, SurfaceLost> {
+    ) -> Result<Self, SurfaceLost> {
         let swapchain = gpu.new_swapchain(target, frame_size(extent))?;
         let engine = Engine::new(
             gpu.adapter(),
@@ -61,7 +61,7 @@ impl Painter {
             },
         );
         hint_scale(&mut renderer, extent);
-        Ok(Painter {
+        Ok(Self {
             swapchain,
             renderer,
             viewport: viewport(extent),
@@ -74,11 +74,11 @@ impl Painter {
         hint_scale(&mut self.renderer, extent);
     }
 
-    pub fn renderer(&mut self) -> &mut Renderer {
+    pub const fn renderer(&mut self) -> &mut Renderer {
         &mut self.renderer
     }
 
-    pub fn viewport(&self) -> &Viewport {
+    pub const fn viewport(&self) -> &Viewport {
         &self.viewport
     }
 
@@ -105,7 +105,7 @@ impl Painter {
 
 /// The swapchain size an extent names.
 #[must_use]
-pub fn frame_size(extent: WindowExtent) -> FrameSize {
+pub const fn frame_size(extent: WindowExtent) -> FrameSize {
     let physical = extent.physical();
     FrameSize {
         w: physical.w,

@@ -96,10 +96,13 @@ pub enum Reader {
 /// the process open.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// When the next redraw is due, folded from every source: iced's
-/// `RedrawRequest`, the connection deadline, the spinner's own animation
-/// while the connect screen is working, and a model that changed during the
-/// pass. The caret's blink is not among
+/// When the next redraw is due, folded from every source.
+///
+/// Those sources are iced's `RedrawRequest`, the connection deadline, the
+/// spinner's own animation while the connect screen is working, and a model
+/// that changed during the pass.
+///
+/// The caret's blink is not among
 /// them — a focused editor asks for its own next frame through the
 /// `RedrawRequest` this already folds, and an unfocused one asks for nothing.
 ///
@@ -110,20 +113,20 @@ pub struct Deadline(Option<Instant>);
 
 impl Deadline {
     #[must_use]
-    pub fn none() -> Deadline {
-        Deadline(None)
+    pub const fn none() -> Self {
+        Self(None)
     }
 
     #[must_use]
-    pub fn at(when: Instant) -> Deadline {
-        Deadline(Some(when))
+    pub const fn at(when: Instant) -> Self {
+        Self(Some(when))
     }
 
     #[must_use]
-    pub fn merge(self, other: Deadline) -> Deadline {
+    pub fn merge(self, other: Self) -> Self {
         match (self.0, other.0) {
-            (Some(a), Some(b)) => Deadline(Some(a.min(b))),
-            (a, b) => Deadline(a.or(b)),
+            (Some(a), Some(b)) => Self(Some(a.min(b))),
+            (a, b) => Self(a.or(b)),
         }
     }
 
@@ -154,9 +157,9 @@ impl Default for Channel {
 
 impl Channel {
     #[must_use]
-    pub fn new() -> Channel {
+    pub fn new() -> Self {
         let (tx, rx) = unbounded_channel();
-        Channel {
+        Self {
             tx,
             rx: parking_lot::Mutex::new(Some(rx)),
         }
@@ -220,7 +223,7 @@ impl Actor {
         actions: crate::shell::ApplicationActions,
         platform: jfn_platform_abi::PlatformLease,
         on_ready: oneshot::Sender<Result<(), LoopStartError>>,
-    ) -> Result<Actor, crate::shell::StartError> {
+    ) -> Result<Self, crate::shell::StartError> {
         let mut rx = channel
             .take_receiver()
             .ok_or(crate::shell::StartError::ReceiverUnavailable)?;
@@ -241,7 +244,7 @@ impl Actor {
                     surface, &gpu, &mut rx, &wake_tx, metadata, actions, on_ready,
                 ));
             })?;
-        Ok(Actor { tx, thread, exited })
+        Ok(Self { tx, thread, exited })
     }
 
     pub fn post(&self, work: Work) {
@@ -265,7 +268,7 @@ pub enum JoinOutcome {
 }
 impl JoinOutcome {
     #[must_use]
-    pub fn terminated(self) -> bool {
+    pub const fn terminated(self) -> bool {
         matches!(self, Self::Terminated | Self::Panicked)
     }
 }
@@ -350,7 +353,7 @@ pub struct Model {
 }
 
 impl Model {
-    fn titlebar_shown(&self) -> bool {
+    const fn titlebar_shown(&self) -> bool {
         state::titlebar_shown(self.web_top, self.inputs)
     }
 
@@ -396,7 +399,7 @@ impl Model {
     }
 
     /// What this model asks the overlay surface to be.
-    fn visibility(&self) -> Visibility {
+    const fn visibility(&self) -> Visibility {
         Visibility::shown(state::overlay_visible(
             self.stack.occupied(),
             self.titlebar_shown(),
@@ -602,7 +605,7 @@ async fn run(
     state.run(rx).await;
 }
 
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TargetWaitError {
     #[error("platform unavailable")]
     NoPlatform,
@@ -637,7 +640,7 @@ impl Loop {
         target: jfn_gpu_paint::WindowTarget,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
-    ) -> Result<Loop, LoopStartError> {
+    ) -> Result<Self, LoopStartError> {
         let (extent, web_top, basis) = initial_window()?;
         let wake = {
             let tx = wake_tx.clone();
@@ -667,7 +670,7 @@ impl Loop {
         });
         publish(&model);
         apply_visibility(surface, &model).await;
-        Ok(Loop {
+        Ok(Self {
             actions,
             surface,
             wake_tx: wake_tx.clone(),
@@ -965,14 +968,15 @@ fn resolve_deferred(
     for request in deferred.drain(..) {
         match request {
             Deferred::ContextMenu(p) => {
-                menu_anchor = menu_anchor.or(raise_menu(
+                let raised = raise_menu(
                     &fields,
                     p,
                     model.basis,
                     queued,
                     model.stack.identity() == Some(Identity::SettingsOverlay),
                     actions,
-                ));
+                );
+                menu_anchor = menu_anchor.or(raised);
             }
             Deferred::EditMenuAtCaret => {
                 menu_anchor = menu_anchor.or_else(|| fields.focused().map(caret_anchor));
@@ -1438,7 +1442,7 @@ fn initial_window() -> Result<(WindowExtent, std::ffi::c_int, WindowBasis), Loop
     }
 }
 
-pub(crate) fn point(p: WindowPoint) -> Point {
+pub(crate) const fn point(p: WindowPoint) -> Point {
     Point::new(p.x() as f32, p.y() as f32)
 }
 

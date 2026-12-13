@@ -11,7 +11,7 @@ use jfn_platform_abi::{ExtentError, LogicalSize, PhysicalSize, Scale, WindowExte
 use crate::window_state::WindowSize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Scale120(NonZeroU32);
+pub struct Scale120(NonZeroU32);
 
 impl Scale120 {
     /// `wp_fractional_scale` reports scale in 120ths (120 = 1.0).
@@ -48,11 +48,11 @@ const BASE_NONZERO: NonZeroU64 = match NonZeroU64::new(Scale120::BASE as u64) {
 ///
 /// Owned by the state whose absent scale it resolves, so `jfn-wayland` keeps
 /// no module-level static and nothing reaches the flag ambiently.
-pub(crate) struct UnstatedLog(bool);
+pub struct UnstatedLog(bool);
 
 impl UnstatedLog {
-    pub(crate) fn new() -> UnstatedLog {
-        UnstatedLog(false)
+    pub(crate) const fn new() -> Self {
+        Self(false)
     }
 }
 
@@ -69,7 +69,7 @@ const REPORTED: Scale120 = match NonZeroU32::new(Scale120::BASE) {
 /// the surface exists, through the output probe. Logged the first time `log`
 /// records the decision, whether the caller is a read that arrived before
 /// either source spoke or the bring-up that found neither ever will.
-pub(crate) fn unstated(log: &mut UnstatedLog) -> Scale120 {
+pub fn unstated(log: &mut UnstatedLog) -> Scale120 {
     if !std::mem::replace(&mut log.0, true) {
         tracing::info!(
             target: "Main",
@@ -79,7 +79,7 @@ pub(crate) fn unstated(log: &mut UnstatedLog) -> Scale120 {
     REPORTED
 }
 
-pub(crate) fn extent(
+pub fn extent(
     logical: WindowSize,
     physical: WindowSize,
     scale: Scale,

@@ -121,7 +121,7 @@ pub mod cursor {
             }
 
             impl CursorShape {
-                pub fn from_cef(raw: i32) -> Option<Self> {
+                pub const fn from_cef(raw: i32) -> Option<Self> {
                     $(if raw == ct::$ct as i32 { return Some(Self::$variant); })*
                     None
                 }
@@ -184,6 +184,7 @@ pub mod cursor {
 
 /// Canonical `cef_event_flags_t` modifier bits — the single source of truth
 /// for the CEF `EVENTFLAG_*` masks that flow through key/mouse dispatch.
+///
 /// Derived from the generated CEF bindings (a newtype with associated
 /// constants) so backends import these instead of hand-copying bit shifts
 /// that can silently drift. Typed `u32` to match the dispatch ABI.
@@ -216,9 +217,9 @@ pub enum DisplayBackend {
 impl DisplayBackend {
     /// The modifier that means "application action" in keyboard shortcuts.
     #[must_use]
-    pub fn action_modifier_flag(self) -> u32 {
+    pub const fn action_modifier_flag(self) -> u32 {
         match self {
-            DisplayBackend::MacOS => event_flags::EVENTFLAG_COMMAND_DOWN,
+            Self::MacOS => event_flags::EVENTFLAG_COMMAND_DOWN,
             _ => event_flags::EVENTFLAG_CONTROL_DOWN,
         }
     }
@@ -227,8 +228,8 @@ impl DisplayBackend {
     /// Chromium to parse. When false the caller hands CEF a clean
     /// `[argv[0]]` and pushes switches explicitly instead.
     #[must_use]
-    pub fn cef_full_browser_argv(self) -> bool {
-        matches!(self, DisplayBackend::Windows)
+    pub const fn cef_full_browser_argv(self) -> bool {
+        matches!(self, Self::Windows)
     }
 }
 
@@ -255,20 +256,20 @@ impl WindowDecorations {
     /// Wire/persistence contract: settings.json, the JS↔Rust IPC, and the web
     /// settings UI all speak these literals.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            WindowDecorations::Csd => "csd",
-            WindowDecorations::Server => "server",
-            WindowDecorations::ServerThemed => "serverThemed",
+            Self::Csd => "csd",
+            Self::Server => "server",
+            Self::ServerThemed => "serverThemed",
         }
     }
 
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "csd" => Some(WindowDecorations::Csd),
-            "server" => Some(WindowDecorations::Server),
-            "serverThemed" => Some(WindowDecorations::ServerThemed),
+            "csd" => Some(Self::Csd),
+            "server" => Some(Self::Server),
+            "serverThemed" => Some(Self::ServerThemed),
             _ => None,
         }
     }
@@ -283,7 +284,9 @@ impl serde::Serialize for WindowDecorations {
 
 /// The decoration mode in effect right now — the app-level projection of
 /// whatever authority the platform has (on Wayland, the compositor's
-/// xdg-decoration verdict). Two-valued and total: protocol lifecycle states
+/// xdg-decoration verdict).
+///
+/// Two-valued and total: protocol lifecycle states
 /// (no such protocol, verdict pending) never cross this boundary.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum EffectiveDecorations {
@@ -293,7 +296,9 @@ pub enum EffectiveDecorations {
     ServerSide,
 }
 
-/// The set of decoration modes a backend can actually honor. CSD is a member
+/// The set of decoration modes a backend can actually honor.
+///
+/// CSD is a member
 /// of every set — the app can always draw its own titlebar — so only the
 /// server-side modes vary, and resolution against a set is total: anything
 /// the set lacks falls back to CSD, which [`Self::contains`] always accepts.
@@ -305,7 +310,7 @@ pub struct DecorationOptions {
 
 impl DecorationOptions {
     #[must_use]
-    pub fn csd_only() -> Self {
+    pub const fn csd_only() -> Self {
         Self {
             server: false,
             server_themed: false,
@@ -313,7 +318,7 @@ impl DecorationOptions {
     }
 
     #[must_use]
-    pub fn with_server(themed: bool) -> Self {
+    pub const fn with_server(themed: bool) -> Self {
         Self {
             server: true,
             server_themed: themed,
@@ -321,12 +326,12 @@ impl DecorationOptions {
     }
 
     #[must_use]
-    pub fn all() -> Self {
+    pub const fn all() -> Self {
         Self::with_server(true)
     }
 
     #[must_use]
-    pub fn contains(self, mode: WindowDecorations) -> bool {
+    pub const fn contains(self, mode: WindowDecorations) -> bool {
         match mode {
             WindowDecorations::Csd => true,
             WindowDecorations::Server => self.server,
@@ -337,7 +342,7 @@ impl DecorationOptions {
     /// Whether there is anything to choose — a CSD-only set leaves the user
     /// no decision, so the settings entry is hidden.
     #[must_use]
-    pub fn has_choice(self) -> bool {
+    pub const fn has_choice(self) -> bool {
         self.server
     }
 
@@ -384,26 +389,26 @@ impl SurfaceHandle {
     pub const NONE: Self = Self(std::ptr::null_mut());
 
     #[must_use]
-    pub fn is_none(self) -> bool {
+    pub const fn is_none(self) -> bool {
         self.0.is_null()
     }
 
     /// Bridge for pointer-backed backends: wrap a backend surface pointer.
     #[must_use]
-    pub fn from_ptr(p: *mut c_void) -> Self {
+    pub const fn from_ptr(p: *mut c_void) -> Self {
         Self(p)
     }
 
     /// Bridge for pointer-backed backends: recover the backend surface pointer.
     #[must_use]
-    pub fn as_ptr(self) -> *mut c_void {
+    pub const fn as_ptr(self) -> *mut c_void {
         self.0
     }
 
     /// Bridge for id-backed backends (X11): pack a generational id. The value
     /// is never dereferenced.
     #[must_use]
-    pub fn from_id(id: u64) -> Self {
+    pub const fn from_id(id: u64) -> Self {
         Self(id as *mut c_void)
     }
 
@@ -942,6 +947,7 @@ impl std::fmt::Display for PlatformBusy {
 impl std::error::Error for PlatformBusy {}
 
 /// Thread-confined process owner. Call cleanup after releasing dependent leases.
+///
 /// macOS construction checks the main thread; elsewhere the application chooses
 /// its initialization thread and the non-Send owner keeps teardown on that thread.
 /// Dropping without cleanup deliberately retains native state; the application
@@ -952,6 +958,7 @@ pub struct PlatformRuntime {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 /// Owns early backend setup, including a host window created before mpv.
+///
 /// Initialization failure returns this owner so the caller can terminate mpv
 /// between backend cleanup and post-window cleanup. No dependency lease exists
 /// until initialization succeeds.
@@ -1321,7 +1328,7 @@ impl PostWindowCleanup {
             .post_window_cleanup(&LifecycleAccess { _private: () })
     }
     /// Retain the native host until process exit when termination is uncertain.
-    pub fn abandon(self) {}
+    pub const fn abandon(self) {}
 }
 
 #[cfg(test)]

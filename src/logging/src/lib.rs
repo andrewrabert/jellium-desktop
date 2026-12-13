@@ -38,13 +38,13 @@ pub enum Level {
 }
 
 impl Level {
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
-            Level::Trace => "TRACE",
-            Level::Debug => "DEBUG",
-            Level::Info => "INFO",
-            Level::Warn => "WARN",
-            Level::Error => "ERROR",
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
@@ -139,7 +139,7 @@ mod imp {
     // Holds a dup of the original stderr taken before StderrCapture's
     // dup2 redirect; writing via io::stderr() here would feed each log
     // line back into the capture pipe.
-    pub(super) struct StderrWriter {
+    pub struct StderrWriter {
         fd: Option<OwnedFd>,
     }
 
@@ -155,13 +155,13 @@ mod imp {
         }
     }
 
-    pub(super) fn make_console_writer() -> (StderrWriter, bool) {
+    pub fn make_console_writer() -> (StderrWriter, bool) {
         let fd = dup(io::stderr()).ok();
         let is_tty = fd.as_ref().is_some_and(|fd| isatty(fd).unwrap_or(false));
         (StderrWriter { fd }, is_tty)
     }
 
-    pub(super) struct StderrCapture {
+    pub struct StderrCapture {
         original_fd: Option<OwnedFd>,
         stop: Option<oneshot::Sender<()>>,
         join: Option<JoinHandle<()>>,
@@ -193,7 +193,7 @@ mod imp {
 
             let join = thread::spawn(move || rt.block_on(capture_loop(pipe_read, stopped)));
 
-            Ok(Some(StderrCapture {
+            Ok(Some(Self {
                 original_fd: Some(original),
                 stop: Some(stop),
                 join: Some(join),
@@ -549,7 +549,7 @@ struct ConsoleFormat {
     color: bool,
 }
 
-fn level_to_local_level(l: tracing::Level) -> Level {
+const fn level_to_local_level(l: tracing::Level) -> Level {
     match l {
         tracing::Level::TRACE => Level::Trace,
         tracing::Level::DEBUG => Level::Debug,
@@ -559,7 +559,7 @@ fn level_to_local_level(l: tracing::Level) -> Level {
     }
 }
 
-fn ansi_for(level: tracing::Level) -> (&'static str, &'static str) {
+const fn ansi_for(level: tracing::Level) -> (&'static str, &'static str) {
     match level {
         tracing::Level::ERROR => ("\x1b[31m", "\x1b[0m"),
         tracing::Level::WARN => ("\x1b[33m", "\x1b[0m"),

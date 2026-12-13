@@ -440,7 +440,9 @@ pub fn settings_save() -> bool {
     save_data(&path, &snap)
 }
 
-/// Snapshot current state and hand it to the background save worker. Repeated
+/// Snapshot current state and hand it to the background save worker.
+///
+/// Repeated
 /// calls coalesce: only the most recent snapshot is written. The worker is
 /// started lazily on the first call. After [`settings_shutdown_save_worker`]
 /// this becomes a no-op.
@@ -557,7 +559,9 @@ pub fn default_device_name() -> String {
     s
 }
 
-/// Setter for `device_name`. Trims and collapses whitespace, truncates to the
+/// Setter for `device_name`.
+///
+/// Trims and collapses whitespace, truncates to the
 /// server's 64-char `DeviceName` column limit, and clears the override when the
 /// result matches `platform_default` (so hostname changes propagate
 /// automatically on the next launch).
@@ -677,7 +681,7 @@ mod tests {
     fn keys(json: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut depth = 0usize;
-        let mut chars = json.chars().peekable();
+        let mut chars = json.chars();
         let mut current = String::new();
         let mut in_string = false;
         while let Some(c) = chars.next() {

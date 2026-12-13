@@ -7,7 +7,7 @@ use zbus::OwnedFd as ZOwnedFd;
 const LEVEL_SYSTEM: u32 = 1;
 const LEVEL_DISPLAY: u32 = 2;
 
-fn what_for(level: u32) -> Option<&'static str> {
+const fn what_for(level: u32) -> Option<&'static str> {
     match level {
         LEVEL_SYSTEM => Some("sleep"),
         LEVEL_DISPLAY => Some("idle:sleep"),

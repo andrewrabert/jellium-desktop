@@ -65,7 +65,9 @@ pub fn jfn_shutting_down() -> bool {
 }
 
 /// Install (or clear, with `None`) the idempotent wake callback invoked on the
-/// first [`jfn_shutdown_initiate`] call. The callback runs inline on the
+/// first [`jfn_shutdown_initiate`] call.
+///
+/// The callback runs inline on the
 /// calling thread (possibly a runtime worker or a CEF dispatch), so it MUST
 /// only signal/wake — never block, close a browser, or reenter CEF.
 /// Registration replays an existing request; a race can deliver duplicate wakes.
@@ -74,7 +76,9 @@ pub fn jfn_shutdown_set_handler(handler: Option<fn()>) {
 }
 
 /// A watch that becomes `true` when the shutdown manager fans out
-/// (`jfn_shutdown_fanout`). One uniform observation pattern across
+/// (`jfn_shutdown_fanout`).
+///
+/// One uniform observation pattern across
 /// long-lived loops — each subsystem awaits its receiver alongside its own
 /// event source and exits once the value is `true`. A receiver obtained after
 /// the fanout already reads `true`.

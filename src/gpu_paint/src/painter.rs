@@ -61,7 +61,7 @@ impl SizePolicy {
 /// What the producer's alpha means, and so whether the shader has to
 /// premultiply before handing pixels to the compositor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AlphaSource {
+pub enum AlphaSource {
     /// The surface composites premultiplied, which is what its producer
     /// delivers.
     Premultiplied,
@@ -84,7 +84,7 @@ impl AlphaSource {
 
 /// The present mode this target's backend actually advertises.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum PresentPolicy {
+pub enum PresentPolicy {
     Fifo,
     /// dx12 only: `Mailbox` maps to `Present(0, 0)`.
     Mailbox,
@@ -116,7 +116,7 @@ impl PresentPolicy {
 /// present that reconfigured inline would move that write to whatever thread
 /// the producer painted on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ConfigureSite {
+pub enum ConfigureSite {
     /// The painter reconfigures from the present path when the extent moves or
     /// the swapchain reports itself stale.
     Painter,
@@ -295,7 +295,7 @@ impl Surface {
     /// also the `SetContent` that binds the swapchain to the composition
     /// visual, so this is exactly when the owner has to `Commit` — plain
     /// presents update the bound swapchain without one.
-    pub fn take_configured(&self) -> bool {
+    pub const fn take_configured(&self) -> bool {
         self.configured.replace(false)
     }
 
@@ -345,7 +345,7 @@ impl Surface {
     /// leaves a painter whose extent is unchanged and whose content is
     /// unbound. Destroying the painter instead would mean a present-queue-idle
     /// wait on the thread that detached it.
-    pub fn content_detached(&mut self) {
+    pub const fn content_detached(&mut self) {
         self.needs_configure = true;
     }
 
@@ -708,7 +708,7 @@ const fn configure_needed(resized: bool, detached: bool) -> bool {
 /// Sizes cross the ABI as `c_int` because that is what the window systems and
 /// the producers use; wgpu wants unsigned, and a non-positive one is never
 /// presentable.
-pub(crate) fn texels(size: FrameSize) -> Option<(u32, u32)> {
+pub fn texels(size: FrameSize) -> Option<(u32, u32)> {
     match (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?) {
         (0, _) | (_, 0) => None,
         wh => Some(wh),
@@ -826,7 +826,7 @@ fn write_rect(
     );
 }
 
-pub(crate) fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
+pub fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
     use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
     [PreMultiplied, PostMultiplied, Inherit, Opaque, Auto]
         .into_iter()
@@ -839,7 +839,7 @@ pub(crate) fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::Composi
 /// The window-system objects inside `target` must be live, and must outlive
 /// the returned surface: the `'static` lifetime is a promise the caller
 /// makes, not one wgpu can check.
-pub(crate) unsafe fn create_surface(
+pub unsafe fn create_surface(
     instance: &wgpu::Instance,
     target: WindowTarget,
 ) -> Result<wgpu::Surface<'static>, SurfaceLost> {

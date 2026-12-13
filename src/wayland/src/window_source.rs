@@ -12,7 +12,7 @@ pub struct WaylandWindowSource {
 }
 
 impl WaylandWindowSource {
-    pub(crate) fn new(rt: &'static WlRuntime) -> Self {
+    pub(crate) const fn new(rt: &'static WlRuntime) -> Self {
         Self { rt }
     }
 }

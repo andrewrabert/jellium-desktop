@@ -63,7 +63,7 @@ enum BootError {
 }
 
 impl BootError {
-    fn exit_code(&self) -> c_int {
+    const fn exit_code(&self) -> c_int {
         if matches!(self, Self::Canceled) {
             EXIT_SUCCESS
         } else {
@@ -554,7 +554,7 @@ impl MpvRuntime {
             armed: true,
         })
     }
-    fn raw(&self) -> *mut jfn_mpv::sys::mpv_handle {
+    const fn raw(&self) -> *mut jfn_mpv::sys::mpv_handle {
         self.raw.as_ptr()
     }
     async fn stop(&mut self) -> Result<(), jfn_platform_abi::BlockingError> {
@@ -725,17 +725,17 @@ struct NativeOwner<P: NativePhase>(Option<P>);
 // an initialized startup phase without its concrete platform and mpv owners.
 #[allow(clippy::expect_used)]
 impl<P: NativePhase> NativeOwner<P> {
-    fn get(&self) -> &P {
+    const fn get(&self) -> &P {
         self.0
             .as_ref()
             .expect("native phase already consumed by teardown")
     }
-    fn get_mut(&mut self) -> &mut P {
+    const fn get_mut(&mut self) -> &mut P {
         self.0
             .as_mut()
             .expect("native phase already consumed by teardown")
     }
-    fn take(&mut self) -> P {
+    const fn take(&mut self) -> P {
         self.0
             .take()
             .expect("native phase already consumed by teardown")
@@ -763,7 +763,7 @@ struct StartupResources<P: NativePhase> {
     native: NativeOwner<P>,
 }
 impl StartupResources<PreparedNative> {
-    fn with_mpv(
+    const fn with_mpv(
         &mut self,
         mpv: MpvRuntime,
         gpu: Arc<jfn_gpu_paint::Surfaces>,
@@ -805,7 +805,7 @@ struct Services {
 }
 impl Services {
     /// Services with nothing left to clean up.
-    fn spent() -> Self {
+    const fn spent() -> Self {
         Self {
             cleaned: true,
             fonts: None,
@@ -816,7 +816,7 @@ impl Services {
     }
 
     /// Hands the services to the next phase's owner; these become spent.
-    fn advance(&mut self) -> Self {
+    const fn advance(&mut self) -> Self {
         std::mem::replace(self, Self::spent())
     }
 

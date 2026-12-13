@@ -74,7 +74,7 @@ impl Instance {
     }
 
     #[must_use]
-    pub fn id(&self) -> InstanceId {
+    pub const fn id(&self) -> InstanceId {
         self.id
     }
 

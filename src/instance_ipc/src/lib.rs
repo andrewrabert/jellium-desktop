@@ -159,7 +159,7 @@ impl Listener {
     {
         let shutdown = Arc::new(Notify::new());
         let accept = tokio::spawn(accept_loop(listener, handle, shutdown.clone()));
-        Start::Started(Listener {
+        Start::Started(Self {
             shutdown,
             accept: Some(accept),
         })

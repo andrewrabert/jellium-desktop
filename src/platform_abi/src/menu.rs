@@ -15,8 +15,8 @@ pub struct MenuSelection {
 }
 
 impl MenuSelection {
-    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> MenuSelection {
-        MenuSelection {
+    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> Self {
+        Self {
             resolve: Some(Box::new(f)),
         }
     }
@@ -68,8 +68,8 @@ pub struct MenuHandle(NonZeroU64);
 
 impl MenuHandle {
     #[must_use]
-    pub fn new(id: NonZeroU64) -> MenuHandle {
-        MenuHandle(id)
+    pub const fn new(id: NonZeroU64) -> Self {
+        Self(id)
     }
 }
 
@@ -195,7 +195,7 @@ pub struct MenuPaint {
     pub basis: crate::geometry::WindowBasis,
 }
 
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct MenuMetrics {
     /// Physical pixels per logical pixel.
     pub scale: crate::geometry::Scale,

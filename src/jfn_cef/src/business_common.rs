@@ -14,7 +14,7 @@ use std::ffi::CString;
 ///
 /// Avoids the prior `CString::new(x).unwrap_or_default()` pattern that
 /// silently handed `""` to downstream consumers (e.g. mpv).
-pub(crate) fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
+pub fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
     if let Ok(c) = CString::new(s) {
         Some(c)
     } else {
@@ -32,7 +32,7 @@ pub(crate) fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
 /// `setSettingValue` IPC dispatch. Superset of the keys the overlay and the
 /// main web UI send today — both UIs share this single source of truth so
 /// new keys land in one place.
-pub(crate) fn apply_setting_value(section: &str, key: &str, value: Option<&str>) {
+pub fn apply_setting_value(section: &str, key: &str, value: Option<&str>) {
     if key == "windowDecorations" {
         jfn_config::set_window_decorations(value);
         jfn_config::settings_save_async();

@@ -40,7 +40,7 @@ pub struct Routing {
 }
 
 impl Routing {
-    fn titlebar(self) -> bool {
+    const fn titlebar(self) -> bool {
         self.web_top > 0 && self.shell.titlebar_interactive
     }
 }
@@ -94,7 +94,7 @@ pub fn route_pointer(routing: Routing, p: WindowPoint) -> Target {
 }
 
 #[must_use]
-pub fn route_key(state: ShellState) -> Target {
+pub const fn route_key(state: ShellState) -> Target {
     if state.modal_open {
         Target::Shell
     } else {
@@ -104,7 +104,7 @@ pub fn route_key(state: ShellState) -> Target {
 
 /// The window's own focus while no modal owns input, never while one does.
 #[must_use]
-pub fn web_focus(window_focused: bool, modal_open: bool) -> bool {
+pub const fn web_focus(window_focused: bool, modal_open: bool) -> bool {
     window_focused && !modal_open
 }
 

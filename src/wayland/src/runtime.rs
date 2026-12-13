@@ -19,7 +19,7 @@ use crate::wl_state::{Callbacks, DmabufRegistry, WlState};
 
 const DECORATION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) struct WlRuntime {
+pub struct WlRuntime {
     paint_request: Option<WlPaintOverride>,
     decorations: OnceLock<DecorationGlobals>,
     /// The probe `early_init` started, until startup has waited for it.
@@ -63,7 +63,7 @@ impl WlRuntime {
         }))
     }
 
-    pub(crate) fn window(&self) -> &WindowState {
+    pub(crate) const fn window(&self) -> &WindowState {
         &self.window
     }
 
@@ -75,23 +75,23 @@ impl WlRuntime {
         self.core.set(Mutex::new(state)).map_err(|_| ())
     }
 
-    pub(crate) fn buffers(&self) -> &DmabufRegistry {
+    pub(crate) const fn buffers(&self) -> &DmabufRegistry {
         &self.buffers
     }
 
-    pub(crate) fn callbacks(&'static self) -> &'static Callbacks {
+    pub(crate) const fn callbacks(&'static self) -> &'static Callbacks {
         &self.callbacks
     }
 
-    pub(crate) fn root(&self) -> &RootShared {
+    pub(crate) const fn root(&self) -> &RootShared {
         &self.root
     }
 
-    pub(crate) fn proxy(&self) -> &ProxyShared {
+    pub(crate) const fn proxy(&self) -> &ProxyShared {
         &self.proxy
     }
 
-    pub(crate) fn seat(&self) -> &SeatShared {
+    pub(crate) const fn seat(&self) -> &SeatShared {
         &self.seat
     }
 
@@ -122,20 +122,20 @@ impl WlRuntime {
         self.menu.get()
     }
 
-    pub(crate) fn selections(&self) -> &Selections {
+    pub(crate) const fn selections(&self) -> &Selections {
         &self.selections
     }
 
-    pub(crate) fn app_conn(&self) -> &AppConn {
+    pub(crate) const fn app_conn(&self) -> &AppConn {
         &self.app_conn
     }
 
     #[cfg(feature = "kde-palette")]
-    pub(crate) fn palette(&self) -> &crate::kde_palette::Palette {
+    pub(crate) const fn palette(&self) -> &crate::kde_palette::Palette {
         &self.palette
     }
 
-    pub(crate) fn paint_request(&self) -> Option<WlPaintOverride> {
+    pub(crate) const fn paint_request(&self) -> Option<WlPaintOverride> {
         self.paint_request
     }
 

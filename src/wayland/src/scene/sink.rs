@@ -22,7 +22,7 @@ impl SceneSink for RecordingSink {
     }
 }
 
-fn layer_ptr(id: LayerId) -> *mut PlatformSurface {
+const fn layer_ptr(id: LayerId) -> *mut PlatformSurface {
     id.0 as *mut PlatformSurface
 }
 
@@ -44,7 +44,7 @@ pub struct WlSink {
 }
 
 impl WlSink {
-    pub fn new(rt: &'static crate::runtime::WlRuntime) -> Self {
+    pub const fn new(rt: &'static crate::runtime::WlRuntime) -> Self {
         Self { rt }
     }
 
@@ -63,7 +63,7 @@ impl WlSink {
         }
     }
 
-    fn pin_video_bottom(&mut self) {
+    fn pin_video_bottom(&self) {
         self.rt.proxy().pin_video_bottom();
     }
 }

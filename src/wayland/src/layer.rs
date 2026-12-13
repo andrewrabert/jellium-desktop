@@ -11,16 +11,16 @@ use jfn_gpu_paint::WindowTarget;
 use crate::wl_state::{Acked, Callbacks, DispatchState, FrameBuffer};
 
 /// Proof that the layer's surface was committed, minted at the commit.
-pub(crate) struct Committed(());
+pub struct Committed(());
 
 impl Committed {
-    pub(crate) fn issued() -> Committed {
-        Committed(())
+    pub(crate) const fn issued() -> Self {
+        Self(())
     }
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum PresentError {
+pub enum PresentError {
     #[error("gpu paint failed: {0}")]
     Gpu(#[from] jfn_gpu_paint::PresentFailed),
     #[error("shm buffer allocation failed")]
@@ -34,16 +34,13 @@ impl PresentError {
     /// producer still owes — a deferred frame is presented again, a failed
     /// shared import has no CPU fallback to degrade to — and the backend stays
     /// put.
-    pub(crate) fn is_degrading(&self) -> bool {
-        matches!(
-            self,
-            PresentError::Gpu(jfn_gpu_paint::PresentFailed::Lost(_))
-        )
+    pub(crate) const fn is_degrading(&self) -> bool {
+        matches!(self, Self::Gpu(jfn_gpu_paint::PresentFailed::Lost(_)))
     }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) struct ViewportState {
+pub struct ViewportState {
     pub(crate) lw: i32,
     pub(crate) lh: i32,
     pub(crate) pw: i32,
@@ -57,7 +54,7 @@ impl ViewportState {
     /// [`LayerSurface::set_viewport`] sends neither for a non-positive axis,
     /// and `wl_ops::accepts` refuses every frame until the first publish, so
     /// nothing is presented against it.
-    pub(crate) const UNPUBLISHED: ViewportState = ViewportState {
+    pub(crate) const UNPUBLISHED: Self = Self {
         lw: 0,
         lh: 0,
         pw: 0,
@@ -65,14 +62,14 @@ impl ViewportState {
     };
 }
 
-pub(crate) struct LayerSurface {
+pub struct LayerSurface {
     conn: Connection,
     surface: WlSurface,
     viewport: WpViewport,
 }
 
 impl LayerSurface {
-    pub(crate) fn new(conn: Connection, surface: WlSurface, viewport: WpViewport) -> Self {
+    pub(crate) const fn new(conn: Connection, surface: WlSurface, viewport: WpViewport) -> Self {
         Self {
             conn,
             surface,
@@ -138,7 +135,7 @@ impl LayerSurface {
     }
 }
 
-pub(crate) struct FrameCommit<'a> {
+pub struct FrameCommit<'a> {
     buf: FrameBuffer<'a>,
     buf_w: i32,
     buf_h: i32,
@@ -172,17 +169,17 @@ impl<'a> FrameCommit<'a> {
     }
 }
 
-pub(crate) struct SurfaceRef {
+pub struct SurfaceRef {
     surface: WlSurface,
     viewport: WpViewport,
 }
 
 impl SurfaceRef {
-    pub(crate) fn new(surface: WlSurface, viewport: WpViewport) -> Self {
+    pub(crate) const fn new(surface: WlSurface, viewport: WpViewport) -> Self {
         Self { surface, viewport }
     }
 
-    pub(crate) fn as_arg(&self) -> &WlSurface {
+    pub(crate) const fn as_arg(&self) -> &WlSurface {
         &self.surface
     }
 

@@ -1,5 +1,7 @@
 //! Shared scaffolding for OS "now playing" media sinks (macOS
-//! `MPNowPlayingInfoCenter`, Windows SMTC). Both platforms drove an
+//! `MPNowPlayingInfoCenter`, Windows SMTC).
+//!
+//! Both platforms drove an
 //! identical queue + consumer-thread harness and the same
 //! kind→phase / command-dispatch logic; that lives here once. Each
 //! platform supplies only a [`QueuedSink`] whose `deliver` drives its
@@ -107,7 +109,7 @@ mod harness {
 
     /// Map a playback event kind to the coarse transport phase.
     #[must_use]
-    pub fn map_kind_to_phase(kind: PlaybackEventKind) -> Phase {
+    pub const fn map_kind_to_phase(kind: PlaybackEventKind) -> Phase {
         match kind {
             PlaybackEventKind::Started => Phase::Playing,
             PlaybackEventKind::Paused | PlaybackEventKind::TrackLoaded => Phase::Paused,
@@ -141,7 +143,9 @@ mod harness {
     /// threads' native transport teardown/init overlap.
     static CONSUMER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-    /// Start the process-wide media sink. `build` constructs the platform
+    /// Start the process-wide media sink.
+    ///
+    /// `build` constructs the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
     /// created there). The sink's events come from its own coordinator
     /// subscription, taken here so nothing dispatched after this call is
@@ -180,7 +184,8 @@ mod harness {
     /// # Errors
     /// Fails with the consumer thread's panic.
     pub fn stop() -> std::thread::Result<()> {
-        if let Some(stop_tx) = STOP_TX.lock().take() {
+        let stop_tx = STOP_TX.lock().take();
+        if let Some(stop_tx) = stop_tx {
             let _ = stop_tx.send(());
         }
         let handle = CONSUMER_HANDLE.lock().take();

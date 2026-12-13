@@ -1,12 +1,12 @@
 use cef::{ImplListValue, ListValue, sys};
 
-pub(crate) struct BrowserMessage {
+pub struct BrowserMessage {
     name: String,
     args: Option<ListValue>,
 }
 
 impl BrowserMessage {
-    pub(crate) fn new(name: String, args: Option<ListValue>) -> Self {
+    pub(crate) const fn new(name: String, args: Option<ListValue>) -> Self {
         Self { name, args }
     }
 
@@ -14,16 +14,16 @@ impl BrowserMessage {
         &self.name
     }
 
-    pub(crate) fn args(&self) -> Option<&ListValue> {
+    pub(crate) const fn args(&self) -> Option<&ListValue> {
         self.args.as_ref()
     }
 }
 
-pub(crate) fn list_string(args: &ListValue, idx: usize) -> String {
+pub fn list_string(args: &ListValue, idx: usize) -> String {
     crate::cef_string::userfree_to_string(&args.string(idx))
 }
 
-pub(crate) fn list_opt_string(args: &ListValue, idx: usize) -> Option<String> {
+pub fn list_opt_string(args: &ListValue, idx: usize) -> Option<String> {
     if args.get_type(idx).as_ref() == &sys::cef_value_type_t::VTYPE_STRING {
         Some(list_string(args, idx))
     } else {
@@ -32,7 +32,7 @@ pub(crate) fn list_opt_string(args: &ListValue, idx: usize) -> Option<String> {
 }
 
 /// JS can send integers as `VTYPE_DOUBLE` (e.g. via `parseFloat`); round to i32 in that case.
-pub(crate) fn list_int(args: &ListValue, idx: usize) -> i32 {
+pub fn list_int(args: &ListValue, idx: usize) -> i32 {
     let t = args.get_type(idx);
     if t.as_ref() == &sys::cef_value_type_t::VTYPE_DOUBLE {
         args.double(idx).round() as i32

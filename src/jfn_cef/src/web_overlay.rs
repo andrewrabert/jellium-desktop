@@ -93,11 +93,11 @@ impl WebOverlay {
     pub fn start(
         runtime: &crate::InitializedCef,
         config: WebOverlayConfig,
-    ) -> Result<WebOverlay, OverlayStartError> {
+    ) -> Result<Self, OverlayStartError> {
         if !runtime.session.register_overlay() {
             return Err(OverlayStartError::AlreadyOwned);
         }
-        let overlay = WebOverlay {
+        let overlay = Self {
             inner: Arc::new(Overlay {
                 application_menu: Mutex::new(Some(config.application_menu)),
                 session: Arc::clone(&runtime.session),
@@ -431,7 +431,7 @@ impl WebOverlaySurface {
     }
     pub(crate) fn allocate(
         platform: jfn_platform_abi::PlatformLease,
-    ) -> Result<Arc<WebOverlaySurface>, jfn_platform_abi::StackError> {
+    ) -> Result<Arc<Self>, jfn_platform_abi::StackError> {
         let surface = Arc::new(Self {
             handle: platform.platform().alloc_surface(
                 Visibility::Hidden,
@@ -626,10 +626,12 @@ impl cef::rc::Rc for DrainBarrierTask {
 impl cef::ImplTask for DrainBarrierTask {
     fn execute(&self) {
         // URL request cancellation belongs on its CEF UI thread.
-        if let Some(probe) = PROBE.lock().take() {
+        let probe = PROBE.lock().take();
+        if let Some(probe) = probe {
             probe.cancel_on_ui();
         }
-        if let Some(sender) = self.sender.lock().take() {
+        let sender = self.sender.lock().take();
+        if let Some(sender) = sender {
             let _ = sender.send(self.overlay.client());
         }
     }

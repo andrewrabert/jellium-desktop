@@ -12,7 +12,7 @@ use jfn_platform_abi::{DisplayBackend, Platform};
 /// (Windows, macOS). Must run before CEF subprocess dispatch: CEF subprocesses
 /// bail out of the browser-process flow but may still query the
 /// platform. No-op on Linux ([`install_from_cli`] runs there instead).
-pub fn install_early() {
+pub const fn install_early() {
     #[cfg(target_os = "windows")]
     {
         jfn_platform_abi::install(jfn_windows::make_windows_platform());

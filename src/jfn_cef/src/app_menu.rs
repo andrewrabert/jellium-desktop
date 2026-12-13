@@ -13,7 +13,7 @@ pub struct ApplicationMenu {
 }
 
 /// The caller transfers one reference to the native menu model into this adapter.
-pub(crate) fn build_closure(
+pub fn build_closure(
     items: Vec<jfn_platform_abi::MenuItem>,
 ) -> Box<crate::client::ContextBuilderFn> {
     Box::new(move |raw: *mut c_void| {
@@ -32,7 +32,7 @@ pub(crate) fn build_closure(
     })
 }
 
-pub(crate) fn dispatch_closure(
+pub fn dispatch_closure(
     on_selected: Arc<dyn Fn(i32) -> bool + Send + Sync>,
 ) -> Box<crate::client::ContextDispatcherFn> {
     Box::new(move |id| on_selected(id))

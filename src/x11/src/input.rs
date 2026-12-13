@@ -40,15 +40,15 @@ const XKB_KEY_XF86BACK: u32 = 0x1008_ff26;
 const XKB_KEY_XF86FORWARD: u32 = 0x1008_ff27;
 
 #[derive(Clone)]
-pub(crate) struct CursorChannel {
+pub struct CursorChannel {
     tx: UnboundedSender<CursorShape>,
     latest: Arc<AtomicU32>,
 }
 
 impl CursorChannel {
-    fn new() -> (CursorChannel, UnboundedReceiver<CursorShape>) {
+    fn new() -> (Self, UnboundedReceiver<CursorShape>) {
         let (tx, rx) = unbounded_channel();
-        let ch = CursorChannel {
+        let ch = Self {
             tx,
             latest: Arc::new(AtomicU32::new(
                 CursorShape::Pointer.as_raw().cast_unsigned(),
@@ -292,7 +292,7 @@ fn window_point(x: i32, y: i32) -> jfn_platform_abi::WindowPoint {
     jfn_platform_abi::WindowPoint::from_window(f64::from(x), f64::from(y))
 }
 
-fn cef_modifiers(st: &State) -> u32 {
+const fn cef_modifiers(st: &State) -> u32 {
     st.modifiers | st.mouse_button_modifiers
 }
 
@@ -619,7 +619,7 @@ fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
 /// Resolves once the process-wide shutdown has fanned out, including when it
 /// had already done so before the receiver was taken. Each X11 loop waits on
 /// its own receiver.
-pub(crate) async fn shutdown_fanned_out(shutdown: &mut watch::Receiver<bool>) {
+pub async fn shutdown_fanned_out(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|fanned_out| *fanned_out).await.is_err() {
         // No sender is left to announce a shutdown.
         std::future::pending::<()>().await;
@@ -869,7 +869,7 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
     let (root, net_active_window) =
         crate::x11_state::host().map_or((0, 0), |h| (h.root, h.atoms.net_active_window));
     let st = State {
-        conn: conn.clone(),
+        conn,
         window: parent,
         root,
         net_active_window,

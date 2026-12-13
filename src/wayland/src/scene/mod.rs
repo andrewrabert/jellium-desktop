@@ -74,11 +74,9 @@ pub fn reduce(scene: &mut Scene, ev: SceneEvent) -> Vec<Effect> {
             if !scene.has(id) {
                 scene.order.push(id);
             }
-            scene.restack_effects()
         }
         SceneEvent::LayerRemoved(id) => {
             scene.order.retain(|&l| l != id);
-            scene.restack_effects()
         }
         SceneEvent::Order(order) => {
             let mut next: Vec<LayerId> = order.into_iter().filter(|id| scene.has(*id)).collect();
@@ -90,12 +88,12 @@ pub fn reduce(scene: &mut Scene, ev: SceneEvent) -> Vec<Effect> {
                 }
             }
             scene.order = next;
-            scene.restack_effects()
         }
     }
+    scene.restack_effects()
 }
 
-pub(crate) fn dispatch(rt: &'static crate::runtime::WlRuntime, st: &mut WlState, ev: SceneEvent) {
+pub fn dispatch(rt: &'static crate::runtime::WlRuntime, st: &mut WlState, ev: SceneEvent) {
     let effects = reduce(&mut st.scene, ev);
     {
         let mut s = sink::WlSink::new(rt);

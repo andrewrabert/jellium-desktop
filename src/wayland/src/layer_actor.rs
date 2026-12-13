@@ -23,14 +23,14 @@ use crate::wl_state::{
 
 const DMABUF_POOL_CAP: usize = 16;
 
-pub(crate) struct LayerDeps {
+pub struct LayerDeps {
     pub(crate) rt: &'static WlRuntime,
     pub(crate) qh: QueueHandle<DispatchState>,
     pub(crate) shm: ShmGlobal,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
 }
 
-pub(crate) enum LayerBackend {
+pub enum LayerBackend {
     Gpu(Arc<Surfaces>),
     Shm,
 }
@@ -108,8 +108,8 @@ struct LayerState {
 }
 
 impl LayerState {
-    fn new(viewport: ViewportState) -> LayerState {
-        LayerState {
+    fn new(viewport: ViewportState) -> Self {
+        Self {
             pending: None,
             source: None,
             shadow: ShadowState::Stale,
@@ -210,7 +210,7 @@ enum Route {
     Shm,
 }
 
-fn route_software(kind: Kind, gpu_failed: bool) -> Route {
+const fn route_software(kind: Kind, gpu_failed: bool) -> Route {
     match kind {
         Kind::Gpu if !gpu_failed => Route::Gpu,
         _ => Route::Shm,
@@ -225,8 +225,8 @@ struct LayerMailbox {
 }
 
 impl LayerMailbox {
-    fn new(state: LayerState) -> LayerMailbox {
-        LayerMailbox {
+    fn new(state: LayerState) -> Self {
+        Self {
             state: Mutex::new(state),
             changed: Notify::new(),
         }
@@ -284,7 +284,7 @@ impl LayerMailbox {
     }
 }
 
-pub(crate) struct LayerActor {
+pub struct LayerActor {
     kind: Kind,
     mailbox: Arc<LayerMailbox>,
     gpu_failed: Arc<AtomicBool>,
@@ -435,8 +435,8 @@ impl LayerActor {
 // ===================================================================
 
 /// The primary frame op for one worker iteration.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Action<F> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action<F> {
     Hide,
     Present(F),
     ReapplyViewport,
@@ -452,11 +452,7 @@ pub(crate) enum Action<F> {
 /// let action = decide(Some(7u32), Visibility::Shown, false);
 /// assert_eq!(action, Action::Present(7));
 /// ```
-pub(crate) fn decide<F>(
-    pending: Option<F>,
-    visibility: Visibility,
-    viewport_dirty: bool,
-) -> Action<F> {
+pub fn decide<F>(pending: Option<F>, visibility: Visibility, viewport_dirty: bool) -> Action<F> {
     if !visibility.is_shown() {
         Action::Hide
     } else if let Some(frame) = pending {

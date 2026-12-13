@@ -45,7 +45,9 @@ fn debug_value_for(cef_major: u32, current: Option<&str>, flag: &str) -> Option<
 
 /// Export `AMD_DEBUG=nodcc` and `INTEL_DEBUG=noccs` to this process and
 /// everything it spawns (CEF's GPU process, mpv) when the loaded libcef is
-/// an affected major (156+). Earlier majors leave the environment alone. Must
+/// an affected major (156+).
+///
+/// Earlier majors leave the environment alone. Must
 /// run on the main thread before CEF initialization and mpv boot, so both
 /// inherit it. Returns each variable it set, with its new value.
 #[must_use]

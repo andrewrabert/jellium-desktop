@@ -14,7 +14,7 @@ pub struct Error {
 
 impl Error {
     #[must_use]
-    pub fn new(code: i32) -> Self {
+    pub const fn new(code: i32) -> Self {
         Self { code }
     }
 
@@ -43,7 +43,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Wrap a libmpv return code into `Result<()>`. libmpv contract: `>= 0` on
 /// success, negative on failure.
-pub(crate) fn check(code: i32) -> Result<()> {
+pub const fn check(code: i32) -> Result<()> {
     if code >= 0 {
         Ok(())
     } else {

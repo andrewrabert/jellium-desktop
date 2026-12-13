@@ -4,7 +4,9 @@ use iced_core::Color;
 
 /// Every opaque pixel the shell overlay puts on screen belongs to a widget:
 /// the frame is always cleared fully transparent, so wherever no widget draws,
-/// jellyfin-web shows through. The two colours a frame cannot derive for
+/// jellyfin-web shows through.
+///
+/// The two colours a frame cannot derive for
 /// itself are carried here.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Theme {
@@ -16,7 +18,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme {
+        Self {
             chrome_background: BACKGROUND,
             backdrop: Color::TRANSPARENT,
         }
@@ -29,7 +31,7 @@ pub fn chrome_background() -> Color {
     from_rgb(jfn_color::theme::jfn_theme_color_current())
 }
 
-pub(crate) fn from_rgb(value: u32) -> Color {
+pub(crate) const fn from_rgb(value: u32) -> Color {
     rgb(
         ((value >> 16) & 0xff) as u8,
         ((value >> 8) & 0xff) as u8,
@@ -50,7 +52,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 pub const BACKGROUND: Color = rgb(0x10, 0x10, 0x10);
 
 /// The bundled family, named rather than left to `Family::SansSerif` — which
-/// cosmic-text resolves against the system database. Every widget the shell
+/// cosmic-text resolves against the system database.
+///
+/// Every widget the shell
 /// overlay builds takes it as [`iced_core::renderer::Settings::default_font`],
 /// so it is the overlay's `Font::DEFAULT` in the only sense that governs what
 /// is drawn.

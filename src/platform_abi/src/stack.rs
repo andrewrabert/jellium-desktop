@@ -69,7 +69,9 @@ pub fn remove_web_overlay_stacker() -> Result<(), StackError> {
 }
 
 /// Installs `s` as `plane`'s occupant, replacing any previous one, and applies
-/// the whole order. The web-overlay plane is owned exclusively through
+/// the whole order.
+///
+/// The web-overlay plane is owned exclusively through
 /// [`install_web_overlay_stacker`], so its handle is never retained here.
 ///
 /// # Errors

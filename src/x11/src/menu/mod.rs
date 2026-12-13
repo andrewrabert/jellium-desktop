@@ -48,7 +48,7 @@ enum BuildError {
     #[error("{cause}; releasing the window failed: {cleanup}")]
     Unwind {
         #[source]
-        cause: Box<BuildError>,
+        cause: Box<Self>,
         cleanup: ConnectionError,
     },
 }
@@ -91,7 +91,7 @@ fn dismiss(generation: Generation) {
     }
 }
 
-pub(crate) struct X11MenuHost;
+pub struct X11MenuHost;
 
 impl MenuHost for X11MenuHost {
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError> {
@@ -282,10 +282,10 @@ enum Phase {
 }
 
 impl Phase {
-    fn window(&mut self) -> Option<&mut Window> {
+    const fn window(&mut self) -> Option<&mut Window> {
         match self {
-            Phase::Idle => None,
-            Phase::Grabbing(window) | Phase::Open(window) => Some(window),
+            Self::Idle => None,
+            Self::Grabbing(window) | Self::Open(window) => Some(window),
         }
     }
 }
@@ -402,11 +402,7 @@ impl PopupLoop {
         self.watch_releases(false)
     }
 
-    fn build(
-        &mut self,
-        generation: Generation,
-        place: MenuPlacement,
-    ) -> Result<Window, BuildError> {
+    fn build(&self, generation: Generation, place: MenuPlacement) -> Result<Window, BuildError> {
         let (anchor, extent) = (place.anchor, place.view.physical());
         let site = menu_site(&self.conn).ok_or(BuildError::NoMenuSite)?;
         let (wx, wy) = Self::place(&site, anchor, extent)?;
@@ -660,7 +656,7 @@ fn menu_site(conn: &RustConnection) -> Option<MenuSite> {
     })
 }
 
-fn grab_wakeup(event: &Event) -> bool {
+const fn grab_wakeup(event: &Event) -> bool {
     matches!(
         event,
         Event::XinputRawButtonRelease(_) | Event::XinputRawKeyRelease(_)
@@ -684,7 +680,7 @@ enum GrabAttempt {
     Failed,
 }
 
-fn grab_status(status: GrabStatus) -> GrabAttempt {
+const fn grab_status(status: GrabStatus) -> GrabAttempt {
     match status {
         GrabStatus::SUCCESS => GrabAttempt::Ready,
         GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN => GrabAttempt::Busy,

@@ -8,7 +8,7 @@ use wayland_client::Connection;
 use wayland_client::globals::registry_queue_init;
 
 #[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct DecorationGlobals {
+pub struct DecorationGlobals {
     /// `org_kde_kwin_server_decoration_palette_manager` — SSD can be tinted.
     pub(crate) kde_palette: bool,
 }
@@ -48,12 +48,12 @@ fn probe() -> DecorationGlobals {
 }
 
 /// The answer of a [`probe`] that is under way on its own thread.
-pub(crate) type Pending = tokio::sync::oneshot::Receiver<DecorationGlobals>;
+pub type Pending = tokio::sync::oneshot::Receiver<DecorationGlobals>;
 
 /// Starts [`probe`] on a throwaway thread: the round trip blocks indefinitely
 /// if the compositor stalls, so it never runs on the thread that started it.
 /// An error when the thread could not be spawned.
-pub(crate) fn start() -> std::io::Result<Pending> {
+pub fn start() -> std::io::Result<Pending> {
     let (tx, rx) = tokio::sync::oneshot::channel::<DecorationGlobals>();
     std::thread::Builder::new()
         .name("wl-deco-probe".into())
@@ -65,7 +65,7 @@ pub(crate) fn start() -> std::io::Result<Pending> {
 
 /// The answer of a probe that [`start`] started. The probe is abandoned on
 /// timeout, and reads as no globals then.
-pub(crate) async fn answer(pending: Pending, timeout: Duration) -> DecorationGlobals {
+pub async fn answer(pending: Pending, timeout: Duration) -> DecorationGlobals {
     match tokio::time::timeout(timeout, pending).await {
         Ok(Ok(globals)) => globals,
         Ok(Err(_)) | Err(_) => DecorationGlobals::default(),

@@ -11,8 +11,8 @@ pub struct ScreenIdentity {
 
 impl ScreenIdentity {
     #[must_use]
-    pub fn parse(localized_name: &str, serial_number: DisplaySerialNumber) -> ScreenIdentity {
-        ScreenIdentity {
+    pub fn parse(localized_name: &str, serial_number: DisplaySerialNumber) -> Self {
+        Self {
             name: without_ordinal(localized_name)
                 .unwrap_or(localized_name)
                 .to_owned(),

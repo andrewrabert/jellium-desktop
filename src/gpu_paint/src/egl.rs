@@ -111,13 +111,13 @@ impl<'egl> X11Display<'egl> {
     }
 
     #[must_use]
-    pub fn display(&self) -> Display {
+    pub const fn display(&self) -> Display {
         self.display
     }
 
     /// The EGL version the display initialised at, as `(major, minor)`.
     #[must_use]
-    pub fn version(&self) -> (Int, Int) {
+    pub const fn version(&self) -> (Int, Int) {
         self.version
     }
 }

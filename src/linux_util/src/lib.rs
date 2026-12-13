@@ -41,7 +41,9 @@ pub fn cef_paths() -> std::io::Result<CefPaths> {
 
 /// Default *preference*: KDE draws its own server-side decorations and lets
 /// us tint them via the palette protocol; elsewhere we draw our own
-/// client-side titlebar. Whether server-side decorations are available at all
+/// client-side titlebar.
+///
+/// Whether server-side decorations are available at all
 /// is decided per-backend (Wayland probes the compositor's protocols), not
 /// here.
 #[must_use]

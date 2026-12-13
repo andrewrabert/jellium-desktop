@@ -11,7 +11,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 /// An X connection that owns one socket and a userspace event queue.
-pub(crate) trait PollConn: 'static {
+pub trait PollConn: 'static {
     type Event;
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -37,7 +37,7 @@ impl AsRawFd for Socket {
 
 /// The event stream of one X connection. Awaited from the loop task of the
 /// thread that owns the connection's dispatch.
-pub(crate) struct ConnSource<C: PollConn> {
+pub struct ConnSource<C: PollConn> {
     // Declared before `conn` so the registration is dropped while the socket
     // is still open.
     ready: AsyncFd<Socket>,
@@ -48,14 +48,14 @@ pub(crate) struct ConnSource<C: PollConn> {
 impl<C: PollConn> ConnSource<C> {
     /// Registers the socket with the runtime of the calling task, so this
     /// must run inside the runtime that will await [`ConnSource::next`].
-    pub(crate) fn new(conn: Arc<C>) -> std::io::Result<ConnSource<C>> {
+    pub(crate) fn new(conn: Arc<C>) -> std::io::Result<Self> {
         // SAFETY: `conn` is stored beside the registration and declared after
         // it, so the connection's socket stays open, and the same one, until
         // the registration has dropped.
         let ready = unsafe {
             AsyncFd::register_with_interest(Socket(conn.socket_fd()), tokio::io::Interest::READABLE)
         }?;
-        Ok(ConnSource {
+        Ok(Self {
             ready,
             conn,
             pending: VecDeque::new(),
@@ -88,12 +88,12 @@ impl<C: PollConn> ConnSource<C> {
     }
 }
 
-pub(crate) type X11Source = ConnSource<RustConnection>;
+pub type X11Source = ConnSource<RustConnection>;
 
-pub(crate) type XcbSource = ConnSource<xcb::Connection>;
+pub type XcbSource = ConnSource<xcb::Connection>;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum X11SourceError {
+pub enum X11SourceError {
     #[error("x11 connection error: {0}")]
     Connection(#[source] ConnectionError),
     #[error("x11 socket i/o error: {0}")]
@@ -125,7 +125,7 @@ impl PollConn for RustConnection {
 /// formatted with `Debug` here and carried as `source()`.
 #[derive(Debug, thiserror::Error)]
 #[error("xcb connection error: {0:?}")]
-pub(crate) struct XcbSourceError(#[source] xcb::Error);
+pub struct XcbSourceError(#[source] xcb::Error);
 
 impl PollConn for xcb::Connection {
     type Event = xcb::Event;

@@ -111,7 +111,7 @@ impl Touches {
     }
 }
 
-fn deliver(owner: Owner, phase: TouchPhase) -> Delivery {
+const fn deliver(owner: Owner, phase: TouchPhase) -> Delivery {
     match owner {
         Owner::Web => Delivery::Web(phase),
         Owner::Shell => Delivery::ShellButton(phase),

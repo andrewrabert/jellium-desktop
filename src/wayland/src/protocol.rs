@@ -13,7 +13,7 @@ use smithay_client_toolkit::seat::keyboard::KeyEvent;
 use wayland_client::{Proxy, backend::ObjectId, protocol::wl_surface::WlSurface};
 
 #[derive(Clone, Debug)]
-pub(crate) struct SurfacePoint {
+pub struct SurfacePoint {
     surface: WlSurface,
     x: f64,
     y: f64,
@@ -28,7 +28,7 @@ impl SurfacePoint {
         }
     }
 
-    pub(crate) fn surface(&self) -> &WlSurface {
+    pub(crate) const fn surface(&self) -> &WlSurface {
         &self.surface
     }
 
@@ -52,7 +52,7 @@ impl SurfacePoint {
     }
 }
 
-pub(crate) trait InputTarget: Send + Sync {
+pub trait InputTarget: Send + Sync {
     fn registered(&self, _surface: &WlSurface) {}
     fn configured(&self, _size: jfn_platform_abi::LogicalSize) {}
     fn dismissed(&self) {}
@@ -90,7 +90,7 @@ struct Destination {
 }
 
 #[derive(Default)]
-pub(crate) struct SeatInput {
+pub struct SeatInput {
     destinations: HashMap<ObjectId, Destination>,
     keyboard: Option<ObjectId>,
     buttons: HashMap<u32, Option<ObjectId>>,

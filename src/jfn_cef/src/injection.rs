@@ -1,4 +1,6 @@
-//! Native-shim injection. jellyfin-web is the process's one browser; its
+//! Native-shim injection.
+//!
+//! jellyfin-web is the process's one browser; its
 //! JS function list + script list ship to the renderer via the `extra_info`
 //! `DictionaryValue`, together with the cached Jellyfin device-profile JSON.
 //!
@@ -89,7 +91,7 @@ impl NativeFunction {
         })
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::PlayerLoad => "playerLoad",
             Self::PlayerStop => "playerStop",
@@ -149,7 +151,7 @@ impl InjectedScript {
         })
     }
 
-    pub(crate) fn file_name(self) -> &'static str {
+    pub(crate) const fn file_name(self) -> &'static str {
         match self {
             Self::NativeShim => "native-shim.js",
             Self::MpvPlayerBase => "mpv-player-base.js",
@@ -160,7 +162,7 @@ impl InjectedScript {
         }
     }
 
-    fn from_menu(script: MenuScript) -> InjectedScript {
+    const fn from_menu(script: MenuScript) -> Self {
         match script {
             MenuScript::SelectMenu => Self::SelectMenu,
         }
@@ -287,7 +289,7 @@ impl ExtraInfo {
         self.device_profile_json.as_deref()
     }
 
-    pub(crate) fn shared_textures_enabled(&self) -> bool {
+    pub(crate) const fn shared_textures_enabled(&self) -> bool {
         self.shared_textures_enabled
     }
 

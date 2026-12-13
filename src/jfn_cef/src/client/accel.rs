@@ -15,7 +15,7 @@ use crate::platform_ops::{FrameSize, SharedTexture};
 /// Call this only once the frame is going to be presented — it costs a `dup`
 /// per plane on Linux, and the callers ahead of it drop frames.
 #[cfg(target_os = "linux")]
-pub(crate) fn acquire(info: &AcceleratedPaintInfo) -> Option<SharedTexture> {
+pub fn acquire(info: &AcceleratedPaintInfo) -> Option<SharedTexture> {
     use std::os::fd::BorrowedFd;
 
     use crate::platform_ops::{DmabufFormat, DmabufPlane};

@@ -92,7 +92,7 @@ impl Shared {
 }
 
 /// X11 content presenter for one overlay. See the module docs.
-pub(crate) struct OverlayActor {
+pub struct OverlayActor {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }

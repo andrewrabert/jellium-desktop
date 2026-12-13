@@ -27,22 +27,22 @@ impl RefreshRate {
     /// `None` when `hz` is not finite or not greater than zero, and when the
     /// period it names is under one nanosecond.
     #[must_use]
-    pub fn from_hz(hz: f64) -> Option<RefreshRate> {
+    pub fn from_hz(hz: f64) -> Option<Self> {
         if !hz.is_finite() || hz <= 0.0 {
             return None;
         }
         // `round` is half away from zero, which is half up for a positive `hz`.
         let millihertz = (hz * MILLIHERTZ_PER_HERTZ).round() as u128;
-        RefreshRate::from_millihertz_u128(millihertz)
+        Self::from_millihertz_u128(millihertz)
     }
 
     /// `None` for a rate at or below zero.
     #[must_use]
-    pub fn from_millihertz(mhz: i32) -> Option<RefreshRate> {
-        RefreshRate::from_millihertz_u128(u128::try_from(mhz).ok()?)
+    pub fn from_millihertz(mhz: i32) -> Option<Self> {
+        Self::from_millihertz_u128(u128::try_from(mhz).ok()?)
     }
 
-    fn from_millihertz_u128(mhz: u128) -> Option<RefreshRate> {
+    fn from_millihertz_u128(mhz: u128) -> Option<Self> {
         if mhz > NANOS_PER_SECOND_MILLIHERTZ {
             return None;
         }
@@ -51,7 +51,7 @@ impl RefreshRate {
 
     /// This rate in exact millihertz.
     #[must_use]
-    pub fn millihertz(self) -> u64 {
+    pub const fn millihertz(self) -> u64 {
         self.0.get()
     }
 
@@ -76,10 +76,10 @@ pub enum RefreshSource {
 }
 
 impl RefreshSource {
-    fn rank(self) -> u8 {
+    const fn rank(self) -> u8 {
         match self {
-            RefreshSource::MpvDisplayFps => 1,
-            RefreshSource::OutputMode => 2,
+            Self::MpvDisplayFps => 1,
+            Self::OutputMode => 2,
         }
     }
 }

@@ -1,6 +1,7 @@
-//! Adapters wiring [`crate::ingest`] to the rest of the world:
-//! the global [`IngestState`], entry points for the mpv event thread,
-//! and the side-channel callbacks (display scale, window pixels,
+//! Adapters wiring [`crate::ingest`] to the rest of the world.
+//!
+//! These are the global [`IngestState`], entry points for the mpv event
+//! thread, and the side-channel callbacks (display scale, window pixels,
 //! shutdown) that don't flow through the coordinator queue.
 
 use std::sync::OnceLock;
@@ -169,7 +170,9 @@ pub fn jfn_playback_window_maximized() -> bool {
 
 /// Rebuilds the window extent from the scale the platform reports now and
 /// the host's current logical content size, then wakes the window-changed
-/// subscribers. `false` when neither a logical content size nor a stored
+/// subscribers.
+///
+/// `false` when neither a logical content size nor a stored
 /// extent is available.
 #[derive(Debug, thiserror::Error)]
 pub enum RescaleError {
@@ -222,7 +225,9 @@ pub const BACKEND_X11: u8 = jfn_platform_abi::DisplayBackend::X11 as u8;
 pub const BACKEND_WINDOWS: u8 = jfn_platform_abi::DisplayBackend::Windows as u8;
 
 /// Register the property observations whose IDs are dispatched by the
-/// ingest layer. Backend selection skips `osd-dimensions`, `fullscreen`,
+/// ingest layer.
+///
+/// Backend selection skips `osd-dimensions`, `fullscreen`,
 /// `window-maximized` and `window-id` on Wayland, X11 and Windows — the
 /// app owns the toplevel there, so the host window feeds dims and mode through the native
 /// [`jfn_platform_abi::WindowSource`] (via `notify_window_changed` →
@@ -361,7 +366,9 @@ fn invoke_shutdown_handler() {
 
 /// Spawn the [`jfn_mpv::EventLoop`] drain thread plus the ingest
 /// consumer thread that reads its receiver and routes each event through
-/// the same path [`jfn_playback_ingest_mpv_event_owned`] uses. Returns
+/// the same path [`jfn_playback_ingest_mpv_event_owned`] uses.
+///
+/// Returns
 /// `false` if the handle is not yet initialized or the threads are
 /// already running.
 #[must_use]

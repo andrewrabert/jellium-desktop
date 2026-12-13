@@ -17,6 +17,6 @@ fn lock() -> std::sync::RwLockWriteGuard<'static, iced_graphics::text::FontSyste
 
 /// Construct the process's one font system — the only filesystem font
 /// enumeration in the process — and load `bundled` as an in-memory face.
-pub(crate) fn warm(bundled: &'static [u8]) {
+pub fn warm(bundled: &'static [u8]) {
     lock().load_font(std::borrow::Cow::Borrowed(bundled));
 }

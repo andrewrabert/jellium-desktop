@@ -20,7 +20,7 @@ const WHEEL_DETENT: f32 = 120.0;
 
 /// A pointer position relative to the menu's top-left, in the unit the backend
 /// delivers it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuPoint {
     /// Physical (buffer) pixels.
     Physical { x: c_int, y: c_int },
@@ -55,7 +55,7 @@ pub struct SoftwareMenu {
 impl SoftwareMenu {
     /// # Errors
     /// Fails when the menu render runtime or thread cannot be created.
-    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
+    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<Self, MenuSpawnError> {
         let emitter = Emitter::new(surface);
         // Shaping and painting block, so they keep their own thread; its body
         // is one async loop on a runtime private to that thread.
@@ -75,7 +75,7 @@ impl SoftwareMenu {
                     source,
                 })?
         };
-        Ok(SoftwareMenu {
+        Ok(Self {
             emitter,
             thread: Mutex::new(Some(thread)),
         })
@@ -295,8 +295,8 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Emitter> {
-        Arc::new(Emitter {
+    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Self> {
+        Arc::new(Self {
             surface,
             state: Mutex::new(MenuState::default()),
             wake: Notify::new(),
@@ -363,8 +363,8 @@ struct Resolve {
 }
 
 impl Resolve {
-    fn dismissed(selection: MenuSelection) -> Resolve {
-        Resolve {
+    const fn dismissed(selection: MenuSelection) -> Self {
+        Self {
             selection,
             id: MENU_DISMISSED,
         }
@@ -420,18 +420,18 @@ enum Session {
 }
 
 impl Session {
-    fn menu(&self) -> Option<&Menu> {
+    const fn menu(&self) -> Option<&Menu> {
         match self {
-            Session::Idle => None,
-            Session::Laying(menu) => Some(menu),
-            Session::Created(live) | Session::Shown(live) => Some(&live.menu),
+            Self::Idle => None,
+            Self::Laying(menu) => Some(menu),
+            Self::Created(live) | Self::Shown(live) => Some(&live.menu),
         }
     }
 
-    fn generation(&self) -> Option<Generation> {
+    const fn generation(&self) -> Option<Generation> {
         match self {
-            Session::Idle | Session::Laying(_) => None,
-            Session::Created(live) | Session::Shown(live) => Some(live.generation),
+            Self::Idle | Self::Laying(_) => None,
+            Self::Created(live) | Self::Shown(live) => Some(live.generation),
         }
     }
 }
@@ -464,9 +464,9 @@ enum SurfaceOp {
 impl SurfaceOp {
     fn emit(self, surface: &dyn PopupSurface) {
         match self {
-            SurfaceOp::Create { generation, place } => surface.create(generation, place),
-            SurfaceOp::Present(paint) => surface.present(paint),
-            SurfaceOp::Destroy { generation, reason } => surface.destroy(generation, reason),
+            Self::Create { generation, place } => surface.create(generation, place),
+            Self::Present(paint) => surface.present(paint),
+            Self::Destroy { generation, reason } => surface.destroy(generation, reason),
         }
     }
 }

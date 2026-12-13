@@ -40,8 +40,8 @@ impl Default for Connect {
 
 impl Connect {
     #[must_use]
-    pub fn new() -> Connect {
-        Connect {
+    pub fn new() -> Self {
+        Self {
             spinner_started: Instant::now(),
         }
     }

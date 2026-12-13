@@ -16,9 +16,9 @@ mod backend;
 
 #[cfg(windows)]
 pub(crate) use backend::adapter_luid;
-pub(crate) use backend::{Importer, acquire_barrier, open_device};
+pub use backend::{Importer, acquire_barrier, open_device};
 #[cfg(target_os = "linux")]
-pub(crate) use backend::{RenderNode, adapter_matches};
+pub use backend::{RenderNode, adapter_matches};
 
 /// A shared-texture import that did not work.
 ///
@@ -27,11 +27,11 @@ pub(crate) use backend::{RenderNode, adapter_matches};
 /// surface stays usable, which is why this never reaches a caller.
 #[derive(Debug, thiserror::Error)]
 #[error("shared-texture import failed: {0}")]
-pub(crate) struct ImportFailed(pub(crate) &'static str);
+pub struct ImportFailed(pub(crate) &'static str);
 
 /// Turns a producer's frame into a texture. Each backend's importer implements
 /// it, whether or not it keeps state across frames.
-pub(crate) trait Import {
+pub trait Import {
     fn import(
         &mut self,
         device: &wgpu::Device,
@@ -40,7 +40,7 @@ pub(crate) trait Import {
 }
 
 /// One imported frame, ready to sample.
-pub(crate) struct Imported {
+pub struct Imported {
     pub(crate) texture: wgpu::Texture,
     /// The raw image handle [`acquire_barrier`] needs, where the platform has
     /// a queue-family transfer to do. `None` where it does not.
@@ -53,7 +53,7 @@ pub(crate) struct Imported {
 /// A device opened for painting, and whether it can import at all. That is the
 /// consumer half of the shared-texture question; the other half is whether this
 /// is the adapter the shared buffers are allocated on.
-pub(crate) struct Opened {
+pub struct Opened {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) import_capable: bool,

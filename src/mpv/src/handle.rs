@@ -77,7 +77,7 @@ impl Handle {
         }
     }
 
-    pub fn raw(&self) -> *mut sys::mpv_handle {
+    pub const fn raw(&self) -> *mut sys::mpv_handle {
         self.raw
     }
 

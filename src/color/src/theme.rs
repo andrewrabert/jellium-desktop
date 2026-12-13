@@ -47,7 +47,7 @@ struct ThemeColor {
 }
 
 impl ThemeColor {
-    fn resolved(&self) -> u32 {
+    const fn resolved(&self) -> u32 {
         if self.video_active {
             self.video_bg_rgb
         } else {

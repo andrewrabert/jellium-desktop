@@ -19,7 +19,7 @@ pub struct ShmBuffer {
 }
 
 impl ShmBuffer {
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             seg: 0,
             map: None,
@@ -29,15 +29,15 @@ impl ShmBuffer {
     }
 
     /// The segment registered with the server, or 0 while unmapped.
-    pub fn seg(&self) -> shm::Seg {
+    pub const fn seg(&self) -> shm::Seg {
         self.seg
     }
 
-    pub fn is_mapped(&self) -> bool {
+    pub const fn is_mapped(&self) -> bool {
         self.map.is_some()
     }
 
-    pub fn dims(&self) -> (i32, i32) {
+    pub const fn dims(&self) -> (i32, i32) {
         (self.w, self.h)
     }
 
@@ -147,9 +147,9 @@ pub static GATE: Mutex<TransitionGate> = Mutex::new(TransitionGate::new());
 /// X11's resize-transition gate: it captures the published parent size when a
 /// transition begins, so a stale-size frame is dropped until the window
 /// settles.
-pub(crate) struct X11ResizeGate;
+pub struct X11ResizeGate;
 
-pub(crate) static X11_RESIZE_GATE: X11ResizeGate = X11ResizeGate;
+pub static X11_RESIZE_GATE: X11ResizeGate = X11ResizeGate;
 
 impl jfn_platform_abi::ResizeGate for X11ResizeGate {
     fn begin(&self) {
@@ -178,19 +178,19 @@ impl jfn_platform_abi::ResizeGate for X11ResizeGate {
 static CONN: OnceLock<Arc<xcb::Connection>> = OnceLock::new();
 pub static X11RB_CONN: OnceLock<Arc<RustConnection>> = OnceLock::new();
 
-pub(crate) fn set_host_services(h: HostServices) -> bool {
+pub fn set_host_services(h: HostServices) -> bool {
     HOST.set(h).is_ok()
 }
 
-pub(crate) fn host() -> Option<&'static HostServices> {
+pub fn host() -> Option<&'static HostServices> {
     HOST.get()
 }
 
-pub(crate) fn set_paint_services(p: PaintServices) -> bool {
+pub fn set_paint_services(p: PaintServices) -> bool {
     PAINT.set(p).is_ok()
 }
 
-pub(crate) fn paint() -> Option<&'static PaintServices> {
+pub fn paint() -> Option<&'static PaintServices> {
     PAINT.get()
 }
 
@@ -198,7 +198,7 @@ fn parent_cell() -> &'static ArcSwapOption<PublishedParent> {
     PARENT.get_or_init(ArcSwapOption::empty)
 }
 
-pub(crate) fn publish_parent(parent: PublishedParent) {
+pub fn publish_parent(parent: PublishedParent) {
     parent_cell().store(Some(Arc::new(parent)));
 }
 
@@ -213,7 +213,7 @@ fn overlay_windows_cell() -> &'static ArcSwap<Vec<u32>> {
 }
 
 /// Publish the live overlay window ids. Called only by the geometry thread.
-pub(crate) fn publish_overlay_windows(windows: Vec<u32>) {
+pub fn publish_overlay_windows(windows: Vec<u32>) {
     overlay_windows_cell().store(Arc::new(windows));
 }
 
@@ -222,7 +222,7 @@ pub fn overlay_windows() -> Arc<Vec<u32>> {
     overlay_windows_cell().load_full()
 }
 
-pub(crate) fn open_xcb_connection() -> Result<Arc<xcb::Connection>, String> {
+pub fn open_xcb_connection() -> Result<Arc<xcb::Connection>, String> {
     let conn = xcb::Connection::connect(None)
         .map(|(conn, _)| Arc::new(conn))
         .map_err(|e| format!("{e:?}"))?;
@@ -231,7 +231,7 @@ pub(crate) fn open_xcb_connection() -> Result<Arc<xcb::Connection>, String> {
     Ok(conn)
 }
 
-pub(crate) fn xcb_conn() -> Option<Arc<xcb::Connection>> {
+pub fn xcb_conn() -> Option<Arc<xcb::Connection>> {
     CONN.get().cloned()
 }
 
@@ -239,7 +239,7 @@ pub fn x11rb_conn() -> Option<Arc<RustConnection>> {
     X11RB_CONN.get().cloned()
 }
 
-pub(crate) fn raw_xcb_connection() -> Option<NonNull<c_void>> {
+pub fn raw_xcb_connection() -> Option<NonNull<c_void>> {
     let conn = CONN.get()?;
     NonNull::new(conn.get_raw_conn().cast::<c_void>())
 }

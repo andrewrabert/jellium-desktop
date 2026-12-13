@@ -410,7 +410,9 @@ pub(crate) fn query_parent_geometry_x11rb(
     ))
 }
 
-/// Platform init. Opens the control/interop connections, finds the ARGB
+/// Platform init.
+///
+/// Opens the control/interop connections, finds the ARGB
 /// visual, completes the state seeded by [`ensure_host_window`], and starts
 /// the input thread. mpv is already up and embedded in the video host by the time this
 /// runs.
@@ -506,15 +508,10 @@ pub async fn cleanup() -> Result<(), jfn_platform_abi::DetachError> {
     // Stop every surviving content actor (frees content GCs + SHM + GPU
     // resources on the content connection). Structure teardown (unmap/destroy)
     // rides on the geometry thread's shutdown + the top-level connection close.
-    let records: Vec<_> = crate::registry::registry()
-        .lock()
-        .drain()
-        .map(|(_, record)| record)
-        .collect();
-    let actors: Vec<_> = records
-        .into_iter()
-        .map(|record| DetachError::joined("X11 overlay worker", record.actor.shutdown()))
-        .collect();
+    let records = crate::registry::registry().lock().drain();
+    let actors = DetachError::first(
+        records.map(|record| DetachError::joined("X11 overlay worker", record.actor.shutdown())),
+    );
 
     jfn_linux_util::dbus::shutdown().await;
     let geometry = DetachError::joined("X11 geometry", crate::geometry::cleanup());
@@ -533,7 +530,7 @@ pub async fn cleanup() -> Result<(), jfn_platform_abi::DetachError> {
     }
 
     let proxy = DetachError::joined("X11 proxy accept loop", crate::mpv_proxy::stop().await);
-    DetachError::first(actors.into_iter().chain([geometry, input, proxy]))
+    DetachError::first([actors, geometry, input, proxy])
 }
 
 /// The primary screen's pixel extent, read on a short-lived connection to the
