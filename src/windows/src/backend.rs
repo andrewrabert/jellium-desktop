@@ -339,16 +339,12 @@ impl Platform for WindowsPlatform {
         true
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        _placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
-        let s = crate::render::alloc();
-        // Applied before the call returns; there is no acknowledgement to
-        // wait for.
-        let _applied = crate::render::set_visibility(s, initial);
-        s
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        crate::render::alloc(jfn_platform_abi::Overlay::Web)
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        crate::render::alloc(jfn_platform_abi::Overlay::Shell)
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
@@ -374,11 +370,6 @@ impl Platform for WindowsPlatform {
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         crate::render::set_visibility(s, visibility)
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        crate::render::apply_stack(ordered)
-            .map_err(|e| jfn_platform_abi::StackError::new("Windows restack AddVisual", e))
     }
 
     fn menu_delivery(&self, kind: MenuKind) -> MenuDelivery<'_> {

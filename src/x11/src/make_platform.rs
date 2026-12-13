@@ -81,18 +81,22 @@ impl Platform for X11Platform {
         Ok(())
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        _placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
         // Surfaces exist from platform init on; before it there is nothing to
         // present one with.
-        let Some(gpu) = self.gpu.get() else {
-            tracing::error!(target: "Platform", "surface allocated before platform init");
-            return SurfaceHandle::NONE;
-        };
-        surface::alloc_surface(initial, std::sync::Arc::clone(gpu)).to_handle()
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(
+            surface::alloc_surface(jfn_platform_abi::Overlay::Web, std::sync::Arc::clone(gpu))
+                .to_handle(),
+        )
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(
+            surface::alloc_surface(jfn_platform_abi::Overlay::Shell, std::sync::Arc::clone(gpu))
+                .to_handle(),
+        )
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
@@ -121,11 +125,6 @@ impl Platform for X11Platform {
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         surface::set_visibility(SurfaceId::from_handle(s), visibility)
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        let ids: Vec<SurfaceId> = ordered.iter().map(|&h| SurfaceId::from_handle(h)).collect();
-        surface::apply_stack(&ids)
     }
 
     fn menu_delivery(

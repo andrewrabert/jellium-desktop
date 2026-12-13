@@ -187,8 +187,6 @@ unsafe fn create_content_layer(
 
         view.setLayer(Some(&layer));
 
-        // addSubview:positioned:relativeTo: — order applied by
-        // macos_apply_stack later; positionAbove=nil here.
         // SAFETY: `content_view` is the window's contentView.
         let content_view: &NSView = &*content_view.cast::<NSView>();
         content_view.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, None);
@@ -204,15 +202,19 @@ unsafe fn create_content_layer(
 // =====================================================================
 
 /// `gpu` is the process's GPU device; the surface's painter is built on it.
-pub fn macos_alloc_surface(initial: Visibility, gpu: Arc<Surfaces>) -> *mut c_void {
+pub fn macos_alloc_surface(overlay: jfn_platform_abi::Overlay, gpu: Arc<Surfaces>) -> *mut c_void {
     // Allocate the Surface up front; the AppKit setup happens on the
     // main thread but writes into this stable heap address.
     let surf_ptr = Box::into_raw(Box::new(Surface::new(gpu)));
-    // Register before the bounce, so the pointer is live for as long as the
-    // handle is public. `register`, not `add_live`: this platform derives its
-    // main surface from `stack.first()`, and seeding `main` here would change
-    // is-main before the first stack apply.
-    G_SURFACE_STACK.lock().register(SurfacePtr(surf_ptr));
+    {
+        let mut stack = G_SURFACE_STACK.lock();
+        stack.register(SurfacePtr(surf_ptr));
+        let order = match overlay {
+            jfn_platform_abi::Overlay::Web => [&[SurfacePtr(surf_ptr)], stack.stack()].concat(),
+            jfn_platform_abi::Overlay::Shell => [stack.stack(), &[SurfacePtr(surf_ptr)]].concat(),
+        };
+        stack.replace_stack(&order);
+    }
 
     let s_addr = surf_ptr as usize;
     run_on_main_sync(move || unsafe {
@@ -225,12 +227,57 @@ pub fn macos_alloc_surface(initial: Visibility, gpu: Arc<Surfaces>) -> *mut c_vo
             return;
         }
         let frame: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
-        let (view, layer) =
-            create_content_layer(content_view, frame, crate::backend::macos_scale(), initial);
+        let (view, layer) = create_content_layer(
+            content_view,
+            frame,
+            crate::backend::macos_scale(),
+            Visibility::Hidden,
+        );
         let surf = &mut *(s_addr as *mut Surface);
         surf.view = view;
         surf.layer = layer;
     });
+    let apply = move || unsafe {
+        let order: Vec<usize> = G_SURFACE_STACK
+            .lock()
+            .stack()
+            .iter()
+            .map(|p| p.0 as usize)
+            .collect();
+        let win = jfn_macos_get_window();
+        if win.is_null() {
+            return;
+        }
+        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
+        if content_view.is_null() {
+            return;
+        }
+        let mut prev: *mut AnyObject = ptr::null_mut();
+        for raw in &order {
+            let s_ptr = *raw as *mut Surface;
+            let view = (*s_ptr).view;
+            if view.is_null() {
+                continue;
+            }
+            let _: () = objc2::msg_send![
+                content_view,
+                addSubview: view,
+                positioned: 1u64,
+                relativeTo: prev,
+            ];
+            prev = view;
+        }
+        let input_view = jfn_macos_get_input_view();
+        if !input_view.is_null() {
+            let _: () = objc2::msg_send![
+                content_view,
+                addSubview: input_view,
+                positioned: 1u64,
+                relativeTo: prev,
+            ];
+        }
+    };
+    run_on_main_sync(apply);
     surf_ptr as *mut c_void
 }
 
@@ -475,73 +522,6 @@ pub fn macos_set_surface_visibility(s: *mut c_void, visibility: Visibility) -> V
         });
     }
     VisibilityCommit::issued(visibility, Ack::immediate())
-}
-
-pub fn macos_apply_stack(ordered: *const *mut c_void, n: usize) {
-    // Copy the order into a Vec<usize> we can move into the closure.
-    let order: Vec<usize> = if ordered.is_null() || n == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(ordered, n) }
-            .iter()
-            .map(|p| *p as usize)
-            .collect()
-    };
-
-    let apply = move || unsafe {
-        // Drop anything the caller named that is not (or is no longer) ours,
-        // so the views below are only dereferenced for live surfaces.
-        let order: Vec<usize> = {
-            let mut stack = G_SURFACE_STACK.lock();
-            let order: Vec<usize> = order
-                .iter()
-                .copied()
-                .filter(|p| stack.live().contains(&SurfacePtr(*p as *mut Surface)))
-                .collect();
-            let ordered: Vec<SurfacePtr> = order
-                .iter()
-                .map(|p| SurfacePtr(*p as *mut Surface))
-                .collect();
-            stack.replace_stack(&ordered);
-            order
-        };
-        let win = jfn_macos_get_window();
-        if win.is_null() {
-            return;
-        }
-        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-        if content_view.is_null() {
-            return;
-        }
-        let mut prev: *mut AnyObject = ptr::null_mut();
-        for raw in &order {
-            let s_ptr = *raw as *mut Surface;
-            let view = (*s_ptr).view;
-            if view.is_null() {
-                continue;
-            }
-            // NSWindowAbove == 1.
-            let _: () = objc2::msg_send![
-                content_view,
-                addSubview: view,
-                positioned: 1u64,
-                relativeTo: prev,
-            ];
-            prev = view;
-        }
-        // Keep the input view on top of every CefLayer.
-        let input_view = jfn_macos_get_input_view();
-        if !input_view.is_null() {
-            let _: () = objc2::msg_send![
-                content_view,
-                addSubview: input_view,
-                positioned: 1u64,
-                relativeTo: prev,
-            ];
-        }
-    };
-    // The order must be applied before the caller proceeds — use sync.
-    run_on_main_sync(apply);
 }
 
 // =====================================================================

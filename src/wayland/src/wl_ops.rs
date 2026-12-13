@@ -25,11 +25,8 @@ fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
 
 /// The returned pointer is stable for the surface's lifetime; the caller owns
 /// it until `free_surface`.
-fn new_boxed(
-    visibility: Visibility,
-    placement: jfn_platform_abi::SurfacePlacement,
-) -> *mut PlatformSurface {
-    Box::into_raw(Box::new(PlatformSurface::new(visibility, placement)))
+fn new_boxed(visibility: Visibility, overlay: jfn_platform_abi::Overlay) -> *mut PlatformSurface {
+    Box::into_raw(Box::new(PlatformSurface::new(visibility, overlay)))
 }
 
 unsafe fn drop_boxed(p: *mut PlatformSurface) {
@@ -48,14 +45,11 @@ unsafe fn surface_mut<'a>(p: *mut PlatformSurface) -> &'a mut PlatformSurface {
 
 pub fn alloc_surface(
     rt: &'static WlRuntime,
-    initial: Visibility,
-    placement: jfn_platform_abi::SurfacePlacement,
-) -> *mut PlatformSurface {
+    overlay: jfn_platform_abi::Overlay,
+) -> Result<*mut PlatformSurface, jfn_platform_abi::AllocError> {
     // Take the lock before allocating: bailing out afterwards would leak the box.
-    let Some(mut st) = core(rt) else {
-        return std::ptr::null_mut();
-    };
-    let ptr = new_boxed(initial, placement);
+    let mut st = core(rt).ok_or(jfn_platform_abi::AllocError)?;
+    let ptr = new_boxed(Visibility::Hidden, overlay);
     // SAFETY: ptr is freshly heap-allocated; no aliases yet.
     let s = unsafe { surface_mut(ptr) };
 
@@ -85,9 +79,19 @@ pub fn alloc_surface(
         &mut st,
         crate::scene::SceneEvent::LayerAdded(crate::scene::LayerId(ptr as usize)),
     );
+    match overlay {
+        jfn_platform_abi::Overlay::Web => st.stack.insert(0, ptr),
+        jfn_platform_abi::Overlay::Shell => st.stack.push(ptr),
+    }
+    let order = st
+        .stack
+        .iter()
+        .map(|p| crate::scene::LayerId(*p as usize))
+        .collect();
+    crate::scene::dispatch(rt, &mut st, crate::scene::SceneEvent::Order(order));
     drop(st);
     rt.root().request_present();
-    ptr
+    Ok(ptr)
 }
 
 pub fn free_surface(
@@ -137,29 +141,6 @@ pub fn free_surface(
     joined
 }
 
-/// Applies the whole order, bottom first, replacing whatever was applied before.
-pub fn restack(
-    rt: &'static WlRuntime,
-    ordered: &[*mut PlatformSurface],
-) -> Result<(), Unrepresentable> {
-    let Some(mut st) = core(rt) else {
-        return Ok(());
-    };
-    st.stack.clear();
-    st.stack.extend_from_slice(ordered);
-    let placed = match rt.window().window_extent() {
-        Some(extent) => place_all(ordered, extent),
-        None => Ok(()),
-    };
-    let order: Vec<crate::scene::LayerId> = ordered
-        .iter()
-        .filter(|p| !p.is_null())
-        .map(|p| crate::scene::LayerId(*p as usize))
-        .collect();
-    crate::scene::dispatch(rt, &mut st, crate::scene::SceneEvent::Order(order));
-    placed
-}
-
 // =====================================================================
 // visibility
 // =====================================================================
@@ -206,11 +187,9 @@ fn covered(
     extent: crate::window_state::PublishedWindow,
 ) -> Result<Covered, Unrepresentable> {
     let (logical, physical) = (extent.logical(), extent.physical());
-    let top = match s.placement {
-        jfn_platform_abi::SurfacePlacement::Window => 0,
-        jfn_platform_abi::SurfacePlacement::BelowTitlebar => {
-            extent.web_top().unwrap_or(0).clamp(0, logical.h())
-        }
+    let top = match s.overlay {
+        jfn_platform_abi::Overlay::Shell => 0,
+        jfn_platform_abi::Overlay::Web => extent.web_top().unwrap_or(0).clamp(0, logical.h()),
     };
     let top_physical = extent.scale().to_physical(top)?.clamp(0, physical.h());
     Ok(Covered {

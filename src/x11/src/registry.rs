@@ -201,9 +201,11 @@ pub fn registry() -> &'static Mutex<SurfaceRegistry> {
 /// CEF-facing structure op enqueues one and wakes the geometry thread; there is
 /// no timer.
 pub enum GeometryCommand {
-    /// Create the window for a reserved id and hand its [`ContentSurface`] to
-    /// the actor. The surface is born at `initial`.
-    Create { id: SurfaceId, initial: Visibility },
+    Create {
+        id: SurfaceId,
+        initial: Visibility,
+        overlay: jfn_platform_abi::Overlay,
+    },
     /// Destroy the window for a freed id (its actor is already stopped).
     Destroy { id: SurfaceId },
     /// Set the surface's visibility (the FSM folds it into map/unmap).
@@ -211,8 +213,6 @@ pub enum GeometryCommand {
         id: SurfaceId,
         visibility: Visibility,
     },
-    /// Replace the bottom-to-top overlay z-order.
-    SetOrder { ids: Vec<SurfaceId> },
     /// Reserve `top_physical` pixels at the top of the window for the shell
     /// overlay; the surface is placed and sized below them.
     SetTopInset { id: SurfaceId, top_physical: c_int },
@@ -312,7 +312,6 @@ mod tests {
         let mut sm: SlotMap<SurfaceId, u32> = SlotMap::with_key();
         let id = sm.insert(7);
         let handle = id.to_handle();
-        assert!(!handle.is_none());
         assert_eq!(SurfaceId::from_handle(handle), id);
     }
 

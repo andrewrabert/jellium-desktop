@@ -673,9 +673,9 @@ pub struct SurfaceSize {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SurfacePlacement {
-    Window,
-    BelowTitlebar,
+pub enum Overlay {
+    Web,
+    Shell,
 }
 
 pub(crate) fn mpv_reconcile_size(

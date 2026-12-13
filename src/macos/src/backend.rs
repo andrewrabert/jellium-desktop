@@ -447,7 +447,6 @@ pub fn macos_open_external_url(url: &str) {
 // =====================================================================
 // CAMetalLayer-based per-surface compositor. Owns:
 //   - the per-surface state (NSView + CAMetalLayer + cached input texture)
-//   - the surface stack (bottom-to-top, set by macos_apply_stack)
 //   - the Metal device / queue / pipeline (lazy-init on first alloc)
 //   - the expected-size transition gate (MacosResizeGate / transition
 //     clear-on-match in macos_surface_present)
@@ -458,9 +457,8 @@ pub fn macos_open_external_url(url: &str) {
 // kIOSurfaceColorSpace tag (falls back to sRGB).
 // =====================================================================
 use crate::compositor::{
-    macos_alloc_surface, macos_apply_stack, macos_free_surface, macos_set_surface_visibility,
-    macos_surface_present, macos_surface_present_software, macos_surface_resize,
-    macos_surface_window_target,
+    macos_alloc_surface, macos_free_surface, macos_set_surface_visibility, macos_surface_present,
+    macos_surface_present_software, macos_surface_resize, macos_surface_window_target,
 };
 
 // =====================================================================
@@ -573,18 +571,22 @@ impl Platform for MacosPlatform {
         true
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        _placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
         // Surfaces exist from platform init on; before it there is nothing to
         // present one with.
-        let Some(gpu) = self.gpu.get() else {
-            tracing::error!(target: "Platform", "surface allocated before platform init");
-            return SurfaceHandle::NONE;
-        };
-        SurfaceHandle::from_ptr(macos_alloc_surface(initial, std::sync::Arc::clone(gpu)))
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(SurfaceHandle::from_ptr(macos_alloc_surface(
+            jfn_platform_abi::Overlay::Web,
+            std::sync::Arc::clone(gpu),
+        )))
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(SurfaceHandle::from_ptr(macos_alloc_surface(
+            jfn_platform_abi::Overlay::Shell,
+            std::sync::Arc::clone(gpu),
+        )))
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
@@ -622,13 +624,6 @@ impl Platform for MacosPlatform {
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         macos_set_surface_visibility(s.as_ptr(), visibility)
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        // `SurfaceHandle` is `#[repr(transparent)]` over `*mut c_void`, so the
-        // slice pointer reinterprets directly.
-        macos_apply_stack(ordered.as_ptr() as *const *mut c_void, ordered.len());
-        Ok(())
     }
 
     fn menu_delivery(&self, _kind: MenuKind) -> MenuDelivery<'_> {
