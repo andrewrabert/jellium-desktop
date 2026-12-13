@@ -1,5 +1,5 @@
 use crate::cef_object::CefObject;
-use cef::{EventFlags, ImplRunContextMenuCallback, MenuId, RunContextMenuCallback};
+use cef::{EventFlags, ImplRunContextMenuCallback, RunContextMenuCallback};
 use std::os::raw::{c_int, c_void};
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ impl Inner {
         }
         let pending = self.take_pending_menu_callback();
         // Ids below USER_FIRST are CEF built-in commands; only cont() executes them.
-        if u32::try_from(id).is_ok_and(|id| id < MenuId::USER_FIRST.get_raw()) {
+        if (0..cef::sys::cef_menu_id_t::MENU_ID_USER_FIRST as c_int).contains(&id) {
             if let Some(cb) = pending {
                 cb.cont(id, EventFlags::default());
             }
