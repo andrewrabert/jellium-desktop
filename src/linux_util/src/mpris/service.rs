@@ -44,7 +44,7 @@ impl Content {
     }
 }
 
-fn status_name(s: projection::MprisStatus) -> &'static str {
+const fn status_name(s: projection::MprisStatus) -> &'static str {
     match s {
         projection::MprisStatus::Playing => "Playing",
         projection::MprisStatus::Paused => "Paused",
@@ -176,19 +176,19 @@ impl Root {
     }
 
     #[zbus(property)]
-    fn identity(&self) -> &'static str {
+    const fn identity(&self) -> &'static str {
         self.identity
     }
     #[zbus(property)]
-    fn can_quit(&self) -> bool {
+    const fn can_quit(&self) -> bool {
         self.offers.window.quit
     }
     #[zbus(property)]
-    fn can_raise(&self) -> bool {
+    const fn can_raise(&self) -> bool {
         self.offers.window.raise
     }
     #[zbus(property)]
-    fn can_set_fullscreen(&self) -> bool {
+    const fn can_set_fullscreen(&self) -> bool {
         self.offers.window.set_fullscreen
     }
     #[zbus(property)]
@@ -199,7 +199,7 @@ impl Root {
         )
     }
     #[zbus(property)]
-    fn has_track_list(&self) -> bool {
+    const fn has_track_list(&self) -> bool {
         self.offers.track_list
     }
     #[zbus(property)]
@@ -288,11 +288,11 @@ impl Player {
         ))
     }
     #[zbus(property)]
-    fn minimum_rate(&self) -> f64 {
+    const fn minimum_rate(&self) -> f64 {
         self.rates.min
     }
     #[zbus(property)]
-    fn maximum_rate(&self) -> f64 {
+    const fn maximum_rate(&self) -> f64 {
         self.rates.max
     }
     #[zbus(property)]
@@ -333,7 +333,7 @@ impl Player {
     }
 }
 
-pub(crate) enum Work {
+pub enum Work {
     Start {
         service_name: String,
     },
@@ -369,7 +369,7 @@ async fn next_event(
     }
 }
 
-pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
+pub async fn run(mut rx: UnboundedReceiver<Work>) {
     let (requests_tx, mut requests) = unbounded_channel();
     let mut bus: Option<Bus> = None;
     let mut events: Option<UnboundedReceiver<PlaybackEvent>> = None;

@@ -45,7 +45,7 @@ fn lookup(url_path: &str) -> Option<&'static Embedded> {
 // ---- SchemeHandlerFactory --------------------------------------------------
 
 #[derive(Clone)]
-pub(crate) struct JfnSchemeFactoryBuilder {
+pub struct JfnSchemeFactoryBuilder {
     cef: CefObject<cef::sys::_cef_scheme_handler_factory_t, Self>,
 }
 
@@ -113,14 +113,14 @@ impl cef::ImplSchemeHandlerFactory for JfnSchemeFactoryBuilder {
 // ---- ResourceHandler -------------------------------------------------------
 
 #[derive(Clone)]
-pub(crate) struct JfnResourceHandler {
+pub struct JfnResourceHandler {
     bytes: Arc<Vec<u8>>,
     mime: &'static str,
     offset: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
-pub(crate) struct JfnResourceHandlerBuilder {
+pub struct JfnResourceHandlerBuilder {
     inner: JfnResourceHandler,
     cef: CefObject<cef::sys::_cef_resource_handler_t, Self>,
 }
@@ -201,7 +201,7 @@ impl cef::ImplResourceHandler for JfnResourceHandlerBuilder {
 
 // ---- registration ----------------------------------------------------------
 
-pub(crate) fn register() {
+pub fn register() {
     let scheme = CefString::from("app");
     let domain = CefString::from("");
     register_scheme_handler_factory(

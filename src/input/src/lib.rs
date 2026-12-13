@@ -57,7 +57,7 @@ const MBT_LEFT: c_int = 0;
 const MBT_MIDDLE: c_int = 1;
 const MBT_RIGHT: c_int = 2;
 
-fn cef_button(button_code: u32) -> Option<c_int> {
+const fn cef_button(button_code: u32) -> Option<c_int> {
     match button_code {
         buttons::BTN_LEFT => Some(MBT_LEFT),
         buttons::BTN_RIGHT => Some(MBT_RIGHT),

@@ -15,7 +15,7 @@ use crate::paint_override::X11PaintOverride;
 static RESOLVED: OnceLock<PaintTier> = OnceLock::new();
 
 /// The app's compositor tier, resolved down the dmabuf → gpu → shm chain.
-pub(crate) struct PaintTier {
+pub struct PaintTier {
     /// Whether CEF should produce shared textures: both halves of the question
     /// answered yes.
     pub use_dmabuf: bool,
@@ -64,21 +64,21 @@ impl PaintTier {
 
 /// Resolve the paint tier and store it. Must run before the mpv proxy repoints
 /// `DISPLAY` — see module docs. Idempotent.
-pub(crate) fn resolve_and_store(gpu: &Surfaces) {
+pub fn resolve_and_store(gpu: &Surfaces) {
     let _ = RESOLVED.set(PaintTier::resolve(gpu));
 }
 
 /// The resolved paint tier, set once and never replaced.
-pub(crate) fn resolved() -> Option<&'static PaintTier> {
+pub fn resolved() -> Option<&'static PaintTier> {
     RESOLVED.get()
 }
 
 /// Whether the paint tier has been resolved. Used as an ordering tripwire.
-pub(crate) fn is_resolved() -> bool {
+pub fn is_resolved() -> bool {
     RESOLVED.get().is_some()
 }
 
-fn paint_name(mode: X11PaintOverride) -> &'static str {
+const fn paint_name(mode: X11PaintOverride) -> &'static str {
     match mode {
         X11PaintOverride::Dmabuf => "dmabuf",
         X11PaintOverride::Gpu => "gpu",

@@ -33,7 +33,7 @@ pub enum PlaybackPhase {
 impl PlaybackPhase {
     /// Whether media is loaded: every phase but `Stopped`.
     #[must_use]
-    pub fn is_active(self) -> bool {
+    pub const fn is_active(self) -> bool {
         matches!(self, Self::Starting | Self::Playing | Self::Paused)
     }
 }
@@ -46,7 +46,7 @@ pub enum EndReason {
     Canceled = 2,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaMetadata {
     pub id: String,
     pub title: String,
@@ -60,7 +60,7 @@ pub struct MediaMetadata {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackBufferedRange {
     pub start_ticks: i64,
     pub end_ticks: i64,

@@ -32,17 +32,17 @@ impl Command {
     }
 
     #[must_use]
-    pub fn as_ptr(&self) -> *mut *const c_char {
+    pub const fn as_ptr(&self) -> *mut *const c_char {
         self.ptrs.as_ptr().cast_mut()
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.storage.len()
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.storage.is_empty()
     }
 }

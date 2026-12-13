@@ -185,7 +185,9 @@ fn report_web_focus(report: impl FnOnce(&mut WebFocus)) {
     focus.published = Some(belief);
 }
 
-/// The browser behind the web sink became live. A browser holds no focus of
+/// The browser behind the web sink became live.
+///
+/// A browser holds no focus of
 /// the router's until it is told one, so the belief the two reports imply is
 /// handed to it here — including one published while no live sink existed,
 /// which reached nothing.

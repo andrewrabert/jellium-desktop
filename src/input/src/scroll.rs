@@ -82,8 +82,8 @@ impl ScrollAccum {
             self.ax += dx;
             self.ay += dy;
         } else {
-            self.ax += dx * PIXELS_PER_TICK;
-            self.ay += dy * PIXELS_PER_TICK;
+            self.ax = dx.mul_add(PIXELS_PER_TICK, self.ax);
+            self.ay = dy.mul_add(PIXELS_PER_TICK, self.ay);
         }
         self.pending = true;
         if self.flush_scheduled {

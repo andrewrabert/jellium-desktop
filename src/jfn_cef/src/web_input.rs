@@ -145,6 +145,6 @@ impl WebInput for WebSink {
     }
 }
 
-pub(crate) fn install() {
+pub fn install() {
     jfn_input::install_web(Box::new(WebSink));
 }

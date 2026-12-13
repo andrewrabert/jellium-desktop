@@ -38,7 +38,7 @@ fn raw() -> *mut sys::mpv_handle {
     crate::boot::current_raw_handle().unwrap_or(std::ptr::null_mut())
 }
 
-unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a CStr> {
+const unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a CStr> {
     if p.is_null() {
         None
     } else {
@@ -248,7 +248,9 @@ pub fn jfn_mpv_wakeup() {
     }
 }
 
-/// Install a C-style wakeup callback against the singleton mpv handle. The
+/// Install a C-style wakeup callback against the singleton mpv handle.
+///
+/// The
 /// callback fires from a foreign thread whenever libmpv queues a new
 /// event; per the libmpv docs it must return promptly and call no
 /// blocking API.
@@ -550,7 +552,9 @@ pub unsafe fn jfn_mpv_set_geometry(g: *const c_char) {
 pub const BACKGROUND_COLOR_REPLY: crate::event::ReplyUserdata = 1;
 
 /// Enqueues an async read of mpv's `background-color` on the core dispatch
-/// queue; never parks the caller on mpv's core lock. No-op without a live
+/// queue; never parks the caller on mpv's core lock.
+///
+/// No-op without a live
 /// handle. The answer arrives as a `GetPropertyReply` tagged
 /// [`BACKGROUND_COLOR_REPLY`]; decode it with
 /// [`background_color_from_reply`].

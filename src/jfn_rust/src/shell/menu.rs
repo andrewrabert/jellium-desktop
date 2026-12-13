@@ -25,37 +25,37 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; 6] = [
-        Item::Undo,
-        Item::Redo,
-        Item::Cut,
-        Item::Copy,
-        Item::Paste,
-        Item::SelectAll,
+    pub const ALL: [Self; 6] = [
+        Self::Undo,
+        Self::Redo,
+        Self::Cut,
+        Self::Copy,
+        Self::Paste,
+        Self::SelectAll,
     ];
 
     #[must_use]
-    pub fn command(self) -> jfn_input::EditCommand {
+    pub const fn command(self) -> jfn_input::EditCommand {
         use jfn_input::EditCommand as E;
         match self {
-            Item::Undo => E::Undo,
-            Item::Redo => E::Redo,
-            Item::Cut => E::Cut,
-            Item::Copy => E::Copy,
-            Item::Paste => E::Paste,
-            Item::SelectAll => E::SelectAll,
+            Self::Undo => E::Undo,
+            Self::Redo => E::Redo,
+            Self::Cut => E::Cut,
+            Self::Copy => E::Copy,
+            Self::Paste => E::Paste,
+            Self::SelectAll => E::SelectAll,
         }
     }
 
     #[must_use]
-    pub fn label(self, strings: &Strings) -> &'static str {
+    pub const fn label(self, strings: &Strings) -> &'static str {
         match self {
-            Item::Undo => strings.undo,
-            Item::Redo => strings.redo,
-            Item::Cut => strings.cut,
-            Item::Copy => strings.copy,
-            Item::Paste => strings.paste,
-            Item::SelectAll => strings.select_all,
+            Self::Undo => strings.undo,
+            Self::Redo => strings.redo,
+            Self::Cut => strings.cut,
+            Self::Copy => strings.copy,
+            Self::Paste => strings.paste,
+            Self::SelectAll => strings.select_all,
         }
     }
 
@@ -64,28 +64,28 @@ impl Item {
     pub fn enabled(self, field: &Snapshot) -> bool {
         let edit = field.edit;
         match self {
-            Item::Undo => edit.undo,
-            Item::Redo => edit.redo,
-            Item::Cut | Item::Copy => edit.text == jfn_input::FieldText::Selected,
-            Item::Paste => true,
-            Item::SelectAll => edit.text != jfn_input::FieldText::Empty,
+            Self::Undo => edit.undo,
+            Self::Redo => edit.redo,
+            Self::Cut | Self::Copy => edit.text == jfn_input::FieldText::Selected,
+            Self::Paste => true,
+            Self::SelectAll => edit.text != jfn_input::FieldText::Empty,
         }
     }
 
-    fn id(self) -> c_int {
+    const fn id(self) -> c_int {
         MENU_ID_EDIT_FIRST
             + match self {
-                Item::Undo => 0,
-                Item::Redo => 1,
-                Item::Cut => 2,
-                Item::Copy => 3,
-                Item::Paste => 4,
-                Item::SelectAll => 5,
+                Self::Undo => 0,
+                Self::Redo => 1,
+                Self::Cut => 2,
+                Self::Copy => 3,
+                Self::Paste => 4,
+                Self::SelectAll => 5,
             }
     }
 
-    fn from_id(id: c_int) -> Option<Item> {
-        Item::ALL.into_iter().find(|item| item.id() == id)
+    fn from_id(id: c_int) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.id() == id)
     }
 }
 

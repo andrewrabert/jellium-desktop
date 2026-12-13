@@ -30,7 +30,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn of(id: Id, bounds: Rectangle, state: &State) -> Snapshot {
+    pub(crate) fn of(id: Id, bounds: Rectangle, state: &State) -> Self {
         let origin = state.origin();
         let translation = iced_core::Vector::new(bounds.x + origin.x, bounds.y + origin.y);
         let selection = state.selection();
@@ -43,7 +43,7 @@ impl Snapshot {
                 (None, false) => jfn_input::FieldText::Unselected,
             },
         };
-        Snapshot {
+        Self {
             id,
             bounds,
             focused: state.is_focused(),
@@ -73,10 +73,10 @@ impl Fields {
     pub fn collect<'a, Message: 'a>(
         ui: &mut UserInterface<'a, Message, Theme, iced_wgpu::Renderer>,
         renderer: &iced_wgpu::Renderer,
-    ) -> Fields {
+    ) -> Self {
         let mut collect = Collect(Vec::new());
         ui.operate(renderer, &mut collect);
-        Fields(collect.0)
+        Self(collect.0)
     }
 
     /// The innermost field containing `at`; fields do not nest, so this is the
@@ -126,8 +126,8 @@ pub struct Apply {
 impl Apply {
     /// Leaves keyboard focus where it is.
     #[must_use]
-    pub fn act(id: Id, act: Act) -> Apply {
-        Apply {
+    pub const fn act(id: Id, act: Act) -> Self {
+        Self {
             id,
             focus: false,
             act: Some(act),
@@ -138,8 +138,8 @@ impl Apply {
     /// Takes keyboard focus to the named field and off every other focusable
     /// widget, and applies `act` when there is one.
     #[must_use]
-    pub fn focus(id: Id, act: Option<Act>) -> Apply {
-        Apply {
+    pub const fn focus(id: Id, act: Option<Act>) -> Self {
+        Self {
             id,
             focus: true,
             act,
@@ -178,7 +178,7 @@ impl Operation for Apply {
         let Some(state) = state.downcast_mut::<State>() else {
             return;
         };
-        let Apply { act, produced, .. } = self;
+        let Self { act, produced, .. } = self;
         let Some(act) = act.as_ref() else {
             return;
         };
@@ -187,17 +187,21 @@ impl Operation for Apply {
 }
 
 /// Whether a right press inside a shell field takes keyboard focus to it, per
-/// ADR 0012. Windows and macOS focus the field whether the press landed inside
+/// ADR 0012.
+///
+/// Windows and macOS focus the field whether the press landed inside
 /// the current selection or outside it; Wayland and X11 leave focus, caret and
 /// selection exactly as they were.
 #[must_use]
-pub fn press_focuses(backend: DisplayBackend) -> bool {
+pub const fn press_focuses(backend: DisplayBackend) -> bool {
     matches!(backend, DisplayBackend::Windows | DisplayBackend::MacOS)
 }
 
 /// What a right press does to the caret of the field it lands in, per ADR
 /// 0012: Windows places the caret and collapses the selection, macOS selects
-/// the word, and Wayland and X11 leave both alone. A press inside the current
+/// the word, and Wayland and X11 leave both alone.
+///
+/// A press inside the current
 /// selection leaves it alone everywhere.
 #[must_use]
 pub fn press_caret(backend: DisplayBackend, field: &Snapshot, at: Point) -> Option<Act> {

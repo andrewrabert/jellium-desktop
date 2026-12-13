@@ -50,7 +50,7 @@ pub(crate) struct DeferredNavigation {
 }
 
 impl DeferredNavigation {
-    pub(crate) fn new() -> Arc<DeferredNavigation> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             pending: Mutex::new(Vec::new()),
             on_event: std::sync::OnceLock::new(),
@@ -111,10 +111,10 @@ impl Painting {
     /// The state after a main-frame load of `url` finished: a load that is a
     /// page of the awaited base promotes it, and every other load leaves the
     /// state alone.
-    fn loaded(self, url: &str) -> Painting {
+    fn loaded(self, url: &str) -> Self {
         match self {
-            Painting::Awaiting { navigation, base } if jfn_jellyfin::is_page_of(&base, url) => {
-                Painting::Loaded {
+            Self::Awaiting { navigation, base } if jfn_jellyfin::is_page_of(&base, url) => {
+                Self::Loaded {
                     navigation,
                     base,
                     presented: false,
@@ -127,8 +127,8 @@ impl Painting {
     /// The navigation a main-frame load of `url` belongs to.
     fn navigation_of(&self, url: &str) -> Option<crate::Navigation> {
         match self {
-            Painting::Awaiting { navigation, base }
-            | Painting::Loaded {
+            Self::Awaiting { navigation, base }
+            | Self::Loaded {
                 navigation, base, ..
             } if jfn_jellyfin::is_page_of(base, url) => Some(*navigation),
             _ => None,
@@ -138,19 +138,19 @@ impl Painting {
     /// Whether this browser is painting `navigation`.
     fn names(&self, navigation: crate::Navigation) -> bool {
         match self {
-            Painting::Awaiting {
+            Self::Awaiting {
                 navigation: live, ..
             }
-            | Painting::Loaded {
+            | Self::Loaded {
                 navigation: live, ..
             } => *live == navigation,
-            Painting::None => false,
+            Self::None => false,
         }
     }
 
     fn mark_presented(&mut self, navigation: crate::Navigation) -> bool {
         match self {
-            Painting::Loaded {
+            Self::Loaded {
                 navigation: live,
                 presented,
                 ..
@@ -163,9 +163,9 @@ impl Painting {
     }
 
     /// The navigation a frame produced now can witness.
-    fn witness(&self) -> Option<crate::Navigation> {
+    const fn witness(&self) -> Option<crate::Navigation> {
         match self {
-            Painting::Loaded {
+            Self::Loaded {
                 navigation,
                 presented: false,
                 ..

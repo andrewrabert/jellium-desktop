@@ -36,7 +36,7 @@ use crate::state;
 /// Subprocess dispatch + browser-process App construction.
 /// Returns -1 in the browser process (continue startup); returns the
 /// subprocess exit code otherwise.
-pub(crate) fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
+pub fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
     let mut app = cef::App::new(JfnAppBuilder {
@@ -101,7 +101,7 @@ fn platform_switches(
 }
 
 /// Builds `CefSettings` and calls `CefInitialize` once for the browser owner.
-pub(crate) fn jfn_cef_initialize(
+pub fn jfn_cef_initialize(
     _runtime: &crate::LoadedCef,
     platform: &dyn jfn_platform_abi::Platform,
     gpu: &jfn_gpu_paint::Surfaces,
@@ -237,7 +237,7 @@ fn browser_main_args() -> MainArgs {
     }
 }
 
-pub(crate) fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
+pub fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
     // Gate further external-pump dispatches before tearing down CEF state.
     if let Some(host) = runtime.platform().cef_host() {
         host.pump_shutdown();

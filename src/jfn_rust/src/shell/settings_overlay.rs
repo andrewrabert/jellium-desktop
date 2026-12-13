@@ -88,16 +88,16 @@ impl SettingsOverlay {
     }
 
     #[must_use]
-    pub fn active(&self) -> Tab {
+    pub const fn active(&self) -> Tab {
         self.active
     }
 
     #[must_use]
-    pub fn settings(&self) -> &Settings {
+    pub const fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    pub fn settings_mut(&mut self) -> &mut Settings {
+    pub const fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }
 
@@ -203,7 +203,7 @@ impl SettingsOverlay {
         .boxed()
     }
 
-    pub fn backdrop(&self) -> Color {
+    pub const fn backdrop(&self) -> Color {
         Color {
             a: 0.5,
             ..Color::BLACK
@@ -211,7 +211,7 @@ impl SettingsOverlay {
     }
 
     #[must_use]
-    pub fn focus_target(&self) -> Option<Id> {
+    pub const fn focus_target(&self) -> Option<Id> {
         match self.active {
             Tab::Settings => self.settings.focus_target(),
             Tab::About => Some(ABOUT_TAB_CONTROL),
@@ -228,7 +228,7 @@ fn card<'a, W>(body: W) -> Container<'a, W, Theme> {
         .class(theme::ContainerClass::Card)
 }
 
-fn tab_class(selected: bool) -> theme::ButtonClass {
+const fn tab_class(selected: bool) -> theme::ButtonClass {
     if selected {
         theme::ButtonClass::TabSelected
     } else {

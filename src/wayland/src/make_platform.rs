@@ -78,7 +78,7 @@ impl WaylandPlatform {
         }
     }
 
-    fn rt(&self) -> &'static WlRuntime {
+    const fn rt(&self) -> &'static WlRuntime {
         self.runtime
     }
 }

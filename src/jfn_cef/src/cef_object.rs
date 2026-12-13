@@ -6,7 +6,7 @@ use cef::sys::cef_base_ref_counted_t;
 /// The CEF object, of C struct type `S`, that embeds the handler `I`. It is
 /// null from the handler's construction until CEF's `Wrap*::wrap_rc` hands
 /// it the object it was placed in.
-pub(crate) struct CefObject<S, I>(*mut RcImpl<S, I>);
+pub struct CefObject<S, I>(*mut RcImpl<S, I>);
 
 impl<S, I> CefObject<S, I> {
     /// CEF's base reference count, the first field of every CEF C struct.
@@ -17,7 +17,7 @@ impl<S, I> CefObject<S, I> {
         unsafe { &*(&raw const (*self.0).cef_object).cast::<cef_base_ref_counted_t>() }
     }
 
-    pub(crate) fn raw(&self) -> *mut S {
+    pub(crate) const fn raw(&self) -> *mut S {
         self.0.cast()
     }
 }

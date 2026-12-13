@@ -325,7 +325,7 @@ impl Settings {
     }
 
     #[must_use]
-    pub fn focus_target(&self) -> Option<Id> {
+    pub const fn focus_target(&self) -> Option<Id> {
         Some(AUDIO_PASSTHROUGH_FIELD)
     }
 

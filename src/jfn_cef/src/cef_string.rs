@@ -4,7 +4,7 @@
 use cef::{CefStringUserfreeUtf16, sys};
 
 /// Empty string for a null or zero-length CEF string.
-pub(crate) fn userfree_to_string(s: &CefStringUserfreeUtf16) -> String {
+pub fn userfree_to_string(s: &CefStringUserfreeUtf16) -> String {
     let raw: Option<&sys::_cef_string_utf16_t> = s.into();
     raw.map_or_default(|r| {
         if r.str_.is_null() || r.length == 0 {

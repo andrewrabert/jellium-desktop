@@ -54,7 +54,7 @@ pub struct Layout {
 
 impl Layout {
     #[cfg(test)]
-    pub fn for_test(width: i32, height: i32, rows: Vec<Row>, selectable: Vec<usize>) -> Self {
+    pub const fn for_test(width: i32, height: i32, rows: Vec<Row>, selectable: Vec<usize>) -> Self {
         Self {
             width,
             height,
@@ -64,7 +64,7 @@ impl Layout {
         }
     }
 
-    pub fn contains(&self, x: i32, y: i32) -> bool {
+    pub const fn contains(&self, x: i32, y: i32) -> bool {
         x >= 0 && x < self.width && y >= 0 && y < self.height
     }
 
@@ -154,7 +154,7 @@ pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentabl
     let pad_y = scale.to_physical(PAD_Y)?;
     let text_w_budget = (PAD_X + PAD_RIGHT) * s;
 
-    let mut max_text = MIN_W * s - text_w_budget;
+    let mut max_text = MIN_W.mul_add(s, -text_w_budget);
     for it in items {
         if !it.separator {
             max_text = max_text.max(Fonts::text_width(&it.label, font_px));
@@ -227,7 +227,7 @@ pub fn paint(
             if let Some(rect) = Rect::from_xywh(
                 pad_x,
                 row.y as f32 + row.h as f32 / 2.0,
-                w - 2.0 * pad_x,
+                2.0f32.mul_add(-pad_x, w),
                 (1.0 * s).max(1.0),
             ) {
                 let mut p = Paint::default();

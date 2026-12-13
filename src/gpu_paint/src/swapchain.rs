@@ -96,7 +96,7 @@ impl Swapchain {
         self.configure();
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub const fn format(&self) -> wgpu::TextureFormat {
         self.config.format
     }
 
@@ -161,7 +161,7 @@ pub struct Frame {
 
 impl Frame {
     #[must_use]
-    pub fn view(&self) -> &wgpu::TextureView {
+    pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
@@ -173,7 +173,7 @@ impl Frame {
     /// keep `configure` off a live submit, and the submit is done once `encode`
     /// returns.
     pub fn present(self, encode: impl FnOnce(&wgpu::TextureView)) -> Presented {
-        let Frame { ctx, texture, view } = self;
+        let Self { ctx, texture, view } = self;
         {
             let _gate = ctx.submit_gate.read();
             encode(&view);

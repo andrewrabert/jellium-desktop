@@ -16,7 +16,7 @@ use thiserror::Error;
 pub struct SurfaceLost(Kind);
 
 #[derive(Debug, Error)]
-pub(crate) enum Kind {
+pub enum Kind {
     #[error("no usable adapter available")]
     NoAdapter,
     #[error("device request failed: {0}")]

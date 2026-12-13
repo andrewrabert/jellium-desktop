@@ -132,7 +132,7 @@ struct AppMpv {
 }
 
 impl AppMpv {
-    fn new(ctx: AppCtx, client: Rc<Client>, worker: MpvWorker) -> Self {
+    const fn new(ctx: AppCtx, client: Rc<Client>, worker: MpvWorker) -> Self {
         Self {
             ctx,
             client: Some(client),

@@ -32,7 +32,7 @@ struct ProbeState {
     session: Arc<crate::runtime::Session>,
 }
 
-pub(crate) struct Probe {
+pub struct Probe {
     state: Arc<Mutex<ProbeState>>,
 }
 
@@ -47,7 +47,7 @@ impl Probe {
         session: &Arc<crate::runtime::Session>,
         url: &str,
         on_done: ProbeCallback,
-    ) -> Probe {
+    ) -> Self {
         let (disconnected, owner) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(ProbeState {
             _owner: owner,
@@ -77,7 +77,7 @@ impl Probe {
                 session.dispatch(|| callback(None));
             }
         }
-        Probe { state }
+        Self { state }
     }
 
     /// Aborts the in-flight request on `TID_UI`; `on_done` never fires

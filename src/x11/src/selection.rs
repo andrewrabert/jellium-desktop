@@ -14,7 +14,7 @@ use jfn_platform_abi::OnText;
 use crate::x11_state::Atoms;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Clipboard,
     Primary,
 }
@@ -22,16 +22,16 @@ pub(crate) enum Kind {
 impl Kind {
     fn atom(self, atoms: &Atoms) -> x::Atom {
         let raw = match self {
-            Kind::Clipboard => atoms.clipboard,
-            Kind::Primary => atoms.primary,
+            Self::Clipboard => atoms.clipboard,
+            Self::Primary => atoms.primary,
         };
         x::Atom::new(raw)
     }
 
-    fn slot(self) -> usize {
+    const fn slot(self) -> usize {
         match self {
-            Kind::Clipboard => 0,
-            Kind::Primary => 1,
+            Self::Clipboard => 0,
+            Self::Primary => 1,
         }
     }
 }
@@ -41,7 +41,7 @@ struct Pending {
 }
 
 /// The `CLIPBOARD` and `PRIMARY` selections this client owns and serves.
-pub(crate) struct Selections {
+pub struct Selections {
     conn: Arc<xcb::Connection>,
     owner: x::Window,
     atoms: Atoms,
@@ -54,12 +54,12 @@ pub(crate) struct Selections {
 static SELECTIONS: OnceLock<Selections> = OnceLock::new();
 
 /// The served selections, `None` until the input thread created them.
-pub(crate) fn selections() -> Option<&'static Selections> {
+pub fn selections() -> Option<&'static Selections> {
     SELECTIONS.get()
 }
 
 /// Creates the selections once, on the input thread's connection.
-pub(crate) fn install(conn: &Arc<xcb::Connection>, screen_num: i32) {
+pub fn install(conn: &Arc<xcb::Connection>, screen_num: i32) {
     let Some(selections) = Selections::new(conn, screen_num) else {
         return;
     };
@@ -68,7 +68,7 @@ pub(crate) fn install(conn: &Arc<xcb::Connection>, screen_num: i32) {
 
 impl Selections {
     /// Creates the selection-owner window on `conn`.
-    pub(crate) fn new(conn: &Arc<xcb::Connection>, screen_num: i32) -> Option<Selections> {
+    pub(crate) fn new(conn: &Arc<xcb::Connection>, screen_num: i32) -> Option<Self> {
         let atoms = crate::x11_state::host()?.atoms;
         let setup = conn.get_setup();
         let screen = setup.roots().nth(screen_num.max(0) as usize)?;
@@ -87,7 +87,7 @@ impl Selections {
             value_list: &[],
         });
         conn.check_request(cookie).ok()?;
-        Some(Selections {
+        Some(Self {
             conn: Arc::clone(conn),
             owner,
             atoms,
@@ -282,7 +282,8 @@ impl Selections {
 
     /// Resolves every pending read with no text.
     pub(crate) fn cleanup(&self) {
-        if let Some(pending) = self.pending.lock().take() {
+        let pending = self.pending.lock().take();
+        if let Some(pending) = pending {
             (pending.on_done)(None);
         }
     }
@@ -299,7 +300,7 @@ impl Selections {
     }
 }
 
-pub(crate) struct X11Primary;
+pub struct X11Primary;
 
 impl jfn_platform_abi::PrimarySelection for X11Primary {
     fn read_text_async(&self, on_done: OnText) {

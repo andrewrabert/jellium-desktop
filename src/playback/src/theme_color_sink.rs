@@ -1,4 +1,6 @@
-//! Theme-color sink. Resets `ThemeColor` video mode on terminal playback
+//! Theme-color sink.
+//!
+//! Resets `ThemeColor` video mode on terminal playback
 //! events. Active-true setVideoMode fires from the `web_browser` path
 //! on metadata arrival; that's not mpv-derived and stays out of the
 //! playback event stream.
@@ -23,7 +25,8 @@ pub fn jfn_playback_set_theme_video_mode_handler(cb: Option<SetCb>) {
 pub(crate) fn deliver(ev: &PlaybackEvent) {
     match ev.kind {
         PlaybackEventKind::Finished | PlaybackEventKind::Canceled | PlaybackEventKind::Error => {
-            if let Some(cb) = *cb_slot().lock() {
+            let cb = *cb_slot().lock();
+            if let Some(cb) = cb {
                 cb(false);
             }
             crate::chrome::set_video_active(false);

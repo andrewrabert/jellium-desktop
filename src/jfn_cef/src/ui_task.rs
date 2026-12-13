@@ -8,15 +8,15 @@ const REJECTED: c_int = 0;
 #[error("CEF's UI thread rejected the task")]
 pub struct UiTaskRejected;
 
-pub(crate) fn post_ui(task: &mut Task) -> Result<(), UiTaskRejected> {
+pub fn post_ui(task: &mut Task) -> Result<(), UiTaskRejected> {
     accepted(post_task(ThreadId::UI, Some(task)))
 }
 
-pub(crate) fn post_ui_delayed(task: &mut Task, delay_ms: i64) -> Result<(), UiTaskRejected> {
+pub fn post_ui_delayed(task: &mut Task, delay_ms: i64) -> Result<(), UiTaskRejected> {
     accepted(post_delayed_task(ThreadId::UI, Some(task), delay_ms))
 }
 
-fn accepted(posted: c_int) -> Result<(), UiTaskRejected> {
+const fn accepted(posted: c_int) -> Result<(), UiTaskRejected> {
     if posted == REJECTED {
         Err(UiTaskRejected)
     } else {

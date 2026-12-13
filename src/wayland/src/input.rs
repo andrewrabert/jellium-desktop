@@ -66,7 +66,7 @@ pub struct SeatShared {
 }
 
 impl SeatShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last_button_serial: AtomicU32::new(0),
             last_input_serial: AtomicU32::new(0),
@@ -123,7 +123,7 @@ struct KeyRepeat {
     period: Duration,
 }
 
-pub(crate) struct State {
+pub struct State {
     pub(crate) rt: &'static WlRuntime,
     cb: Callbacks,
     registry: RegistryState,
@@ -178,7 +178,7 @@ impl State {
             .is_some_and(|km| km.key_repeats((raw_code + 8).into()))
     }
 
-    fn apply_cursor(&mut self, conn: &Connection) {
+    fn apply_cursor(&self, conn: &Connection) {
         let cef = CursorShape::from_cef(self.cursor_type.load(Ordering::Relaxed).cast_signed())
             .unwrap_or(CursorShape::Pointer);
         let Some(pointer) = &self.pointer else { return };
@@ -817,7 +817,7 @@ async fn repeat_deadline(deadline: Option<Instant>) {
 }
 
 /// Peeks one byte of the display socket without blocking.
-pub(crate) fn socket_pending(fd: &OwnedFd) -> std::io::Result<usize> {
+pub fn socket_pending(fd: &OwnedFd) -> std::io::Result<usize> {
     let mut probe = [0u8; 1];
     recv(
         fd.as_raw_fd(),
@@ -1164,7 +1164,7 @@ impl InputTarget for ContentInput {
     }
 }
 
-pub(crate) struct FocusBarrier(u64);
+pub struct FocusBarrier(u64);
 impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, FocusBarrier> for State {
     fn event(
         state: &mut Self,

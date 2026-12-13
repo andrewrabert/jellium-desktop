@@ -40,17 +40,16 @@ pub fn run(args: &BuildArgs) -> Result<()> {
     }
     cmd.env("CARGO_TARGET_DIR", &target_dir);
 
-    let _cef_proxy;
-    if cef_info.link_external {
+    let _cef_proxy = if cef_info.link_external {
         let (tmp, proxy) = cef::sdk_proxy(&cef_info.root)?;
-        _cef_proxy = Some(tmp);
         cmd.env("CEF_PATH", &proxy);
         cmd.env("CEF_RESOURCES_DIR", &cef_info.root);
+        Some(tmp)
     } else {
-        _cef_proxy = None;
         cmd.env("CEF_PATH", &cef_info.root);
         cmd.env_remove("CEF_RESOURCES_DIR");
-    }
+        None
+    };
 
     // Single source of truth for the embedded commit hash. xtask always runs
     // (never cargo-cached), so it recomputes every build; the build scripts

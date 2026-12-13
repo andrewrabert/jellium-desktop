@@ -139,7 +139,8 @@ impl jfn_input::ShellInput for ShellSink {
 
     fn pointer_cancel(&self) {
         crate::shell::post(Work::Event(Event::Mouse(mouse::Event::CursorLeft)));
-        for button in std::mem::take(&mut *HELD.lock()) {
+        let held = std::mem::take(&mut *HELD.lock());
+        for button in held {
             crate::shell::post(Work::Event(Event::Mouse(mouse::Event::ButtonReleased(
                 button,
             ))));
@@ -172,7 +173,7 @@ impl jfn_input::ShellInput for ShellSink {
     }
 }
 
-fn iced_button(button: c_int) -> mouse::Button {
+const fn iced_button(button: c_int) -> mouse::Button {
     match button {
         1 => mouse::Button::Middle,
         2 => mouse::Button::Right,
@@ -180,7 +181,7 @@ fn iced_button(button: c_int) -> mouse::Button {
     }
 }
 
-fn shape_of(interaction: mouse::Interaction) -> CursorShape {
+const fn shape_of(interaction: mouse::Interaction) -> CursorShape {
     use mouse::Interaction as I;
     match interaction {
         I::None | I::Idle => CursorShape::Pointer,

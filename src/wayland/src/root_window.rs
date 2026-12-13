@@ -74,7 +74,7 @@ enum DecorationRequest {
 }
 
 impl DecorationRequest {
-    fn to_sctk(self) -> sctk_window::WindowDecorations {
+    const fn to_sctk(self) -> sctk_window::WindowDecorations {
         match self {
             Self::Auto => sctk_window::WindowDecorations::ServerDefault,
             Self::ClientSide => sctk_window::WindowDecorations::RequestClient,
@@ -85,7 +85,7 @@ impl DecorationRequest {
 
 /// The root window's cross-thread surface: everything the dispatch thread
 /// shares with its requesters. The thread's own `RootState` stays on its stack.
-pub(crate) struct RootShared {
+pub struct RootShared {
     decoration_request: Mutex<DecorationRequest>,
     effective: EffectiveState,
     boot: Mutex<BootGeometry>,
@@ -303,7 +303,7 @@ mod floating_restore {
     impl FloatingRestore {
         pub(super) const EMPTY: Self = Self(None);
 
-        pub(super) fn size(self) -> Option<WindowSize> {
+        pub(super) const fn size(self) -> Option<WindowSize> {
             self.0
         }
 
@@ -325,7 +325,7 @@ mod present_cap {
     #[derive(Clone, Copy)]
     pub(super) struct Presented(());
 
-    pub(super) fn acked(_: &WindowConfigure) -> Presented {
+    pub(super) const fn acked(_: &WindowConfigure) -> Presented {
         Presented(())
     }
 }
@@ -358,7 +358,7 @@ mod presentation {
         Present,
     }
 
-    pub(super) fn plan(i: Inputs) -> Step {
+    pub(super) const fn plan(i: Inputs) -> Step {
         // Never commit a buffer before a configure was acked (protocol
         // violation); before the first map that means waiting for one.
         if !i.pending_configure && !i.mapped {
@@ -471,7 +471,7 @@ impl RootState {
             .store(true, Ordering::Release);
     }
 
-    fn present_transaction(&mut self, _present: Presented) {
+    fn present_transaction(&self, _present: Presented) {
         self.surface().commit();
     }
 
@@ -520,7 +520,7 @@ impl RootState {
 /// `Backend`s that share this one `wl_display` — so `wl_state` can rebuild the
 /// surface under its own `Backend` via `ObjectId::from_ptr`.
 #[derive(Copy, Clone)]
-pub(crate) struct RootSurfaceHandle(std::ptr::NonNull<c_void>);
+pub struct RootSurfaceHandle(std::ptr::NonNull<c_void>);
 
 // Process-lifetime `wl_proxy` owned by the root thread; the handle only
 // republishes it for reconstruction and never destroys it.
@@ -528,7 +528,7 @@ unsafe impl Send for RootSurfaceHandle {}
 unsafe impl Sync for RootSurfaceHandle {}
 
 impl RootSurfaceHandle {
-    pub(crate) fn as_ptr(self) -> *mut c_void {
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -566,10 +566,10 @@ enum ModeRequest {
 }
 
 impl ModeRequest {
-    fn resolve(self, current: bool) -> bool {
+    const fn resolve(self, current: bool) -> bool {
         match self {
-            ModeRequest::Set(on) => on,
-            ModeRequest::Toggle => !current,
+            Self::Set(on) => on,
+            Self::Toggle => !current,
         }
     }
 }
@@ -672,7 +672,7 @@ struct RootThread {
 /// Stop and join the dispatch thread, releasing its `wl_display` read barrier.
 /// Must run before mpv's VO teardown, or that roundtrip deadlocks on the barrier.
 /// An error is that thread's panic.
-pub(crate) fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
+pub fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
     let Some(t) = rt.root().thread.get() else {
         return Ok(());
     };
@@ -716,7 +716,7 @@ fn has_decoration_manager(globals: &wayland_client::globals::GlobalList) -> bool
 
 /// Creates the app-owned toplevel and starts its dispatch thread. Idempotent:
 /// it is polled until mpv's VO display is available.
-pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
+pub async fn ensure_started(rt: &'static WlRuntime) {
     if rt.root().started.load(Ordering::Acquire) {
         return;
     }

@@ -809,7 +809,7 @@ struct EventFramer<'a> {
 }
 
 impl<'a> EventFramer<'a> {
-    fn new(embed: &'a SharedEmbed, blind: Arc<AtomicBool>) -> Self {
+    const fn new(embed: &'a SharedEmbed, blind: Arc<AtomicBool>) -> Self {
         Self {
             setup_done: false,
             embed,

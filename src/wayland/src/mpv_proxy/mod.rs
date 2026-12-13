@@ -72,7 +72,7 @@ struct PublishedSize {
     generation: u32,
 }
 
-pub(crate) struct ProxyShared {
+pub struct ProxyShared {
     /// `None` until the host toplevel has been configured — there is no
     /// boot/default to fall back to, so mpv only ever mirrors real geometry.
     window: Mutex<Option<PublishedSize>>,
@@ -89,7 +89,7 @@ pub(crate) struct ProxyShared {
 }
 
 impl ProxyShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             window: Mutex::new(None),
             mpv_video_surface_id: AtomicU32::new(0),

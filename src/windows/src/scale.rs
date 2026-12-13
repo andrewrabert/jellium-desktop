@@ -64,7 +64,7 @@ pub fn extent(client: PhysicalSize, dpi: u32) -> Result<WindowExtent, ClientExte
     Ok(WindowExtent::new(client, scale, logical)?)
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ClientExtentError {
     #[error("the window DPI is zero")]
     ZeroDpi,
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_last_physical_pixel_maps_to_the_last_logical_pixel_at_every_covered_scale() {
-        let corners: Vec<Result<(LogicalPoint, LogicalPoint), WindowStateError>> = COVERED_DPI
+        let agrees: Vec<Result<bool, WindowStateError>> = COVERED_DPI
             .into_iter()
             .map(|dpi| {
                 let e = extent(CLIENT, dpi)?;
@@ -148,10 +148,11 @@ mod tests {
                     },
                 ))
             })
-            .collect();
-        let agrees: Vec<Result<bool, WindowStateError>> = corners
-            .into_iter()
-            .map(|pair| pair.map(|(got, want)| got == want))
+            .map(
+                |pair: Result<(LogicalPoint, LogicalPoint), WindowStateError>| {
+                    pair.map(|(got, want)| got == want)
+                },
+            )
             .collect();
         assert_eq!(agrees, vec![Ok(true); COVERED_DPI.len()]);
     }

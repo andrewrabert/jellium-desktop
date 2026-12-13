@@ -46,7 +46,7 @@ pub struct LoadedCef {
 }
 
 /// Only this module constructs proof that native entry points are available.
-pub(crate) struct LibraryLoaded {
+pub struct LibraryLoaded {
     _private: (),
 }
 
@@ -121,7 +121,7 @@ impl LoadedCef {
     }
 
     #[must_use]
-    pub fn version(&self) -> &CefVersion {
+    pub const fn version(&self) -> &CefVersion {
         &self.version
     }
 }
@@ -146,7 +146,7 @@ pub enum LogSeverity {
     Error,
 }
 impl LogSeverity {
-    pub(crate) fn native(self) -> cef::LogSeverity {
+    pub(crate) const fn native(self) -> cef::LogSeverity {
         match self {
             Self::Verbose => cef::LogSeverity::VERBOSE,
             Self::Info => cef::LogSeverity::INFO,
@@ -226,7 +226,7 @@ struct DispatchState {
     phase: SessionState,
     in_flight: usize,
 }
-pub(crate) struct Session {
+pub struct Session {
     dispatch_state: parking_lot::Mutex<DispatchState>,
     /// Notified when the last issued permit is returned.
     idle: tokio::sync::Notify,
@@ -380,7 +380,9 @@ impl Session {
 #[error("CEF browser drain was not confirmed")]
 pub struct ShutdownError;
 
-/// Initialized CEF remains pinned on abandoned/failed shutdown. Its retained
+/// Initialized CEF remains pinned on abandoned/failed shutdown.
+///
+/// Its retained
 /// platform lease prevents backend cleanup. Application rollback calls shutdown
 /// explicitly; arbitrary Drop cannot safely pump and drain native browsers.
 #[must_use = "CEF requires explicit shutdown after confirmed browser drain"]
@@ -414,7 +416,7 @@ impl<T> Drop for InitializationPin<T> {
 
 impl BrowserCef {
     #[must_use]
-    pub fn version(&self) -> &CefVersion {
+    pub const fn version(&self) -> &CefVersion {
         self.loaded.version()
     }
 

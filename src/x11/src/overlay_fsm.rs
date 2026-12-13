@@ -10,7 +10,7 @@ pub struct OverlayState {
 
 impl OverlayState {
     #[must_use]
-    pub fn new_mapped(parent_fullscreen: bool) -> Self {
+    pub const fn new_mapped(parent_fullscreen: bool) -> Self {
         Self {
             mapped: true,
             unmanaged: parent_fullscreen,

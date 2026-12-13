@@ -89,7 +89,7 @@ mod tests {
     impl EnvGuard {
         fn set(key: &'static str, val: &str) -> Self {
             unsafe { std::env::set_var(key, val) };
-            EnvGuard(key)
+            Self(key)
         }
     }
     impl Drop for EnvGuard {
@@ -110,7 +110,7 @@ mod tests {
                     (k, prev)
                 })
                 .collect();
-            EnvClear(saved)
+            Self(saved)
         }
     }
     impl Drop for EnvClear {

@@ -46,7 +46,7 @@ unsafe fn surface_mut<'a>(p: *mut PlatformSurface) -> &'a mut PlatformSurface {
 // alloc / free / restack
 // =====================================================================
 
-pub(crate) fn alloc_surface(
+pub fn alloc_surface(
     rt: &'static WlRuntime,
     initial: Visibility,
     placement: jfn_platform_abi::SurfacePlacement,
@@ -73,7 +73,7 @@ pub(crate) fn alloc_surface(
 
     s.layer_actor = Some(build_actor(rt, &st, &surface, &viewport, s.visibility));
     s.surface = Some(SurfaceRef::new(surface, viewport));
-    crate::wl_state::parent_layer(&mut st, ptr);
+    crate::wl_state::parent_layer(&st, ptr);
     if let Some(extent) = rt.window().window_extent()
         && let Err(e) = place(s, extent)
     {
@@ -90,7 +90,7 @@ pub(crate) fn alloc_surface(
     ptr
 }
 
-pub(crate) fn free_surface(
+pub fn free_surface(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
 ) -> Result<(), jfn_platform_abi::DetachError> {
@@ -138,7 +138,7 @@ pub(crate) fn free_surface(
 }
 
 /// Applies the whole order, bottom first, replacing whatever was applied before.
-pub(crate) fn restack(
+pub fn restack(
     rt: &'static WlRuntime,
     ordered: &[*mut PlatformSurface],
 ) -> Result<(), Unrepresentable> {
@@ -166,7 +166,7 @@ pub(crate) fn restack(
 
 /// Sets the surface's visibility and returns its commit. Await the commit
 /// with the lock released.
-pub(crate) fn set_visibility(
+pub fn set_visibility(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     visibility: Visibility,
@@ -258,7 +258,7 @@ fn place_all(
 ///
 /// Takes the `WlState` lock. Desync lets the surface's own commits reach the
 /// compositor without a parent commit, so its frame callbacks arrive.
-pub(crate) fn window_target(
+pub fn window_target(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
 ) -> Option<jfn_gpu_paint::WindowTarget> {
@@ -283,7 +283,7 @@ pub(crate) fn window_target(
 /// Identity of the dmabuf behind a frame, for the buffer pool: CEF recycles a
 /// small set of buffers, so the same `(dev, ino)` means the same `wl_buffer`
 /// can be reattached instead of rebuilt. `None` disables pooling for the frame.
-pub(crate) fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
+pub fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
     let plane = frame.planes().first()?;
     nix::sys::stat::fstat(&plane.fd)
         .ok()
@@ -365,7 +365,7 @@ fn accepts(
 
 /// Hands `frame` to the surface's actor, or back to its producer when this
 /// surface has no commit stream for it.
-pub(crate) fn present<'a>(
+pub fn present<'a>(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     frame: PaintFrame<'a>,
@@ -407,10 +407,7 @@ pub(crate) fn present<'a>(
     }))
 }
 
-pub(crate) fn on_configure(
-    rt: &'static WlRuntime,
-    fullscreen: bool,
-) -> Result<(), Unrepresentable> {
+pub fn on_configure(rt: &'static WlRuntime, fullscreen: bool) -> Result<(), Unrepresentable> {
     let Some(ext) = rt.window().window_extent() else {
         return Ok(());
     };

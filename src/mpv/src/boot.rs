@@ -25,7 +25,7 @@ pub enum DisplayBackend {
 }
 
 impl DisplayBackend {
-    fn from_raw(v: u8) -> Self {
+    const fn from_raw(v: u8) -> Self {
         match v {
             0 => Self::Wayland,
             1 => Self::X11,
@@ -34,7 +34,9 @@ impl DisplayBackend {
     }
 }
 
-/// Boot-time configuration handed to `jfn_mpv_handle_init`. Every
+/// Boot-time configuration handed to `jfn_mpv_handle_init`.
+///
+/// Every
 /// option applied between `mpv_create` and `mpv_initialize` lives here.
 /// All string fields are NUL-terminated UTF-8 or
 /// null; non-null pointers must remain valid for the duration of the
@@ -325,7 +327,9 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     Ok(())
 }
 
-/// Create + configure + initialize the libmpv handle. On success, the
+/// Create + configure + initialize the libmpv handle.
+///
+/// On success, the
 /// raw `mpv_handle*` is returned for callers to borrow. On failure,
 /// returns null and any partially-initialized handle is destroyed
 /// before returning.

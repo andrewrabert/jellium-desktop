@@ -64,12 +64,12 @@ fn open_host(
     .map(drop)
 }
 
-pub(crate) fn shell_actions() -> crate::shell::ApplicationActions {
+pub fn shell_actions() -> crate::shell::ApplicationActions {
     crate::shell::ApplicationActions {
         open_menu: open_host,
     }
 }
-pub(crate) fn cef_menu() -> jfn_cef::ApplicationMenu {
+pub fn cef_menu() -> jfn_cef::ApplicationMenu {
     jfn_cef::ApplicationMenu {
         items: items(false),
         on_selected: std::sync::Arc::new(dispatch),

@@ -94,7 +94,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State {
+        Self {
             editor: TextEditor::with_text(""),
             focus: editor::State::new(),
             placeholder: Plain::default(),
@@ -124,13 +124,13 @@ impl State {
 
     /// An undo step was recorded and not yet taken back.
     #[must_use]
-    pub fn can_undo(&self) -> bool {
+    pub const fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
     /// An undo step was taken back and not yet put back.
     #[must_use]
-    pub fn can_redo(&self) -> bool {
+    pub const fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
 
@@ -142,7 +142,7 @@ impl State {
     /// Bumped by every change that altered the selected text, a selection
     /// replaced by an identical one included, the empty selection included.
     #[must_use]
-    pub fn selection_generation(&self) -> u64 {
+    pub const fn selection_generation(&self) -> u64 {
         self.selection_generation
     }
 
@@ -171,7 +171,7 @@ impl State {
 
     /// The editor's origin within the widget's layout bounds.
     #[must_use]
-    pub fn origin(&self) -> Vector {
+    pub const fn origin(&self) -> Vector {
         self.origin
     }
 
@@ -380,38 +380,38 @@ pub fn field<'a, Message>(id: Id, placeholder: &'a str, value: &'a str) -> Field
 
 impl<'a, Message: Clone + 'a> Field<'a, Message> {
     #[must_use]
-    pub fn on_input(mut self, on_input: impl Fn(String) -> Message + 'a) -> Field<'a, Message> {
+    pub fn on_input(mut self, on_input: impl Fn(String) -> Message + 'a) -> Self {
         self.on_input = Some(Box::new(on_input));
         self
     }
 
     #[must_use]
-    pub fn on_submit(mut self, message: Message) -> Field<'a, Message> {
+    pub fn on_submit(mut self, message: Message) -> Self {
         self.on_submit = Some(message);
         self
     }
 
     /// Publishes `message` after this field loses keyboard focus.
     #[must_use]
-    pub fn on_unfocus(mut self, message: Message) -> Field<'a, Message> {
+    pub fn on_unfocus(mut self, message: Message) -> Self {
         self.on_unfocus = Some(message);
         self
     }
 
     #[must_use]
-    pub fn padding(mut self, padding: Padding) -> Field<'a, Message> {
+    pub const fn padding(mut self, padding: Padding) -> Self {
         self.padding = padding;
         self
     }
 
     #[must_use]
-    pub fn size(mut self, size: impl Into<Pixels>) -> Field<'a, Message> {
+    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.size = Some(size.into());
         self
     }
 
     #[must_use]
-    pub fn width(mut self, width: Length) -> Field<'a, Message> {
+    pub const fn width(mut self, width: Length) -> Self {
         self.width = width;
         self
     }

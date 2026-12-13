@@ -73,9 +73,9 @@ const TRANSCODE_AUDIO_CODEC_MP4: &[&str] =
 const TRANSCODE_AUDIO_CODEC_TS: &[&str] = &["aac", "eac3", "ac3", "mp3"];
 
 /// Profile lists this client never populates; serializes as `[]`.
-type EmptyList = [(); 0];
+type EmptyList = &'static [()];
 
-const EMPTY_LIST: EmptyList = [];
+const EMPTY_LIST: EmptyList = &[];
 
 /// Jellyfin's `DlnaProfileType`.
 #[derive(Copy, Clone, Serialize)]

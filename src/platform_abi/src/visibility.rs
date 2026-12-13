@@ -14,17 +14,13 @@ pub enum Visibility {
 impl Visibility {
     /// The visibility a boolean predicate asks for.
     #[must_use]
-    pub fn shown(shown: bool) -> Visibility {
-        if shown {
-            Visibility::Shown
-        } else {
-            Visibility::Hidden
-        }
+    pub const fn shown(shown: bool) -> Self {
+        if shown { Self::Shown } else { Self::Hidden }
     }
 
     #[must_use]
-    pub fn is_shown(self) -> bool {
-        matches!(self, Visibility::Shown)
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
     }
 }
 
@@ -38,8 +34,8 @@ pub struct VisibilityCommit {
 
 impl VisibilityCommit {
     /// Minted at the commit site, by the surface's allocator alone.
-    pub fn issued(visibility: Visibility, ack: Ack) -> VisibilityCommit {
-        VisibilityCommit { visibility, ack }
+    pub const fn issued(visibility: Visibility, ack: Ack) -> Self {
+        Self { visibility, ack }
     }
 
     /// Resolves once the compositor acknowledged the commit.
@@ -55,7 +51,7 @@ impl VisibilityCommit {
     ///
     /// # Errors
     /// Hands back the commit when its acknowledgement is still to come.
-    pub fn applied(self) -> Result<Visibility, VisibilityCommit> {
+    pub fn applied(self) -> Result<Visibility, Self> {
         match self.ack {
             Ack::Immediate => Ok(self.visibility),
             Ack::Deferred(_) => Err(self),
@@ -75,12 +71,12 @@ pub enum Ack {
 impl Ack {
     /// The platform call applied the change before it returned.
     #[must_use]
-    pub fn immediate() -> Ack {
-        Ack::Immediate
+    pub const fn immediate() -> Self {
+        Self::Immediate
     }
 
     /// `wait` resolves once the compositor acknowledged the commit.
-    pub fn deferred(wait: impl Future<Output = ()> + Send + 'static) -> Ack {
-        Ack::Deferred(Box::pin(wait))
+    pub fn deferred(wait: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self::Deferred(Box::pin(wait))
     }
 }

@@ -13,7 +13,7 @@ pub enum Response {
 }
 
 #[must_use]
-pub fn handle(req: &Request) -> Response {
+pub const fn handle(req: &Request) -> Response {
     match req {
         Request::Ping => Response::Pong,
     }

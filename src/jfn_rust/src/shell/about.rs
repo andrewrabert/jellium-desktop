@@ -29,8 +29,8 @@ impl About {
     /// Rows: app version, CEF version, config directory, current log file.
     /// The two path rows are absolute and clickable.
     #[must_use]
-    pub fn new(metadata: crate::shell::metadata::ApplicationMetadata) -> About {
-        About { metadata }
+    pub const fn new(metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
+        Self { metadata }
     }
 
     #[must_use]

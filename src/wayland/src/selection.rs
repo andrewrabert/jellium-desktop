@@ -59,7 +59,7 @@ const DATA_CONTROL_GLOBALS: [&str; 2] = [
 ];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Clipboard,
     Primary,
 }
@@ -71,7 +71,7 @@ enum Job {
 
 /// The seat's `wl_data_device` and, where the compositor advertises the
 /// manager, its `zwp_primary_selection_device_v1`.
-pub(crate) struct Selections {
+pub struct Selections {
     jobs: Mutex<VecDeque<Job>>,
     /// Holds one permit while jobs wait, so a wake sent before the input
     /// thread's loop is listening is not lost.
@@ -84,8 +84,8 @@ pub(crate) struct Selections {
 }
 
 impl Selections {
-    pub(crate) fn new() -> Selections {
-        Selections {
+    pub(crate) fn new() -> Self {
+        Self {
             jobs: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             primary_available: AtomicBool::new(false),
@@ -168,7 +168,7 @@ impl Selections {
 
 /// The input thread's half: the devices, the sources this client owns, and the
 /// reads still draining their pipes.
-pub(crate) struct SelectionState {
+pub struct SelectionState {
     manager: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
     primary_manager: Option<PrimarySelectionManagerState>,
@@ -200,7 +200,7 @@ struct Write_ {
 
 /// The pipe the input thread's loop found ready, by its token.
 #[derive(Clone, Copy)]
-pub(crate) enum PipeReady {
+pub enum PipeReady {
     Read(u64),
     Write(u64),
 }
@@ -213,7 +213,7 @@ impl SelectionState {
         globals: &GlobalList,
         qh: &QueueHandle<State>,
         seat: &WlSeat,
-    ) -> SelectionState {
+    ) -> Self {
         selections.note_globals(globals);
         let manager = DataDeviceManagerState::bind(globals, qh)
             .inspect_err(
@@ -230,7 +230,7 @@ impl SelectionState {
         let primary_device = primary_manager
             .as_ref()
             .map(|manager| manager.get_selection_device(qh, seat));
-        SelectionState {
+        Self {
             manager,
             device,
             primary_manager,
@@ -287,7 +287,7 @@ impl State {
     }
 
     /// Serves every job the other threads queued. Runs on the input thread.
-    pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<State>) {
+    pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<Self>) {
         for job in self.rt.selections().take_jobs() {
             match job {
                 Job::Read { kind, on_done } => self.start_read(kind, on_done),
@@ -296,7 +296,7 @@ impl State {
         }
     }
 
-    fn take_selection(&mut self, qh: &QueueHandle<State>, kind: Kind, text: &str) {
+    fn take_selection(&mut self, qh: &QueueHandle<Self>, kind: Kind, text: &str) {
         let serial = self.rt.seat().last_input_serial();
         match kind {
             Kind::Clipboard => {
@@ -640,7 +640,7 @@ impl PrimarySelectionSourceHandler for State {
 
 /// The primary selection the platform hands out, `Some` only where the
 /// manager is advertised.
-pub(crate) struct WlPrimary {
+pub struct WlPrimary {
     pub(crate) rt: &'static crate::runtime::WlRuntime,
 }
 

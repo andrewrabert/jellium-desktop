@@ -184,7 +184,8 @@ impl cef::ImplTask for CloseTask {
             .set_visibility(&self.inner.session, jfn_platform_abi::Visibility::Hidden);
         self.inner.menu_reset();
         self.inner.close_browser_force();
-        if let Some(delivered) = self.delivered.lock().take() {
+        let delivered = self.delivered.lock().take();
+        if let Some(delivered) = delivered {
             let _ = delivered.send(());
         }
     }
@@ -199,7 +200,7 @@ impl cef::ImplTask for CloseTask {
 /// accepts the task and then cancels it, the dropped reply sender reports that.
 /// If the task is delivered, this waits for the client's owner channel to
 /// close, which happens after `OnBeforeClose`.
-pub(crate) async fn post_close_and_wait(
+pub async fn post_close_and_wait(
     inner: Arc<Inner>,
     deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
@@ -268,7 +269,7 @@ impl cef::ImplTask for SetHiddenTask {
     }
 }
 
-pub(crate) fn post_set_hidden(inner: Arc<Inner>, hidden: bool) -> Result<(), UiTaskRejected> {
+pub fn post_set_hidden(inner: Arc<Inner>, hidden: bool) -> Result<(), UiTaskRejected> {
     let session = Arc::clone(&inner.session);
     session
         .dispatch(|| {

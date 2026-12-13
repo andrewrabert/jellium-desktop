@@ -44,7 +44,7 @@ impl Readiness {
     }
 }
 
-pub(crate) fn on_cef_ready(
+pub fn on_cef_ready(
     session: &Arc<crate::runtime::Session>,
     f: Callback,
 ) -> Result<(), ReadinessError> {
@@ -75,7 +75,7 @@ pub(crate) fn on_cef_ready(
         .unwrap_or(Err(ReadinessError::Stopped))
 }
 
-pub(crate) fn post_cef_ready() -> Result<(), ReadinessError> {
+pub fn post_cef_ready() -> Result<(), ReadinessError> {
     let mut task = cef::Task::new(MarkReadyTask {
         cef: CefObject::default(),
     });
@@ -86,7 +86,7 @@ pub(crate) fn post_cef_ready() -> Result<(), ReadinessError> {
     Ok(())
 }
 
-pub(crate) fn stop() {
+pub fn stop() {
     let old = std::mem::replace(&mut *STATE.lock(), Readiness::Stopped);
     drop(old);
 }
@@ -146,7 +146,8 @@ impl cef::ImplTask for ReadyCallbackTask {
         if matches!(*STATE.lock(), Readiness::Stopped) {
             return;
         }
-        if let Some(callback) = self.callback.lock().take() {
+        let callback = self.callback.lock().take();
+        if let Some(callback) = callback {
             callback();
         }
     }

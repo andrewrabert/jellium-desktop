@@ -11,8 +11,8 @@ const LOW_SURROGATE: std::ops::Range<u16> = 0xDC00..0xE000;
 
 impl Utf16 {
     #[must_use]
-    pub const fn new() -> Utf16 {
-        Utf16 { high: None }
+    pub const fn new() -> Self {
+        Self { high: None }
     }
 
     /// The character `unit` completes.

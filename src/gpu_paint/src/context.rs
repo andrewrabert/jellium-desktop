@@ -58,7 +58,7 @@ impl Surfaces {
         surface.configure(&self.device, config);
     }
 
-    pub(crate) fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
+    pub(crate) const fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
         match alpha {
             AlphaSource::Premultiplied => &self.pipeline,
             AlphaSource::Straight => &self.pipeline_premultiplied,
@@ -162,7 +162,7 @@ impl Surfaces {
 
     /// Whether this device can import shared buffers. Whether the producer can
     /// make them is not answered here.
-    pub fn can_import_shared(&self) -> bool {
+    pub const fn can_import_shared(&self) -> bool {
         self.can_import_shared
     }
 
@@ -194,7 +194,7 @@ impl Surfaces {
         Swapchain::new(Arc::clone(self), target, size)
     }
 
-    pub fn adapter(&self) -> &wgpu::Adapter {
+    pub const fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
 
@@ -204,11 +204,11 @@ impl Surfaces {
         shared::adapter_luid(&self.adapter)
     }
 
-    pub fn device(&self) -> &wgpu::Device {
+    pub const fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 }

@@ -49,7 +49,9 @@ pub struct ApplicationActions {
     ) -> Result<(), jfn_platform_abi::MenuOpenError>,
 }
 
-/// Owns its surface and actor. [`Shell::shutdown`] stops the actor within a
+/// Owns its surface and actor.
+///
+/// [`Shell::shutdown`] stops the actor within a
 /// bound and frees the surface. Drop cannot wait: it requests the stop and
 /// pins the platform lease, as any unconfirmed termination does, instead of
 /// allowing native destruction.
@@ -158,10 +160,11 @@ pub(crate) fn publish_no_overlay() {
     ));
 }
 
-/// Allocates the shell overlay surface, claims it for direct presentation,
-/// installs the shell input sink, the about handler and the decorations
-/// listener, and spawns the render actor, which draws on `gpu`, the process's
-/// GPU device.
+/// Allocates the shell overlay surface and claims it for direct presentation.
+///
+/// It also installs the shell input sink, the about handler and the
+/// decorations listener, and spawns the render actor, which draws on `gpu`,
+/// the process's GPU device.
 ///
 /// Returns ownership of the actor and surface, or a synchronous startup failure.
 /// The returned readiness receiver reports renderer startup independently of

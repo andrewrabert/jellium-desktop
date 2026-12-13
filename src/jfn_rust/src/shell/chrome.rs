@@ -81,15 +81,17 @@ enum Icon {
 }
 
 /// The widget tree holds only the three window controls, which act on release
-/// like every button. Dragging and resizing are press gestures and never reach
+/// like every button.
+///
+/// Dragging and resizing are press gestures and never reach
 /// the tree — `jfn_input::ShellInput::window_gesture` performs them.
 #[derive(Default)]
 pub struct Titlebar;
 
 impl Titlebar {
     #[must_use]
-    pub fn new() -> Titlebar {
-        Titlebar
+    pub const fn new() -> Self {
+        Self
     }
 
     #[must_use]
@@ -120,7 +122,7 @@ impl Titlebar {
     }
 
     pub fn update(&mut self, message: Message) {
-        if let Message::Close = message {
+        if matches!(message, Message::Close) {
             jfn_playback::shutdown::jfn_shutdown_initiate();
             return;
         }
@@ -175,9 +177,9 @@ impl<Message> canvas::Program<Message, Theme, iced_wgpu::Renderer> for Icon {
             .with_color(theme::CHROME_TEXT)
             .with_width(ICON_STROKE);
         let path = match self {
-            Icon::Minimize => Path::line(Point::new(1.0, 6.0), Point::new(10.0, 6.0)),
-            Icon::Maximize => Path::rectangle(Point::new(1.5, 1.5), Size::new(8.0, 8.0)),
-            Icon::Close => Path::new(|b| {
+            Self::Minimize => Path::line(Point::new(1.0, 6.0), Point::new(10.0, 6.0)),
+            Self::Maximize => Path::rectangle(Point::new(1.5, 1.5), Size::new(8.0, 8.0)),
+            Self::Close => Path::new(|b| {
                 b.move_to(Point::new(1.5, 1.5));
                 b.line_to(Point::new(9.5, 9.5));
                 b.move_to(Point::new(9.5, 1.5));

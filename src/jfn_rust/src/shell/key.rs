@@ -133,7 +133,7 @@ pub fn opens_edit_menu(backend: DisplayBackend, key: ShellKey) -> bool {
 
 /// The iced code a Chrome-mapping code names. The two enumerations share the
 /// W3C names; the codes listed here are the ones both spell.
-fn code(code: KeyMappingCode) -> Option<key::Code> {
+const fn code(code: KeyMappingCode) -> Option<key::Code> {
     macro_rules! shared {
         ($($name:ident),* $(,)?) => {
             match code {

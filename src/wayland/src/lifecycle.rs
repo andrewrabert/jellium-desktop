@@ -14,7 +14,7 @@ use jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe;
 // Helpers
 // =====================================================================
 
-fn paint_name(mode: crate::paint_override::WlPaintOverride) -> &'static str {
+const fn paint_name(mode: crate::paint_override::WlPaintOverride) -> &'static str {
     use crate::paint_override::WlPaintOverride as M;
     match mode {
         M::Dmabuf => "dmabuf",
@@ -57,7 +57,7 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 // init / cleanup
 // =====================================================================
 
-pub(crate) fn init(
+pub fn init(
     rt: &'static crate::runtime::WlRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
@@ -152,7 +152,7 @@ pub(crate) fn init(
     Ok(())
 }
 
-pub(crate) async fn cleanup(
+pub async fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::DetachError> {
     use jfn_platform_abi::DetachError;

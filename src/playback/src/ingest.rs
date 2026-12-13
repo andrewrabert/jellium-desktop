@@ -63,7 +63,7 @@ pub trait IngestCtx {
 /// variants exist because the prior C++ path didn't route them through
 /// the dispatcher queue either.
 #[derive(Debug)]
-pub(crate) enum IngestOut {
+pub enum IngestOut {
     Input(Input),
     /// The window-extent cell was rewritten; the driver wakes the
     /// platform-abi window subscribers, which pull the new snapshot.
@@ -126,7 +126,7 @@ impl IngestState {
 
 /// Decode one [`Event`] into zero or more [`IngestOut`]s.
 /// Re-exported under stable FFI-facing name for [`crate::ingest_driver`].
-pub(crate) fn ingest_event_for_ffi<C: IngestCtx>(
+pub fn ingest_event_for_ffi<C: IngestCtx>(
     event: &Event,
     state: &IngestState,
     ctx: &C,
@@ -136,7 +136,7 @@ pub(crate) fn ingest_event_for_ffi<C: IngestCtx>(
 
 /// Run only the property-digest path. Used by the Wayland fast path
 /// that synthesizes osd-dimension updates outside the mpv event stream.
-pub(crate) fn ingest_property_for_ffi<C: IngestCtx>(
+pub fn ingest_property_for_ffi<C: IngestCtx>(
     id: ObserveId,
     value: &PropertyValue,
     state: &IngestState,
@@ -145,7 +145,7 @@ pub(crate) fn ingest_property_for_ffi<C: IngestCtx>(
     digest_property(id, value, state, ctx)
 }
 
-pub(crate) fn ingest<C: IngestCtx>(
+pub fn ingest<C: IngestCtx>(
     event: &Event,
     state: &IngestState,
     ctx: &C,
@@ -153,10 +153,7 @@ pub(crate) fn ingest<C: IngestCtx>(
     Ok(match event {
         Event::Shutdown => vec![IngestOut::Shutdown],
         Event::FileLoaded => vec![IngestOut::Input(Input::FileLoaded)],
-        Event::EndFile(reason) => Some(end_file_input(reason))
-            .into_iter()
-            .map(IngestOut::Input)
-            .collect(),
+        Event::EndFile(reason) => vec![IngestOut::Input(end_file_input(reason))],
         Event::PropertyChange { id, value, .. } => digest_property(*id, value, state, ctx)?,
         _ => Vec::new(),
     })
@@ -276,7 +273,7 @@ fn digest_osd_dims<C: IngestCtx>(
 
 /// The extent a reported scale and an exact logical content size name; the
 /// physical size is the single conversion of the logical one.
-pub(crate) fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExtent, ExtentError> {
+pub fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(logical.to_physical(scale)?, scale, logical)
 }
 
@@ -284,7 +281,7 @@ pub(crate) fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExte
 ///
 /// mpv's pixel size is carried through verbatim; the logical size is the
 /// single conversion of it.
-pub(crate) fn extent_of(scale: Scale, physical: PhysicalSize) -> Result<WindowExtent, ExtentError> {
+pub fn extent_of(scale: Scale, physical: PhysicalSize) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
@@ -313,7 +310,7 @@ fn digest_cache_state(value: &PropertyValue) -> Vec<IngestOut> {
     vec![IngestOut::Input(Input::BufferedRanges(ranges))]
 }
 
-fn as_flag(v: &PropertyValue) -> Option<bool> {
+const fn as_flag(v: &PropertyValue) -> Option<bool> {
     if let PropertyValue::Flag(f) = v {
         Some(*f)
     } else {
@@ -321,7 +318,7 @@ fn as_flag(v: &PropertyValue) -> Option<bool> {
     }
 }
 
-fn as_int(v: &PropertyValue) -> Option<i64> {
+const fn as_int(v: &PropertyValue) -> Option<i64> {
     if let PropertyValue::Int(i) = v {
         Some(*i)
     } else {
@@ -329,7 +326,7 @@ fn as_int(v: &PropertyValue) -> Option<i64> {
     }
 }
 
-fn as_double(v: &PropertyValue) -> Option<f64> {
+const fn as_double(v: &PropertyValue) -> Option<f64> {
     if let PropertyValue::Double(d) = v {
         Some(*d)
     } else {

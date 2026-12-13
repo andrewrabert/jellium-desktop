@@ -6,7 +6,7 @@
 pub mod theme;
 use std::ffi::{CStr, c_char};
 
-fn parse_hex_nibble(c: u8) -> Option<u8> {
+const fn parse_hex_nibble(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(10 + c - b'a'),
@@ -135,7 +135,7 @@ pub fn parse_mpv(s: &[u8]) -> u32 {
     }
 }
 
-unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
+const unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
     if s.is_null() {
         return &[];
     }

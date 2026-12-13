@@ -60,8 +60,8 @@ impl Stack {
     pub fn empty(
         metadata: crate::shell::metadata::ApplicationMetadata,
         settings_factory: fn() -> crate::shell::settings::Settings,
-    ) -> Stack {
-        Stack {
+    ) -> Self {
+        Self {
             settings_factory,
             metadata,
             views: Vec::new(),
@@ -69,13 +69,13 @@ impl Stack {
     }
 
     #[must_use]
-    pub fn occupied(&self) -> bool {
+    pub const fn occupied(&self) -> bool {
         !self.views.is_empty()
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_settings() -> Stack {
-        Stack {
+    pub(crate) fn testing_settings() -> Self {
+        Self {
             settings_factory: crate::shell::settings::Settings::testing,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(

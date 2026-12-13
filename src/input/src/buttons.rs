@@ -1,5 +1,6 @@
 //! linux/input-event-codes.h pointer button codes — the cross-platform
 //! "button code" currency passed to [`crate::jfn_input_dispatch_mouse_button`].
+//!
 //! Defined here so every backend (Wayland, X11, macOS, Windows) shares one
 //! definition instead of redeclaring the literals.
 

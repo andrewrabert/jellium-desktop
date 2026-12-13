@@ -57,7 +57,7 @@ struct PaintState {
 }
 
 impl PaintState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             saved_frame_rate: Mutex::new(None),
             resize_gen: AtomicU64::new(0),
@@ -103,16 +103,16 @@ impl PaintState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PaintMode {
+pub struct PaintMode {
     shared_textures: bool,
 }
 
 impl PaintMode {
-    pub(crate) fn new(shared_textures: bool) -> Self {
+    pub(crate) const fn new(shared_textures: bool) -> Self {
         Self { shared_textures }
     }
 
-    pub(crate) fn shared_textures(self) -> bool {
+    pub(crate) const fn shared_textures(self) -> bool {
         self.shared_textures
     }
 
@@ -122,7 +122,7 @@ impl PaintMode {
 }
 
 #[derive(Clone)]
-pub(crate) struct PaintScheduler {
+pub struct PaintScheduler {
     mode: Arc<dyn PaintSchedulerMode>,
 }
 
@@ -380,7 +380,7 @@ fn active_invalidate_tick(
 }
 
 /// What the scheduler decided about one produced frame.
-pub(crate) enum Verdict {
+pub enum Verdict {
     Present,
     /// The frame is elided; the producer named here owes the successor.
     Supersede,

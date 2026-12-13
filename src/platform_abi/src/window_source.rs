@@ -6,7 +6,7 @@ use crate::geometry::{
     ExtentError, PointsToPixelsError, WindowBasis, WindowExtent, WindowPlacement, WindowPos,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowState {
     pub extent: WindowExtent,
     pub position: Option<WindowPos>,

@@ -34,39 +34,39 @@ impl Node {
     #[must_use]
     pub unsafe fn from_raw(raw: *const sys::mpv_node) -> Self {
         if raw.is_null() {
-            return Node::None;
+            return Self::None;
         }
         let raw = unsafe { &*raw };
         match raw.format {
             sys::mpv_format::MPV_FORMAT_STRING => {
                 let s = unsafe { raw.u.string };
                 if s.is_null() {
-                    Node::String(String::new())
+                    Self::String(String::new())
                 } else {
-                    Node::String(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
+                    Self::String(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
                 }
             }
-            sys::mpv_format::MPV_FORMAT_FLAG => Node::Flag(unsafe { raw.u.flag } != 0),
-            sys::mpv_format::MPV_FORMAT_INT64 => Node::Int(unsafe { raw.u.int64 }),
-            sys::mpv_format::MPV_FORMAT_DOUBLE => Node::Double(unsafe { raw.u.double_ }),
+            sys::mpv_format::MPV_FORMAT_FLAG => Self::Flag(unsafe { raw.u.flag } != 0),
+            sys::mpv_format::MPV_FORMAT_INT64 => Self::Int(unsafe { raw.u.int64 }),
+            sys::mpv_format::MPV_FORMAT_DOUBLE => Self::Double(unsafe { raw.u.double_ }),
             sys::mpv_format::MPV_FORMAT_NODE_ARRAY => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Node::Array(Vec::new());
+                    return Self::Array(Vec::new());
                 }
                 let l = &*list;
                 let len = usize::try_from(l.num).unwrap_or(0);
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
                     let v = l.values.add(i);
-                    out.push(Node::from_raw(v));
+                    out.push(Self::from_raw(v));
                 }
-                Node::Array(out)
+                Self::Array(out)
             },
             sys::mpv_format::MPV_FORMAT_NODE_MAP => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Node::Map(Vec::new());
+                    return Self::Map(Vec::new());
                 }
                 let l = &*list;
                 let len = usize::try_from(l.num).unwrap_or(0);
@@ -79,29 +79,29 @@ impl Node {
                         CStr::from_ptr(k).to_string_lossy().into_owned()
                     };
                     let v = l.values.add(i);
-                    out.push((key, Node::from_raw(v)));
+                    out.push((key, Self::from_raw(v)));
                 }
-                Node::Map(out)
+                Self::Map(out)
             },
             sys::mpv_format::MPV_FORMAT_BYTE_ARRAY => unsafe {
                 let ba = raw.u.ba;
                 if ba.is_null() {
-                    return Node::ByteArray(Vec::new());
+                    return Self::ByteArray(Vec::new());
                 }
                 let b = &*ba;
                 if b.data.is_null() || b.size == 0 {
-                    return Node::ByteArray(Vec::new());
+                    return Self::ByteArray(Vec::new());
                 }
                 let slice = std::slice::from_raw_parts(b.data as *const u8, b.size);
-                Node::ByteArray(slice.to_vec())
+                Self::ByteArray(slice.to_vec())
             },
-            _ => Node::None,
+            _ => Self::None,
         }
     }
 
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
-        if let Node::String(s) = self {
+        if let Self::String(s) = self {
             Some(s)
         } else {
             None
@@ -109,8 +109,8 @@ impl Node {
     }
 
     #[must_use]
-    pub fn as_int(&self) -> Option<i64> {
-        if let Node::Int(v) = self {
+    pub const fn as_int(&self) -> Option<i64> {
+        if let Self::Int(v) = self {
             Some(*v)
         } else {
             None
@@ -118,8 +118,8 @@ impl Node {
     }
 
     #[must_use]
-    pub fn as_double(&self) -> Option<f64> {
-        if let Node::Double(v) = self {
+    pub const fn as_double(&self) -> Option<f64> {
+        if let Self::Double(v) = self {
             Some(*v)
         } else {
             None
@@ -127,8 +127,8 @@ impl Node {
     }
 
     #[must_use]
-    pub fn as_flag(&self) -> Option<bool> {
-        if let Node::Flag(v) = self {
+    pub const fn as_flag(&self) -> Option<bool> {
+        if let Self::Flag(v) = self {
             Some(*v)
         } else {
             None
@@ -136,8 +136,8 @@ impl Node {
     }
 
     #[must_use]
-    pub fn as_array(&self) -> Option<&NodeArray> {
-        if let Node::Array(a) = self {
+    pub const fn as_array(&self) -> Option<&NodeArray> {
+        if let Self::Array(a) = self {
             Some(a)
         } else {
             None
@@ -145,8 +145,8 @@ impl Node {
     }
 
     #[must_use]
-    pub fn as_map(&self) -> Option<&NodeMap> {
-        if let Node::Map(m) = self {
+    pub const fn as_map(&self) -> Option<&NodeMap> {
+        if let Self::Map(m) = self {
             Some(m)
         } else {
             None
@@ -155,7 +155,7 @@ impl Node {
 
     /// Lookup a key in a `Node::Map`. Returns `None` for non-maps or missing keys.
     #[must_use]
-    pub fn get(&self, key: &str) -> Option<&Node> {
+    pub fn get(&self, key: &str) -> Option<&Self> {
         self.as_map()?
             .iter()
             .find(|(k, _)| k == key)

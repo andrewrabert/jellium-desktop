@@ -212,7 +212,7 @@ impl GeoWork {
         }
     }
 
-    fn latch_sync(&mut self, hi: i32, lo: u32) {
+    const fn latch_sync(&mut self, hi: i32, lo: u32) {
         if self.sync_counter == 0 {
             return;
         }
@@ -826,7 +826,7 @@ impl GeoLoop {
         video_host: Window,
         root: Window,
         boot: PublishedParent,
-    ) -> GeoLoop {
+    ) -> Self {
         let watch_mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
         watch_window(&conn, parent, watch_mask);
         watch_window(&conn, video_host, EventMask::SUBSTRUCTURE_NOTIFY);
@@ -842,7 +842,7 @@ impl GeoLoop {
 
         let work = GeoWork::new(boot.scale, &boot);
 
-        GeoLoop {
+        Self {
             conn,
             work,
             parent,

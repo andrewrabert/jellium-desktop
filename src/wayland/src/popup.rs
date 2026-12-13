@@ -10,7 +10,7 @@ use crate::runtime::WlRuntime;
 use smithay_client_toolkit::shell::{WaylandSurface, xdg::XdgSurface as _};
 use wayland_client::protocol::wl_surface::WlSurface;
 
-pub(crate) struct WlPopupSurface {
+pub struct WlPopupSurface {
     pub(crate) rt: &'static WlRuntime,
 }
 
@@ -67,7 +67,7 @@ fn send(rt: &WlRuntime, command: PopupCommand) {
     }
 }
 
-pub(crate) struct WlMenuHost {
+pub struct WlMenuHost {
     pub(crate) rt: &'static WlRuntime,
 }
 impl MenuHost for WlMenuHost {
@@ -88,7 +88,7 @@ impl MenuHost for WlMenuHost {
 
 /// Content adapter. Protocol routing invokes the registered destination;
 /// only this adapter knows the destination contains a software menu.
-pub(crate) struct MenuInput {
+pub struct MenuInput {
     rt: &'static WlRuntime,
     generation: Generation,
     popup: std::sync::OnceLock<WlSurface>,

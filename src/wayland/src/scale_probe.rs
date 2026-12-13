@@ -22,7 +22,7 @@ use jfn_platform_abi::WindowPos;
 use crate::scale::Scale120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ScaleProbeError {
+pub enum ScaleProbeError {
     /// No `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` in the environment.
     #[error("no Wayland session")]
     NoWaylandSession,
@@ -39,7 +39,7 @@ pub(crate) enum ScaleProbeError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProbeTarget {
+pub enum ProbeTarget {
     /// The output containing this point (compositor logical coordinates).
     Point { x: i32, y: i32 },
     /// The first usable output, for callers with no better anchor.
@@ -49,10 +49,10 @@ pub(crate) enum ProbeTarget {
 impl ProbeTarget {
     /// The output holding `position`, or the first usable output when the
     /// caller has no position to anchor to.
-    pub(crate) fn at(position: Option<WindowPos>) -> ProbeTarget {
+    pub(crate) const fn at(position: Option<WindowPos>) -> Self {
         match position {
-            Some(p) => ProbeTarget::Point { x: p.x, y: p.y },
-            None => ProbeTarget::FirstOutput,
+            Some(p) => Self::Point { x: p.x, y: p.y },
+            None => Self::FirstOutput,
         }
     }
 }
@@ -61,7 +61,7 @@ impl ProbeTarget {
 /// from complete metadata — an output still mid-advertisement is skipped, not
 /// guessed at.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OutputCandidate {
+pub struct OutputCandidate {
     logical_pos: (i32, i32),
     logical_size: (i32, i32),
     /// Current mode dimensions, in the panel's native (untransformed) axes.
@@ -72,7 +72,7 @@ pub(crate) struct OutputCandidate {
 }
 
 impl OutputCandidate {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         logical_pos: (i32, i32),
         logical_size: (i32, i32),
         mode: (i32, i32),
@@ -86,7 +86,7 @@ impl OutputCandidate {
         }
     }
 
-    fn contains(&self, x: i32, y: i32) -> bool {
+    const fn contains(&self, x: i32, y: i32) -> bool {
         let (lx, ly) = self.logical_pos;
         let (lw, lh) = self.logical_size;
         x >= lx && x < lx.saturating_add(lw) && y >= ly && y < ly.saturating_add(lh)
@@ -108,7 +108,7 @@ impl OutputCandidate {
 /// Pure output selection + calculation. A point target falls back to the
 /// first usable output when no output contains the point (the point may be a
 /// stale position from a disconnected output).
-pub(crate) fn select_scale(
+pub fn select_scale(
     outputs: &[OutputCandidate],
     target: ProbeTarget,
 ) -> Result<Scale120, ScaleProbeError> {
@@ -150,7 +150,7 @@ impl ProvidesRegistryState for State {
 delegate_dispatch2!(State);
 delegate_registry!(State);
 
-fn transform_swaps_axes(t: wl_output::Transform) -> bool {
+const fn transform_swaps_axes(t: wl_output::Transform) -> bool {
     matches!(
         t,
         wl_output::Transform::_90
@@ -210,13 +210,13 @@ fn collect_candidates() -> Result<Vec<OutputCandidate>, ScaleProbeError> {
 }
 
 /// Query the live display and derive the scale for `target`.
-pub(crate) fn probe_scale(target: ProbeTarget) -> Result<Scale120, ScaleProbeError> {
+pub fn probe_scale(target: ProbeTarget) -> Result<Scale120, ScaleProbeError> {
     select_scale(&collect_candidates()?, target)
 }
 
 /// [`probe_scale`] on a throwaway thread, waiting at most `timeout`. On
 /// timeout the thread is abandoned.
-pub(crate) async fn probe_scale_bounded(
+pub async fn probe_scale_bounded(
     target: ProbeTarget,
     timeout: std::time::Duration,
 ) -> Result<Scale120, ScaleProbeError> {

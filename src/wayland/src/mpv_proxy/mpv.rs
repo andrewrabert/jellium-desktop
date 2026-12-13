@@ -152,7 +152,7 @@ impl MpvShell {
         }
     }
 
-    fn next_serial(&mut self) -> u32 {
+    const fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
     }

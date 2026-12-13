@@ -114,6 +114,6 @@ pub fn library_path(build_dir: &Path) -> PathBuf {
 }
 
 /// The shared library filename used at runtime (with SONAME).
-pub fn runtime_library_name() -> &'static str {
+pub const fn runtime_library_name() -> &'static str {
     RUNTIME_NAME
 }

@@ -93,7 +93,8 @@ pub(crate) fn deliver(ev: &PlaybackEvent) {
             call_exec_js(&format!("window._nativeFullscreenChanged({fullscreen})"));
         }
         PlaybackEventKind::DisplayHzChanged => {
-            if let Some(cb) = slot().lock().set_hz {
+            let set_hz = slot().lock().set_hz;
+            if let Some(cb) = set_hz {
                 cb(snap.display_hz);
             }
         }

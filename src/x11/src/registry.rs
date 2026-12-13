@@ -52,12 +52,12 @@ impl SurfaceId {
 /// Structure capability over one overlay window. Held by the geometry thread;
 /// every method runs on the geometry connection. This is the ONLY type that may
 /// issue `configure_window` / map / unmap against an overlay.
-pub(crate) struct StructureSurface {
+pub struct StructureSurface {
     window: Window,
 }
 
 impl StructureSurface {
-    pub(crate) fn window(&self) -> Window {
+    pub(crate) const fn window(&self) -> Window {
         self.window
     }
 
@@ -111,7 +111,7 @@ impl StructureSurface {
 /// pixel upload only. Exposes the raw ids the SHM/GPU present paths need but no
 /// structure op — the sole-writer grep guard (see the test at the bottom of
 /// [`crate::geometry`]) asserts no `configure_window` reaches a content module.
-pub(crate) struct ContentSurface {
+pub struct ContentSurface {
     window: Window,
     gc: Gcontext,
 }
@@ -120,11 +120,11 @@ pub(crate) struct ContentSurface {
 unsafe impl Send for ContentSurface {}
 
 impl ContentSurface {
-    pub(crate) fn window(&self) -> Window {
+    pub(crate) const fn window(&self) -> Window {
         self.window
     }
 
-    pub(crate) fn gc(&self) -> Gcontext {
+    pub(crate) const fn gc(&self) -> Gcontext {
         self.gc
     }
 
@@ -136,7 +136,7 @@ impl ContentSurface {
 
 /// Build both capability handles from a freshly-created window + GC. This is
 /// the single split point; no caller retains the raw `(window, gc)` pair.
-pub(crate) fn split_capabilities(
+pub const fn split_capabilities(
     window: Window,
     gc: Gcontext,
 ) -> (StructureSurface, ContentSurface) {
@@ -145,7 +145,7 @@ pub(crate) fn split_capabilities(
 
 /// Per-surface shared record. Holds the content actor; structure state —
 /// including the surface's one visibility value — lives on the geometry thread.
-pub(crate) struct SurfaceRecord {
+pub struct SurfaceRecord {
     pub(crate) actor: OverlayActor,
     /// Set by `Platform::surface_window_target`. The geometry thread gives an
     /// external window an empty `XShape` input region and issues no `GrabButton`
@@ -156,7 +156,7 @@ pub(crate) struct SurfaceRecord {
     pub(crate) top_physical: i32,
 }
 
-pub(crate) struct SurfaceRegistry {
+pub struct SurfaceRegistry {
     surfaces: SlotMap<SurfaceId, SurfaceRecord>,
 }
 
@@ -184,21 +184,23 @@ impl SurfaceRegistry {
         self.surfaces.remove(id)
     }
 
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (SurfaceId, SurfaceRecord)> + '_ {
-        self.surfaces.drain()
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = SurfaceRecord> + use<> {
+        std::mem::take(&mut self.surfaces)
+            .into_iter()
+            .map(|(_, record)| record)
     }
 }
 
 static REGISTRY: OnceLock<Mutex<SurfaceRegistry>> = OnceLock::new();
 
-pub(crate) fn registry() -> &'static Mutex<SurfaceRegistry> {
+pub fn registry() -> &'static Mutex<SurfaceRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(SurfaceRegistry::new()))
 }
 
 /// Commands the geometry thread executes as the sole structure writer. Every
 /// CEF-facing structure op enqueues one and wakes the geometry thread; there is
 /// no timer.
-pub(crate) enum GeometryCommand {
+pub enum GeometryCommand {
     /// Create the window for a reserved id and hand its [`ContentSurface`] to
     /// the actor. The surface is born at `initial`.
     Create { id: SurfaceId, initial: Visibility },
@@ -239,7 +241,7 @@ static FENCE: LazyLock<Fence> = LazyLock::new(|| Fence {
 });
 
 /// Install the command channel. Called once as the geometry thread starts.
-pub(crate) fn install_command_channel() {
+pub fn install_command_channel() {
     let (tx, rx) = unbounded_channel();
     let _ = QUEUE.set(tx);
     let _ = QUEUE_RX.set(Mutex::new(rx));
@@ -248,7 +250,7 @@ pub(crate) fn install_command_channel() {
 /// Enqueue a command and wake the geometry thread, returning the ticket
 /// [`wait_applied`] waits on. `None` before the channel exists (pre-boot) or
 /// after teardown, where nothing will ever apply the command.
-pub(crate) fn enqueue(cmd: GeometryCommand) -> Option<u64> {
+pub fn enqueue(cmd: GeometryCommand) -> Option<u64> {
     let tx = QUEUE.get()?;
     let ticket = {
         let mut next = FENCE.next.lock();
@@ -264,7 +266,7 @@ pub(crate) fn enqueue(cmd: GeometryCommand) -> Option<u64> {
 
 /// Drain all pending commands, with the mark covering every ticket minted so
 /// far. Called only by the geometry thread on wake.
-pub(crate) fn drain_commands() -> (Vec<GeometryCommand>, u64) {
+pub fn drain_commands() -> (Vec<GeometryCommand>, u64) {
     let Some(rx) = QUEUE_RX.get() else {
         return (Vec::new(), 0);
     };
@@ -279,7 +281,7 @@ pub(crate) fn drain_commands() -> (Vec<GeometryCommand>, u64) {
 
 /// Announce that every ticket up to `mark` has been applied and round-tripped.
 /// Called only by the geometry thread.
-pub(crate) fn publish_applied(mark: u64) {
+pub fn publish_applied(mark: u64) {
     FENCE.applied.send_if_modified(|applied| {
         if mark > *applied {
             *applied = mark;
@@ -295,7 +297,7 @@ pub(crate) fn publish_applied(mark: u64) {
 /// The requester awaits it on the runtime it already runs on. The receiver
 /// reads the mark current at the time it asks, so a mark published before or
 /// during the subscription is never missed.
-pub(crate) async fn wait_applied(ticket: u64) {
+pub async fn wait_applied(ticket: u64) {
     let mut applied = FENCE.applied.subscribe();
     // An error means the sender is gone, which the static rules out.
     let _ = applied.wait_for(|mark| *mark >= ticket).await;

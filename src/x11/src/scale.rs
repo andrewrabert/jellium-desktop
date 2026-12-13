@@ -44,7 +44,7 @@ fn unanswered() -> Scale {
 ///
 /// `Xft.dpi` first, then the screen's own DPI. [`Scale::ONE`] when neither
 /// answered, logged once as this backend's decision.
-pub(crate) fn query_display_scale() -> Scale {
+pub fn query_display_scale() -> Scale {
     probe().unwrap_or_else(unanswered)
 }
 
@@ -58,7 +58,7 @@ fn probe() -> Option<Scale> {
 
 /// The scale X11 reports for the app window: the geometry thread's published
 /// scale once it has published one, else [`query_display_scale`].
-pub(crate) fn window_scale() -> Scale {
+pub fn window_scale() -> Scale {
     crate::x11_state::published_parent().map_or_else(query_display_scale, |s| s.scale)
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn window_scale() -> Scale {
 ///
 /// X11's DPI sources are per-server, not per-display, so every position
 /// names the same scale as [`query_display_scale`].
-pub(crate) fn display_scale(at: Option<WindowPos>) -> Scale {
+pub fn display_scale(at: Option<WindowPos>) -> Scale {
     tracing::trace!(
         target: "x11::scale",
         "X11 DPI is per-server, so {at:?} names the scale X11 reports"
@@ -114,7 +114,7 @@ const MM_PER_INCH: f64 = 25.4;
 // the screen's DPI from its pixel and millimetre extents, quantized
 // rejects a zero millimetre extent, a non-finite DPI, and axes that
 // quantize to different half-steps
-pub(crate) fn screen_dpi_scale(
+pub fn screen_dpi_scale(
     width_px: u16,
     height_px: u16,
     width_mm: u16,
@@ -140,21 +140,21 @@ pub(crate) fn screen_dpi_scale(
 ///
 /// X11 publishes no logical size, so this backend divides the physical size
 /// by the scale it reports to name one.
-pub(crate) fn extent(physical: PhysicalSize, scale: Scale) -> Result<WindowExtent, ExtentError> {
+pub fn extent(physical: PhysicalSize, scale: Scale) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
 /// The pointer position in the space `extent`'s logical size names.
 ///
 /// The identity when no extent has been published.
-pub(crate) fn view_point(extent: Option<WindowExtent>, p: PhysicalPoint) -> LogicalPoint {
+pub fn view_point(extent: Option<WindowExtent>, p: PhysicalPoint) -> LogicalPoint {
     extent.map_or(LogicalPoint { x: p.x, y: p.y }, |e| e.to_logical_point(p))
 }
 
 /// Half-steps of 96 DPI, matching mpv's `x11_common.c`, so saved logical
 /// sizes round-trip across the ownership change. Rejects a result at or below
 /// 1.0.
-pub(crate) fn quantize_dpi(dpi: f64) -> Option<Scale> {
+pub fn quantize_dpi(dpi: f64) -> Option<Scale> {
     half_steps_to_scale(quantize_dpi_steps(dpi)?, dpi)
 }
 

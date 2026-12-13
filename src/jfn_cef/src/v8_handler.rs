@@ -4,7 +4,7 @@ use crate::cef_object::CefObject;
 use cef::*;
 
 #[derive(Clone)]
-pub(crate) struct NativeHandlerBuilder {
+pub struct NativeHandlerBuilder {
     pub(crate) cef: CefObject<cef::sys::_cef_v8_handler_t, Self>,
 }
 

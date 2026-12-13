@@ -23,8 +23,8 @@ pub struct Spinner {
 
 impl Spinner {
     #[must_use]
-    pub fn new(accent: Color, track: Color, started: Instant) -> Spinner {
-        Spinner {
+    pub const fn new(accent: Color, track: Color, started: Instant) -> Self {
+        Self {
             accent,
             track,
             started,

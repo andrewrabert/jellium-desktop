@@ -22,17 +22,17 @@ struct Resp {
     len: usize,
 }
 
-fn echo_len(r: &Req) -> Resp {
+const fn echo_len(r: &Req) -> Resp {
     Resp {
         len: r.payload.len(),
     }
 }
 
-fn tag_a(_r: &Req) -> Resp {
+const fn tag_a(_r: &Req) -> Resp {
     Resp { len: 1 }
 }
 
-fn tag_b(_r: &Req) -> Resp {
+const fn tag_b(_r: &Req) -> Resp {
     Resp { len: 2 }
 }
 
