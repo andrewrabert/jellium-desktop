@@ -262,82 +262,18 @@ fn draw_text(
     oy: f32,
     color: Color,
 ) {
-    let buf = Fonts::shape(text, font_px);
-    let (Ok(pw), Ok(ph)) = (i32::try_from(pm.width()), i32::try_from(pm.height())) else {
-        return;
-    };
-    let pixels = pm.pixels_mut();
-    let runs: Vec<_> = buf.layout_runs().collect();
-    for run in runs {
-        let glyphs: Vec<_> = run.glyphs.to_vec();
-        for glyph in &glyphs {
-            let phys = glyph.physical((ox, oy + run.line_y), 1.0);
-            let img =
-                with_font_system(|system| fonts.cache.get_image(system, phys.cache_key).clone());
-            let Some(img) = img.as_ref() else {
-                continue;
+    let mut buf = Fonts::shape(text, font_px);
+    let mut paint = Paint::default();
+    with_font_system(|system| {
+        buf.draw(system, &mut fonts.cache, color, |x, y, w, h, c| {
+            let Some(rect) = Rect::from_xywh(x as f32 + ox, y as f32 + oy, w as f32, h as f32)
+            else {
+                return;
             };
-            if img.data.is_empty() {
-                continue;
-            }
-            let (Ok(glyph_w), Ok(glyph_h)) = (
-                i32::try_from(img.placement.width),
-                i32::try_from(img.placement.height),
-            ) else {
-                continue;
-            };
-            let gx = phys.x + img.placement.left;
-            let gy = phys.y - img.placement.top;
-            blend_coverage(pixels, pw, ph, &img.data, glyph_w, glyph_h, gx, gy, color);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blend_coverage(
-    pixels: &mut [tiny_skia::PremultipliedColorU8],
-    pw: i32,
-    ph: i32,
-    coverage: &[u8],
-    cw: i32,
-    ch: i32,
-    ox: i32,
-    oy: i32,
-    color: Color,
-) {
-    let (cr, cg, cb) = (
-        u32::from(color.r()),
-        u32::from(color.g()),
-        u32::from(color.b()),
-    );
-    for row in 0..ch {
-        let py = oy + row;
-        if py < 0 || py >= ph {
-            continue;
-        }
-        for col in 0..cw {
-            let px = ox + col;
-            if px < 0 || px >= pw {
-                continue;
-            }
-            let a = u32::from(coverage[(row * cw + col) as usize]);
-            if a == 0 {
-                continue;
-            }
-            let idx = (py * pw + px) as usize;
-            let dst = pixels[idx];
-            let inv = 255 - a;
-            let nr = (cr * a + u32::from(dst.red()) * inv) / 255;
-            let ng = (cg * a + u32::from(dst.green()) * inv) / 255;
-            let nb = (cb * a + u32::from(dst.blue()) * inv) / 255;
-            let na = a + u32::from(dst.alpha()) * inv / 255;
-            if let Some(p) =
-                tiny_skia::PremultipliedColorU8::from_rgba(nr as u8, ng as u8, nb as u8, na as u8)
-            {
-                pixels[idx] = p;
-            }
-        }
-    }
+            paint.set_color_rgba8(c.r(), c.g(), c.b(), c.a());
+            pm.fill_rect(rect, &paint, Transform::identity(), None);
+        });
+    });
 }
 
 fn rounded_rect(
