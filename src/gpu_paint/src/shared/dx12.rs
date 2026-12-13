@@ -27,7 +27,7 @@ const fn pack_luid(luid: LUID) -> i64 {
 /// D3D12 can always open a shared handle. Whether a given frame opens is
 /// decided per import, and whether this is the producer's adapter is for the
 /// caller to decide.
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter.request_device(&device_descriptor(adapter)).await?;
     Ok(Opened {
         device,
@@ -51,10 +51,10 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
 
 /// Stateless: the handle is the producer's and is only valid inside its paint
 /// callback, so nothing survives the frame.
-pub(crate) struct Importer;
+pub struct Importer;
 
 impl Importer {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self
     }
 }
@@ -141,9 +141,4 @@ fn wgpu_format(format: DXGI_FORMAT) -> Option<wgpu::TextureFormat> {
 
 /// No queue-family transfer on D3D12: the resource crosses devices in the
 /// COMMON state and wgpu's own barriers take it from there.
-pub(crate) fn acquire_barrier(
-    _device: &wgpu::Device,
-    _encoder: &mut wgpu::CommandEncoder,
-    _image: u64,
-) {
-}
+pub fn acquire_barrier(_device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder, _image: u64) {}
