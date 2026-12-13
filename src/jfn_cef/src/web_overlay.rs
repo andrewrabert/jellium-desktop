@@ -72,8 +72,8 @@ enum SyncError {
     WindowState(#[from] WindowStateError),
     #[error("size: {0}")]
     Size(#[from] jfn_platform_abi::ExtentError),
-    #[error("stacking: {0}")]
-    Stack(#[from] jfn_platform_abi::StackError),
+    #[error("surface: {0}")]
+    Surface(#[from] jfn_platform_abi::AllocError),
     #[error("a browser client is already installed")]
     ClientInstalled,
     #[error("CreateBrowser failed")]
@@ -431,17 +431,11 @@ impl WebOverlaySurface {
     }
     pub(crate) fn allocate(
         platform: jfn_platform_abi::PlatformLease,
-    ) -> Result<Arc<Self>, jfn_platform_abi::StackError> {
-        let surface = Arc::new(Self {
-            handle: platform.platform().alloc_surface(
-                Visibility::Hidden,
-                jfn_platform_abi::SurfacePlacement::BelowTitlebar,
-            ),
+    ) -> Result<Arc<Self>, jfn_platform_abi::AllocError> {
+        Ok(Arc::new(Self {
+            handle: platform.platform().alloc_web_overlay()?,
             platform,
-        });
-        let stacker: Arc<dyn jfn_platform_abi::stack::WebOverlayStacker> = surface.clone();
-        jfn_platform_abi::stack::install_web_overlay_stacker(Arc::downgrade(&stacker))?;
-        Ok(surface)
+        }))
     }
 
     /// Returns once the commit carrying `visibility` has landed. The caller
@@ -501,34 +495,9 @@ impl WebOverlaySurface {
     }
 }
 
-impl jfn_platform_abi::stack::WebOverlayStacker for WebOverlaySurface {
-    fn apply_web_overlay_stack(
-        &self,
-        lower: &[jfn_platform_abi::SurfaceHandle],
-        upper: &[jfn_platform_abi::SurfaceHandle],
-    ) -> Result<(), jfn_platform_abi::StackError> {
-        let mut ordered = Vec::with_capacity(lower.len() + upper.len() + 1);
-        ordered.extend_from_slice(lower);
-        if !self.handle.is_none() {
-            ordered.push(self.handle);
-        }
-        ordered.extend_from_slice(upper);
-        self.platform.platform().apply_stack(&ordered)
-    }
-}
-
 impl Drop for WebOverlaySurface {
     fn drop(&mut self) {
-        if let Err(e) = jfn_platform_abi::stack::remove_web_overlay_stacker() {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("web overlay unstacking: {e}"),
-            );
-        }
-        if !self.handle.is_none()
-            && let Err(e) = self.platform.platform().free_surface(self.handle)
-        {
+        if let Err(e) = self.platform.platform().free_surface(self.handle) {
             jfn_logging::log(
                 jfn_logging::Category::Cef,
                 jfn_logging::Level::Error,

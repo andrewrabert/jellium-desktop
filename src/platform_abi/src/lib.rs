@@ -33,7 +33,6 @@ pub mod selection;
 #[cfg_attr(unix, path = "signal_unix.rs")]
 #[cfg_attr(not(unix), path = "signal_other.rs")]
 mod signal;
-pub mod stack;
 mod subscriptions;
 pub mod visibility;
 pub mod window_owner;
@@ -42,10 +41,9 @@ pub mod window_source;
 pub use cef_host::CefHost;
 pub use geometry::{
     BootGeometry, COVERED_SCALES, ExtentError, LogicalPoint, LogicalSize, MpvPlacement, MpvScreen,
-    PhysicalPoint, PhysicalSize, PlacedGeometry, PointsToPixelsError, Scale, ScreenName,
-    SurfacePlacement, SurfaceSize, TargetScreen, Unrepresentable, WebPoint, WindowBasis,
-    WindowExtent, WindowGeometry, WindowPlacement, WindowPoint, WindowPos, points_to_pixels,
-    web_top,
+    Overlay, PhysicalPoint, PhysicalSize, PlacedGeometry, PointsToPixelsError, Scale, ScreenName,
+    SurfaceSize, TargetScreen, Unrepresentable, WebPoint, WindowBasis, WindowExtent,
+    WindowGeometry, WindowPlacement, WindowPoint, WindowPos, points_to_pixels, web_top,
 };
 pub use instance::{Instance, InstanceId};
 pub use jfn_gpu_paint::DamageRect as JfnRect;
@@ -61,7 +59,6 @@ pub use mpv_host::{DefaultMpvHost, MpvHost, VoPump, VoWait};
 pub use osr_popup::{NoOsrPopup, OsrPopupSurface};
 pub use paint::{Content, FrameRetry, FrameSource, PaintFrame, Presented, Superseded};
 pub use selection::{OnText, PrimarySelection};
-pub use stack::Plane;
 pub use visibility::{Ack, Visibility, VisibilityCommit};
 pub use window_owner::{AppCreatedWindow, MpvBootWindow, MpvCreatedWindow, WindowOwner};
 pub use window_source::{
@@ -385,14 +382,6 @@ unsafe impl Send for SurfaceHandle {}
 unsafe impl Sync for SurfaceHandle {}
 
 impl SurfaceHandle {
-    /// The absent handle (allocation failed / no surface).
-    pub const NONE: Self = Self(std::ptr::null_mut());
-
-    #[must_use]
-    pub const fn is_none(self) -> bool {
-        self.0.is_null()
-    }
-
     /// Bridge for pointer-backed backends: wrap a backend surface pointer.
     #[must_use]
     pub const fn from_ptr(p: *mut c_void) -> Self {
@@ -504,8 +493,12 @@ pub trait Platform: Send + Sync {
     fn post_window_cleanup(&self, access: &LifecycleAccess) -> Result<(), HostReleaseError>;
 
     // Per-surface
-    /// The surface starts in `initial`; no surface is born at a default.
-    fn alloc_surface(&self, initial: Visibility, placement: SurfacePlacement) -> SurfaceHandle;
+    /// # Errors
+    /// Fails when the platform is not initialized or the backend cannot create the native surface.
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, AllocError>;
+    /// # Errors
+    /// Fails when the platform is not initialized or the backend cannot create the native surface.
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, AllocError>;
     /// The surface is freed either way.
     ///
     /// # Errors
@@ -542,13 +535,6 @@ pub trait Platform: Send + Sync {
 
     /// Issues the commit carrying `visibility` before returning.
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit;
-
-    /// Applies the whole order, bottom first, in one transaction, and pins the
-    /// video plane below every named surface.
-    ///
-    /// # Errors
-    /// Fails when the backend cannot apply the order.
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), StackError>;
 
     /// How this backend delivers `kind`; `Host` names the backend's own menu
     /// host.
@@ -755,14 +741,12 @@ struct PlatformLeaseWeak {
 /// Acquire native authority only while the initialized runtime remains live.
 /// A successful lease delays cleanup until its work finishes.
 pub fn try_lease() -> Option<PlatformLease> {
-    let published = LIVE_PLATFORM.lock();
-    let published = published.as_ref()?;
-    let live = published.live.upgrade()?;
-    live.count.send_modify(|count| *count += 1);
-    Some(PlatformLease {
-        platform: published.platform,
-        live,
-    })
+    let (platform, live) = LIVE_PLATFORM.lock().as_ref().and_then(|published| {
+        let live = published.live.upgrade()?;
+        live.count.send_modify(|count| *count += 1);
+        Some((published.platform, live))
+    })?;
+    Some(PlatformLease { platform, live })
 }
 
 /// Resolve configuration through the backend's data-only policy. This exposes
@@ -1233,34 +1217,9 @@ impl std::error::Error for DetachError {
     }
 }
 
-#[derive(Debug)]
-pub struct StackError {
-    operation: &'static str,
-    source: Box<dyn std::error::Error + Send + Sync>,
-}
-
-impl StackError {
-    pub fn new(
-        operation: &'static str,
-        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
-    ) -> Self {
-        Self {
-            operation,
-            source: source.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for StackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.operation, self.source)
-    }
-}
-impl std::error::Error for StackError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.source)
-    }
-}
+#[derive(Debug, thiserror::Error)]
+#[error("the backend could not allocate the surface")]
+pub struct AllocError;
 
 /// A backend resource that outlives the window could not be released.
 #[derive(Debug)]
@@ -1330,6 +1289,3 @@ impl PostWindowCleanup {
     /// Retain the native host until process exit when termination is uncertain.
     pub const fn abandon(self) {}
 }
-
-#[cfg(test)]
-static TEST_PLATFORM: Mutex<()> = Mutex::new(());

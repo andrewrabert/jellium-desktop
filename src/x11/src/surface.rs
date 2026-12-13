@@ -18,13 +18,10 @@ pub use jfn_platform_abi::JfnRect;
 
 use jfn_playback::shutdown::jfn_shutting_down;
 
-/// Reserve a surface id and its content actor, then ask the geometry thread to
-/// create the window at `initial`.
-///
 /// Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
 pub fn alloc_surface(
-    initial: Visibility,
+    overlay: jfn_platform_abi::Overlay,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> SurfaceId {
     let actor = OverlayActor::new(gpu);
@@ -35,7 +32,11 @@ pub fn alloc_surface(
         target_ready: Vec::new(),
         top_physical: 0,
     });
-    let _ = enqueue(GeometryCommand::Create { id, initial });
+    let _ = enqueue(GeometryCommand::Create {
+        id,
+        initial: Visibility::Hidden,
+        overlay,
+    });
     id
 }
 
@@ -188,20 +189,4 @@ pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit
         None => Ack::immediate(),
     };
     VisibilityCommit::issued(visibility, ack)
-}
-
-/// Stack `ordered[0..]` above the app top-level, bottom to top.
-///
-/// # Errors
-///
-/// Returns a [`jfn_platform_abi::StackError`] when the geometry thread is not
-/// running.
-pub fn apply_stack(ordered: &[SurfaceId]) -> Result<(), jfn_platform_abi::StackError> {
-    enqueue(GeometryCommand::SetOrder {
-        ids: ordered.to_vec(),
-    })
-    .map(|_ticket| ())
-    .ok_or_else(|| {
-        jfn_platform_abi::StackError::new("X11 restack", "the geometry thread is not running")
-    })
 }

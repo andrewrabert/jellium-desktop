@@ -136,14 +136,14 @@ impl Platform for WaylandPlatform {
         stopped.map_err(|e| jfn_platform_abi::HostReleaseError::new("mpv proxy socket removal", e))
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
-        SurfaceHandle::from_ptr(
-            wl_ops::alloc_surface(self.rt(), initial, placement).cast::<c_void>(),
-        )
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Web)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Shell)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
@@ -180,22 +180,6 @@ impl Platform for WaylandPlatform {
             s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
             visibility,
         )
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        // SAFETY: a `&[SurfaceHandle]` (i.e. `&[*mut c_void]`) and a
-        // `&[*mut PlatformSurface]` have identical layout; each handle was
-        // minted by this backend's `alloc_surface`.
-        let typed: &[*mut crate::wl_state::PlatformSurface] = unsafe {
-            std::slice::from_raw_parts(
-                ordered
-                    .as_ptr()
-                    .cast::<*mut crate::wl_state::PlatformSurface>(),
-                ordered.len(),
-            )
-        };
-        wl_ops::restack(self.rt(), typed)
-            .map_err(|e| jfn_platform_abi::StackError::new("Wayland restack", e))
     }
 
     fn menu_delivery(

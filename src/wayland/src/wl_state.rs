@@ -266,21 +266,18 @@ pub struct PlatformSurface {
     /// Set by `Platform::surface_window_target`. The actor attaches no buffer
     /// and drops every present for a surface with this set.
     pub external: bool,
-    pub placement: jfn_platform_abi::SurfacePlacement,
+    pub overlay: jfn_platform_abi::Overlay,
 }
 
 impl PlatformSurface {
-    pub(crate) const fn new(
-        visibility: Visibility,
-        placement: jfn_platform_abi::SurfacePlacement,
-    ) -> Self {
+    pub(crate) const fn new(visibility: Visibility, overlay: jfn_platform_abi::Overlay) -> Self {
         Self {
             surface: None,
             subsurface: None,
             visibility,
             layer_actor: None,
             external: false,
-            placement,
+            overlay,
         }
     }
 }

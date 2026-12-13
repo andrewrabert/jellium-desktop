@@ -52,14 +52,20 @@ struct Entry {
 }
 
 impl Entry {
-    fn create(devices: &Devices, id: SurfaceId) -> windows_core::Result<Entry> {
+    fn create(
+        devices: &Devices,
+        id: SurfaceId,
+        overlay: jfn_platform_abi::Overlay,
+    ) -> windows_core::Result<Entry> {
         let content = devices.new_visual()?;
         let popup = devices.new_visual()?;
         unsafe {
             content.AddVisual(&popup, true, None::<&IDCompositionVisual>)?;
-            devices
-                .root()
-                .AddVisual(&content, true, None::<&IDCompositionVisual>)?;
+            devices.root().AddVisual(
+                &content,
+                overlay == jfn_platform_abi::Overlay::Shell,
+                None::<&IDCompositionVisual>,
+            )?;
         }
         Ok(Entry {
             id,
@@ -165,25 +171,20 @@ pub(crate) fn cleanup() {
     st.devices = None;
 }
 
-/// Allocate a surface: a content visual parented on top of the root and a
-/// popup visual nested under it.
-pub(crate) fn alloc() -> SurfaceHandle {
+pub(crate) fn alloc(
+    overlay: jfn_platform_abi::Overlay,
+) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
     let mut st = STATE.lock();
     let id = SurfaceId(st.next_id);
-    let Some(devices) = st.devices.as_ref() else {
-        return SurfaceHandle::NONE;
-    };
-    let entry = match Entry::create(devices, id) {
-        Ok(entry) => entry,
-        Err(e) => {
-            tracing::error!(target: "platform", "surface creation failed: {e:?}");
-            return SurfaceHandle::NONE;
-        }
-    };
+    let devices = st.devices.as_ref().ok_or(jfn_platform_abi::AllocError)?;
+    let entry = Entry::create(devices, id, overlay).map_err(|_| jfn_platform_abi::AllocError)?;
     devices.commit();
     st.next_id += 1;
     st.surfaces.push(entry);
-    SurfaceHandle::from_id(id.0)
+    drop(st);
+    let s = SurfaceHandle::from_id(id.0);
+    let _applied = set_visibility(s, Visibility::Hidden);
+    Ok(s)
 }
 
 /// Unparent and drop a surface, its visuals and its painters.
@@ -198,53 +199,6 @@ pub(crate) fn free(h: SurfaceHandle) {
         entry.unparent(devices.root());
         devices.commit();
     }
-}
-
-/// Apply the whole z-order to the root's children, bottom-to-top. Live
-/// surfaces `ordered` does not name keep their relative order above those it
-/// does, so every live surface stays parented. Video needs no placing: the
-/// composition target composes above the top-level window's children, mpv's
-/// VO window among them, so every visual is above it.
-pub(crate) fn apply_stack(ordered: &[SurfaceHandle]) -> windows::core::Result<()> {
-    let mut st = STATE.lock();
-    let Registry {
-        devices, surfaces, ..
-    } = &mut *st;
-    let Some(root) = devices.as_ref().map(Devices::root) else {
-        return Ok(());
-    };
-    let rank = |e: &Entry| ordered.iter().position(|h| h.id() == e.id.0);
-
-    let (mut named, mut unnamed): (Vec<Entry>, Vec<Entry>) = std::mem::take(surfaces)
-        .into_iter()
-        .partition(|e| rank(e).is_some());
-    named.sort_by_key(|e| rank(e).unwrap_or(usize::MAX));
-    named.append(&mut unnamed);
-
-    let mut first_failure = None;
-    unsafe {
-        for entry in &named {
-            let _ = root.RemoveVisual(entry.content.visual());
-        }
-        let mut prev: Option<&IDCompositionVisual> = None;
-        for entry in &named {
-            let visual = entry.content.visual();
-            let placed = match prev {
-                Some(prev) => root.AddVisual(visual, true, prev),
-                None => root.AddVisual(visual, false, None::<&IDCompositionVisual>),
-            };
-            match placed {
-                Ok(()) => prev = Some(visual),
-                Err(e) => {
-                    first_failure.get_or_insert(e);
-                }
-            }
-        }
-    }
-
-    *surfaces = named;
-    st.commit();
-    first_failure.map_or(Ok(()), Err)
 }
 
 /// Set a surface's content visual to `visibility`, publish it, and wait for

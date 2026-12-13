@@ -35,9 +35,7 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use actor::{Actor, Channel, Work};
-use jfn_platform_abi::{
-    Plane, SurfaceHandle, SurfacePlacement, SurfaceSize, Visibility, WindowStateError,
-};
+use jfn_platform_abi::{SurfaceHandle, SurfaceSize, WindowStateError};
 
 /// Application policy injected by the process composition root.
 #[derive(Clone, Copy)]
@@ -124,16 +122,12 @@ pub enum StartError {
     StartupAlreadyClaimed,
     #[error("shell thread could not start: {0}")]
     Thread(#[from] std::io::Error),
-    #[error("shell overlay stacking: {0}")]
-    Stack(#[from] jfn_platform_abi::StackError),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShellShutdownError {
     #[error("shell termination unconfirmed: {0:?}")]
     Unterminated(ShutdownOutcome),
-    #[error("shell overlay unstacking: {0}")]
-    Unstacked(#[from] jfn_platform_abi::StackError),
     #[error("shell overlay surface: {0}")]
     Surface(#[from] jfn_platform_abi::DetachError),
 }
@@ -186,12 +180,10 @@ pub async fn shell_start(
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
 
-    let plat = platform.platform();
-    let surface = plat.alloc_surface(Visibility::Hidden, SurfacePlacement::Window);
-    if surface == SurfaceHandle::NONE {
+    let Ok(surface) = platform.platform().alloc_shell_overlay() else {
         publish_no_overlay();
         return Err(StartError::SurfaceAllocation);
-    }
+    };
     let mut shell = Shell {
         actor: None,
         surface,
@@ -228,7 +220,6 @@ fn attach(
 ) -> Result<Readiness, StartError> {
     let plat = platform.platform();
     let surface = shell.surface;
-    jfn_platform_abi::stack::occupy(Plane::ShellOverlay, surface)?;
     *SURFACE.lock() = Some(surface);
 
     // Declares that we present to it ourselves: from here the backend attaches
@@ -299,14 +290,7 @@ impl Shell {
             let _ = Box::leak(Box::new(platform));
             return Err(ShellShutdownError::Unterminated(result));
         }
-        let unstacked = jfn_platform_abi::stack::vacate(Plane::ShellOverlay);
-        let freed = platform.platform().free_surface(self.surface);
-        // One error is returned; the second of two is reported here.
-        if let (Err(_), Err(freed)) = (&unstacked, &freed) {
-            tracing::error!("shell shutdown: {freed}");
-        }
-        unstacked?;
-        Ok(freed?)
+        Ok(platform.platform().free_surface(self.surface)?)
     }
 
     /// Detaches the shell from the process; `None` once it already is.
@@ -334,10 +318,6 @@ impl Drop for Shell {
 }
 
 static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn shell_surface() -> SurfaceHandle {
-    SURFACE.lock().unwrap_or(SurfaceHandle::NONE)
-}
 
 /// Loads the bundled font into the process font system on its own thread, so
 /// the scan overlaps mpv bring-up instead of gating first paint.
@@ -507,8 +487,7 @@ fn push_window_state() {
         web_top: window.web_top,
         basis: window.basis,
     });
-    let surface = surface_guard.unwrap_or(SurfaceHandle::NONE);
-    if surface != SurfaceHandle::NONE {
+    if let Some(surface) = *surface_guard {
         plat.surface_resize(surface, SurfaceSize { extent });
     }
 }

@@ -362,7 +362,13 @@ fn create_content_gc(win: u32) -> Option<u32> {
 // Command processing
 // ===================================================================
 
-fn handle_create(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId, initial: Visibility) {
+fn handle_create(
+    conn: &RustConnection,
+    work: &mut GeoWork,
+    id: SurfaceId,
+    initial: Visibility,
+    overlay: jfn_platform_abi::Overlay,
+) {
     let (Some(host), Some(paint)) = (crate::x11_state::host(), crate::x11_state::paint()) else {
         return;
     };
@@ -414,7 +420,20 @@ fn handle_create(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId, initi
         },
     );
     if !work.order.contains(&id) {
-        work.order.push(id);
+        match overlay {
+            jfn_platform_abi::Overlay::Web => work.order.insert(0, id),
+            jfn_platform_abi::Overlay::Shell => work.order.push(id),
+        }
+    }
+    if let Some(toplevel) = crate::x11_state::host().map(|h| h.toplevel) {
+        let mut prev = toplevel;
+        for id in &work.order {
+            if let Some(structure) = work.structures.get(id) {
+                structure.restack_above(conn, prev);
+                prev = structure.window();
+            }
+        }
+        let _ = conn.flush();
     }
     if let Some(record) = registry().lock().get(id) {
         record.actor.attach_content(content);
@@ -435,35 +454,6 @@ fn handle_destroy(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId) {
     }
 }
 
-fn handle_set_order(conn: &RustConnection, work: &mut GeoWork, ids: Vec<SurfaceId>) {
-    // Keep only ids we still own; preserve the requested order.
-    let mut new_order: Vec<SurfaceId> = ids
-        .into_iter()
-        .filter(|id| work.structures.contains_key(id))
-        .collect();
-    // Append any owned surface the caller omitted (defensive).
-    for id in &work.order {
-        if !new_order.contains(id) {
-            new_order.push(*id);
-        }
-    }
-    work.order = new_order;
-    // Apply the z-order once, on this reorder — not every reconcile (which would
-    // feed our own ConfigureNotify back into a restack loop). Stack bottom-to-top
-    // above the app top-level.
-    let Some(toplevel) = crate::x11_state::host().map(|h| h.toplevel) else {
-        return;
-    };
-    let mut prev = toplevel;
-    for id in &work.order {
-        if let Some(structure) = work.structures.get(id) {
-            structure.restack_above(conn, prev);
-            prev = structure.window();
-        }
-    }
-    let _ = conn.flush();
-}
-
 /// Drain and apply queued structure commands. Returns whether anything changed
 /// (so the caller reconciles + re-asserts stacking).
 fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
@@ -473,12 +463,15 @@ fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
     }
     for cmd in cmds {
         match cmd {
-            GeometryCommand::Create { id, initial } => handle_create(conn, work, id, initial),
+            GeometryCommand::Create {
+                id,
+                initial,
+                overlay,
+            } => handle_create(conn, work, id, initial, overlay),
             GeometryCommand::Destroy { id } => handle_destroy(conn, work, id),
             GeometryCommand::SetVisibility { id, visibility } => {
                 work.visibility.insert(id, visibility);
             }
-            GeometryCommand::SetOrder { ids } => handle_set_order(conn, work, ids),
             GeometryCommand::SetExternal { id } => {
                 let window = registry().lock().get(id).and_then(|r| r.window);
                 if let Some(window) = window {
