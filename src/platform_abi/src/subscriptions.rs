@@ -50,6 +50,7 @@ impl Subscribers {
             .expect("notification IDs exhausted");
         registry.next_id = id;
         registry.callbacks.insert(id, Arc::clone(&callback));
+        drop(registry);
         Subscription {
             id,
             callback,

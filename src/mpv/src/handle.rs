@@ -333,11 +333,9 @@ impl Handle {
         let cb: WakeupCallback = Box::new(cb);
         let boxed: Box<WakeupCallback> = Box::new(cb);
         let ptr = (&raw const *boxed).cast_mut().cast::<c_void>();
-        // Store first, then arm libmpv — otherwise a wakeup racing in
-        // between would see a dangling pointer.
         let mut slot = self.wakeup.lock();
-        *slot = Some(boxed);
         unsafe { sys::mpv_set_wakeup_callback(self.raw, Some(wakeup_trampoline), ptr) };
+        *slot = Some(boxed);
     }
 
     /// # Errors
