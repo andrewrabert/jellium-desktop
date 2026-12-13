@@ -1,8 +1,6 @@
 use std::os::raw::c_int;
 use std::sync::Arc;
 
-use jfn_platform_abi::cursor::CursorShape;
-
 use super::{Inner, tasks};
 use crate::platform_ops;
 
@@ -11,16 +9,6 @@ use crate::platform_ops;
 const ERR_ABORTED: c_int = cef::sys::cef_errorcode_t::ERR_ABORTED as c_int;
 
 impl Inner {
-    pub(crate) fn on_fullscreen_mode_change(fullscreen: bool) {
-        if let Some(p) = platform_ops::ops() {
-            p.set_fullscreen(fullscreen);
-        }
-    }
-
-    pub(crate) fn emit_cursor(shape: CursorShape) {
-        jfn_input::cursor::cursor_from_web(shape);
-    }
-
     pub(crate) fn on_console_message(level: c_int, msg: &str, src: &str, line: c_int) {
         const LOGSEVERITY_VERBOSE: c_int = 1;
         const LOGSEVERITY_INFO: c_int = 2;

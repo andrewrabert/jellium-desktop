@@ -24,15 +24,7 @@ pub enum DisplayBackend {
     Other = 2,
 }
 
-impl DisplayBackend {
-    const fn from_raw(v: u8) -> Self {
-        match v {
-            0 => Self::Wayland,
-            1 => Self::X11,
-            _ => Self::Other,
-        }
-    }
-}
+impl DisplayBackend {}
 
 /// Boot-time configuration handed to `jfn_mpv_handle_init`.
 ///
@@ -342,7 +334,11 @@ pub unsafe fn jfn_mpv_handle_init(boot: *const JfnMpvBoot) -> *mut sys::mpv_hand
         return ptr::null_mut();
     }
     let boot = unsafe { &*boot };
-    let display = DisplayBackend::from_raw(boot.display_backend);
+    let display = match boot.display_backend {
+        0 => DisplayBackend::Wayland,
+        1 => DisplayBackend::X11,
+        _ => DisplayBackend::Other,
+    };
 
     let handle = match Handle::create() {
         Ok(h) => h,

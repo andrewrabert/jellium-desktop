@@ -173,7 +173,7 @@ pub async fn cleanup(
     let root = DetachError::joined("Wayland root window", crate::root_window::cleanup(rt));
     let input = DetachError::joined(
         "Wayland input",
-        crate::input_lifecycle::lifecycle_cleanup(rt),
+        rt.input().map_or(Ok(()), |input| input.shutdown(rt)),
     );
     // WlState lives until process exit.
     DetachError::first([menu, root, input])

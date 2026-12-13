@@ -394,10 +394,6 @@ impl WindowState {
     }
 }
 
-pub fn feed_suspended(suspended: bool) {
-    jfn_playback::lifecycle::jfn_lifecycle_set_visible(!suspended);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

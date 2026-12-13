@@ -7,14 +7,6 @@ use zbus::OwnedFd as ZOwnedFd;
 const LEVEL_SYSTEM: u32 = 1;
 const LEVEL_DISPLAY: u32 = 2;
 
-const fn what_for(level: u32) -> Option<&'static str> {
-    match level {
-        LEVEL_SYSTEM => Some("sleep"),
-        LEVEL_DISPLAY => Some("idle:sleep"),
-        _ => None,
-    }
-}
-
 pub fn set(level: u32) {
     crate::dbus::inhibit(level);
 }
@@ -24,8 +16,10 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<u32>) {
     let mut held: Option<OwnedFd> = None;
     while let Some(level) = rx.recv().await {
         drop(held.take());
-        let Some(what) = what_for(level) else {
-            continue;
+        let what = match level {
+            LEVEL_SYSTEM => "sleep",
+            LEVEL_DISPLAY => "idle:sleep",
+            _ => continue,
         };
 
         if bus.is_none() {

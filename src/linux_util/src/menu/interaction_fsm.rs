@@ -72,9 +72,11 @@ pub fn step(
         }
         MenuEvent::Key(keysym) => match keysym {
             XK_ESCAPE | XK_TAB => vec![MenuEffect::Close(-1)],
-            XK_RETURN | XK_KP_ENTER | XK_SPACE => {
-                selectable(items, s.active).map_or_else(Vec::new, |id| vec![MenuEffect::Close(id)])
-            }
+            XK_RETURN | XK_KP_ENTER | XK_SPACE => usize::try_from(s.active)
+                .ok()
+                .and_then(|i| items.get(i))
+                .filter(|i| i.enabled && !i.separator)
+                .map_or_else(Vec::new, |i| vec![MenuEffect::Close(i.id)]),
             XK_DOWN | XK_UP => {
                 let Some(layout) = layout else {
                     return vec![];
@@ -90,16 +92,6 @@ pub fn step(
             _ => vec![],
         },
     }
-}
-
-/// The id of `active` when it names an item that exists, is enabled and is not
-/// a separator.
-fn selectable(items: &[MenuItem], active: i32) -> Option<i32> {
-    usize::try_from(active)
-        .ok()
-        .and_then(|i| items.get(i))
-        .filter(|i| i.enabled && !i.separator)
-        .map(|i| i.id)
 }
 
 #[cfg(test)]

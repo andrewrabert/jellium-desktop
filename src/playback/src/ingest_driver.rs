@@ -352,18 +352,6 @@ pub fn jfn_playback_set_shutdown_handler<F: Fn() + Send + Sync + 'static>(cb: F)
     *shutdown_handler_slot().lock() = Some(Box::new(cb));
 }
 
-fn invoke_fullscreen_handler(f: bool) {
-    if let Some(cb) = fullscreen_handler_slot().lock().as_ref() {
-        cb(f);
-    }
-}
-
-fn invoke_shutdown_handler() {
-    if let Some(cb) = shutdown_handler_slot().lock().as_ref() {
-        cb();
-    }
-}
-
 /// Spawn the [`jfn_mpv::EventLoop`] drain thread plus the ingest
 /// consumer thread that reads its receiver and routes each event through
 /// the same path [`jfn_playback_ingest_mpv_event_owned`] uses.
@@ -436,8 +424,9 @@ async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
         if let Event::PropertyChange { id, ref value, .. } = event
             && id == crate::ingest::observe_id::FULLSCREEN
             && let PropertyValue::Flag(f) = value
+            && let Some(cb) = fullscreen_handler_slot().lock().as_ref()
         {
-            invoke_fullscreen_handler(*f);
+            cb(*f);
         }
         let Some(lease) = jfn_platform_abi::try_lease() else {
             return;
@@ -447,7 +436,9 @@ async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
                 let (flags, replaced) = dispatch(outs);
                 rebind_window(replaced).await;
                 if flags & INGEST_FLAG_SHUTDOWN != 0 {
-                    invoke_shutdown_handler();
+                    if let Some(cb) = shutdown_handler_slot().lock().as_ref() {
+                        cb();
+                    }
                     return;
                 }
             }

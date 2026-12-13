@@ -125,9 +125,21 @@ impl PlaybackCoordinator {
         let Some(rx) = self.rx.take() else {
             return;
         };
-        let (batches, delivery) = unbounded_channel();
+        let (batches, mut delivery) = unbounded_channel::<Batch>();
         let delivered = Arc::clone(&self.shared);
-        let delivery = std::thread::spawn(move || deliver_batches(delivery, &delivered));
+        let delivery =
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => rt.block_on(async {
+                        while let Some((events, actions)) = delivery.recv().await {
+                            dispatch(&delivered, &events, &actions);
+                        }
+                    }),
+                    Err(e) => {
+                        eprintln!("[playback] failed to build coordinator delivery runtime: {e}");
+                    }
+                }
+            });
         let shared = Arc::clone(&self.shared);
         self.worker = Some((rt.spawn(worker(rx, shared, batches)), delivery));
     }
@@ -232,7 +244,9 @@ async fn worker(
     while let Some(first) = rx.recv().await {
         let mut events: Vec<PlaybackEvent> = Vec::new();
         let mut actions: Vec<PlaybackAction> = Vec::new();
-        for input in pending_batch(&mut rx, first) {
+        let queued = rx.len();
+        let batch = std::iter::once(first).chain((0..queued).map_while(|_| rx.try_recv().ok()));
+        for input in batch {
             apply(&mut sm, input, &mut events);
             actions.extend(sm.consume_actions());
         }
@@ -247,32 +261,6 @@ async fn worker(
         // panicked, which `stop` reports.
         let _ = batches.send((events, actions));
     }
-}
-
-/// Entry of the delivery thread: its body is one async loop on a private
-/// runtime, whose only wait is the worker's batches.
-fn deliver_batches(batches: UnboundedReceiver<Batch>, shared: &Shared) {
-    match tokio::runtime::Builder::new_current_thread().build() {
-        Ok(rt) => rt.block_on(deliver(batches, shared)),
-        Err(e) => eprintln!("[playback] failed to build coordinator delivery runtime: {e}"),
-    }
-}
-
-/// One dispatch per worker pass, in order.
-async fn deliver(mut batches: UnboundedReceiver<Batch>, shared: &Shared) {
-    while let Some((events, actions)) = batches.recv().await {
-        dispatch(shared, &events, &actions);
-    }
-}
-
-/// Capture the queued count once so producers cannot extend this batch
-/// indefinitely and starve snapshot publication and sink delivery.
-fn pending_batch(
-    rx: &mut UnboundedReceiver<Input>,
-    first: Input,
-) -> impl Iterator<Item = Input> + '_ {
-    let queued = rx.len();
-    std::iter::once(first).chain((0..queued).map_while(move |_| rx.try_recv().ok()))
 }
 
 /// Send the batch to every subscriber, in subscription order, and drop the
@@ -368,25 +356,6 @@ mod tests {
         tokio::runtime::Builder::new_multi_thread()
             .build()
             .expect("test runtime")
-    }
-
-    #[test]
-    fn batch_leaves_new_arrivals_for_the_next_dispatch() {
-        let (tx, mut rx) = unbounded_channel();
-        tx.send(Input::Position(1)).expect("receiver alive");
-        let first = rx.try_recv().expect("first input");
-        tx.send(Input::Position(2)).expect("receiver alive");
-        let batch = pending_batch(&mut rx, first);
-        tx.send(Input::Position(3)).expect("receiver alive");
-
-        let positions: Vec<_> = batch
-            .map(|input| match input {
-                Input::Position(position) => position,
-                _ => unreachable!("only positions queued"),
-            })
-            .collect();
-        assert_eq!(positions, [1, 2]);
-        assert!(matches!(rx.try_recv(), Ok(Input::Position(3))));
     }
 
     #[test]

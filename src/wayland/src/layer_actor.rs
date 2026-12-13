@@ -204,19 +204,6 @@ impl LayerState {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Route {
-    Gpu,
-    Shm,
-}
-
-const fn route_software(kind: Kind, gpu_failed: bool) -> Route {
-    match kind {
-        Kind::Gpu if !gpu_failed => Route::Gpu,
-        _ => Route::Shm,
-    }
-}
-
 /// The actor's single coalescing slot: the state both sides mutate in place,
 /// and the wake every waiter on it listens to.
 struct LayerMailbox {
@@ -384,9 +371,10 @@ impl LayerActor {
             height,
             stride,
         };
-        match route_software(self.kind, self.gpu_failed.load(Ordering::Acquire)) {
-            Route::Gpu => self.enqueue_gpu(&frame, source),
-            Route::Shm => self.enqueue_shm(&frame, source),
+        if matches!(self.kind, Kind::Gpu) && !self.gpu_failed.load(Ordering::Acquire) {
+            self.enqueue_gpu(&frame, source);
+        } else {
+            self.enqueue_shm(&frame, source);
         }
     }
 
@@ -1351,14 +1339,6 @@ mod tests {
     }
 
     #[test]
-    fn route_software_falls_back_after_gpu_failure() {
-        assert_eq!(route_software(Kind::Gpu, false), Route::Gpu);
-        assert_eq!(route_software(Kind::Gpu, true), Route::Shm);
-        assert_eq!(route_software(Kind::Shm, false), Route::Shm);
-        assert_eq!(route_software(Kind::Shm, true), Route::Shm);
-    }
-
-    #[test]
     fn gpu_error_degrades_backend() {
         assert!(!PresentError::ShmAlloc.is_degrading());
         assert!(!PresentError::DmabufCreate.is_degrading());
@@ -1462,8 +1442,6 @@ mod tests {
 
     #[test]
     fn compose_shm_shadow_full_copy_is_byte_exact() {
-        assert_eq!(route_software(Kind::Gpu, true), Route::Shm);
-
         let (w, h) = (3, 2);
         let source: Vec<u8> = (0..u8::try_from(w * h * 4).unwrap()).collect();
         let payload = ShmPayload {

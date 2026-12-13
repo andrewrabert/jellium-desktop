@@ -25,7 +25,7 @@ const RUNTIME_NAME: &str = if cfg!(target_os = "macos") {
 
 pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
     let src = paths::mpv_source_dir();
-    let build_dir = paths::mpv_build_dir(out);
+    let build_dir = out.join("mpv-build");
     let cplayer_flag = if cplayer { "true" } else { "false" };
 
     if build_dir.join("build.ninja").exists() {
@@ -67,7 +67,7 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
         bail!("meson compile failed");
     }
 
-    let library = library_path(&build_dir);
+    let library = build_dir.join(LINK_NAME);
     if !library.exists() {
         bail!("mpv library not built at {}", library.display());
     }
@@ -107,10 +107,6 @@ pub fn system() -> Result<Mpv> {
     Ok(Mpv {
         build_dir: PathBuf::from(libdir),
     })
-}
-
-pub fn library_path(build_dir: &Path) -> PathBuf {
-    build_dir.join(LINK_NAME)
 }
 
 /// The shared library filename used at runtime (with SONAME).

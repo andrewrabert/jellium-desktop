@@ -570,7 +570,12 @@ impl PopupLoop {
     }
 
     fn on_event(&mut self, ev: &Event) {
-        if matches!(self.phase, Phase::Grabbing(_)) && grab_wakeup(ev) {
+        if matches!(self.phase, Phase::Grabbing(_))
+            && matches!(
+                ev,
+                Event::XinputRawButtonRelease(_) | Event::XinputRawKeyRelease(_)
+            )
+        {
             self.report_grab();
             return;
         }
@@ -655,13 +660,6 @@ fn menu_site(conn: &RustConnection) -> Option<MenuSite> {
         root_w: i32::from(screen.width_in_pixels),
         root_h: i32::from(screen.height_in_pixels),
     })
-}
-
-const fn grab_wakeup(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::XinputRawButtonRelease(_) | Event::XinputRawKeyRelease(_)
-    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -830,7 +828,12 @@ mod grab_tests {
             .unwrap();
         runtime.block_on(async {
             let mut source = X11Source::new(Arc::clone(&popup)).unwrap();
-            let woken = async { while !grab_wakeup(&source.next().await.unwrap()) {} };
+            let woken = async {
+                while !matches!(
+                    source.next().await.unwrap(),
+                    Event::XinputRawButtonRelease(_) | Event::XinputRawKeyRelease(_)
+                ) {}
+            };
             tokio::time::timeout(Duration::from_secs(5), woken)
                 .await
                 .unwrap();

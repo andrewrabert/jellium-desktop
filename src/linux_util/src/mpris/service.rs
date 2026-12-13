@@ -44,14 +44,6 @@ impl Content {
     }
 }
 
-const fn status_name(s: projection::MprisStatus) -> &'static str {
-    match s {
-        projection::MprisStatus::Playing => "Playing",
-        projection::MprisStatus::Paused => "Paused",
-        projection::MprisStatus::Stopped => "Stopped",
-    }
-}
-
 fn insert_value(m: &mut HashMap<String, OwnedVariant>, key: &str, v: Variant<'_>) {
     match OwnedVariant::try_from(v) {
         Ok(ov) => {
@@ -275,7 +267,12 @@ impl Player {
 
     #[zbus(property)]
     fn playback_status(&self) -> String {
-        status_name(self.state.lock().derived().status).to_string()
+        let status = self.state.lock().derived().status;
+        match status {
+            projection::MprisStatus::Playing => "Playing".to_string(),
+            projection::MprisStatus::Paused => "Paused".to_string(),
+            projection::MprisStatus::Stopped => "Stopped".to_string(),
+        }
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {

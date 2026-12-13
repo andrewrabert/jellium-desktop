@@ -36,12 +36,6 @@ static RESOURCES: &[(&str, Embedded)] = &[
     embedded!("select-menu.js", "application/javascript"),
 ];
 
-fn lookup(url_path: &str) -> Option<&'static Embedded> {
-    // URL key has the "resources/" prefix; strip it to match RESOURCES.
-    let name = url_path.strip_prefix("resources/")?;
-    RESOURCES.iter().find(|(n, _)| *n == name).map(|(_, r)| r)
-}
-
 // ---- SchemeHandlerFactory --------------------------------------------------
 
 #[derive(Clone)]
@@ -84,7 +78,10 @@ impl cef::ImplSchemeHandlerFactory for JfnSchemeFactoryBuilder {
             .unwrap_or("")
             .to_string();
 
-        let (bytes, mime): (Vec<u8>, &'static str) = if let Some(r) = lookup(&url_path) {
+        let embedded = url_path
+            .strip_prefix("resources/")
+            .and_then(|name| RESOURCES.iter().find(|(n, _)| *n == name).map(|(_, r)| r));
+        let (bytes, mime): (Vec<u8>, &'static str) = if let Some(r) = embedded {
             (r.bytes.to_vec(), r.mime)
         } else {
             jfn_logging::log(

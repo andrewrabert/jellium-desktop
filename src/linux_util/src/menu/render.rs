@@ -17,19 +17,6 @@ const PAD_X: f32 = 12.0;
 const PAD_RIGHT: f32 = 24.0;
 const MIN_W: f32 = 160.0;
 const RADIUS: f32 = 4.0;
-
-fn bg() -> SkColor {
-    SkColor::from_rgba8(0x2b, 0x2b, 0x2b, 0xff)
-}
-fn border() -> SkColor {
-    SkColor::from_rgba8(0x55, 0x55, 0x55, 0xff)
-}
-fn hover() -> SkColor {
-    SkColor::from_rgba8(0x3d, 0x3d, 0x3d, 0xff)
-}
-fn sep() -> SkColor {
-    SkColor::from_rgba8(0x44, 0x44, 0x44, 0xff)
-}
 const TEXT: Color = Color::rgb(0xe0, 0xe0, 0xe0);
 const TEXT_DISABLED: Color = Color::rgb(0x66, 0x66, 0x66);
 
@@ -131,13 +118,6 @@ impl Fonts {
             buf
         })
     }
-
-    fn text_width(text: &str, font_px: f32) -> f32 {
-        Self::shape(text, font_px)
-            .layout_runs()
-            .map(|r| r.line_w)
-            .fold(0.0_f32, f32::max)
-    }
 }
 
 impl Default for Fonts {
@@ -157,7 +137,12 @@ pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentabl
     let mut max_text = MIN_W.mul_add(s, -text_w_budget);
     for it in items {
         if !it.separator {
-            max_text = max_text.max(Fonts::text_width(&it.label, font_px));
+            max_text = max_text.max(
+                Fonts::shape(&it.label, font_px)
+                    .layout_runs()
+                    .map(|r| r.line_w)
+                    .fold(0.0_f32, f32::max),
+            );
         }
     }
     let width = (max_text + text_w_budget).ceil() as i32;
@@ -205,7 +190,7 @@ pub fn paint(
 
     if let Some(path) = rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, radius) {
         let mut bgp = Paint::default();
-        bgp.set_color(bg());
+        bgp.set_color(SkColor::from_rgba8(0x2b, 0x2b, 0x2b, 0xff));
         bgp.anti_alias = true;
         pm.fill_path(&path, &bgp, FillRule::Winding, Transform::identity(), None);
 
@@ -214,7 +199,7 @@ pub fn paint(
             ..Default::default()
         };
         let mut bp = Paint::default();
-        bp.set_color(border());
+        bp.set_color(SkColor::from_rgba8(0x55, 0x55, 0x55, 0xff));
         bp.anti_alias = true;
         pm.stroke_path(&path, &bp, &stroke, Transform::identity(), None);
     }
@@ -231,7 +216,7 @@ pub fn paint(
                 (1.0 * s).max(1.0),
             ) {
                 let mut p = Paint::default();
-                p.set_color(sep());
+                p.set_color(SkColor::from_rgba8(0x44, 0x44, 0x44, 0xff));
                 pm.fill_rect(rect, &p, Transform::identity(), None);
             }
             continue;
@@ -241,7 +226,7 @@ pub fn paint(
             && let Some(rect) = Rect::from_xywh(1.0, row.y as f32, w - 2.0, row.h as f32)
         {
             let mut p = Paint::default();
-            p.set_color(hover());
+            p.set_color(SkColor::from_rgba8(0x3d, 0x3d, 0x3d, 0xff));
             pm.fill_rect(rect, &p, Transform::identity(), None);
         }
 

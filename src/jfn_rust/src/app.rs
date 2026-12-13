@@ -100,13 +100,6 @@ fn normalize_passthrough(s: &str) -> String {
         .join(",")
 }
 
-fn print_version(version: &CefVersion) {
-    use std::io::Write;
-    println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
-    let _ = std::io::stdout().flush();
-    jfn_mpv::probe::jfn_mpv_print_version_info();
-}
-
 fn init_logging(log_file: Option<&Path>, log_level: &str, version: &CefVersion) {
     let log_path = log_file.map_or_default(|p| p.to_string_lossy().into_owned());
 
@@ -137,25 +130,6 @@ fn log_mpv_versions() {
         };
         tracing::info!(target: "Main", "{prop} {s}");
     }
-}
-
-/// Restores the builtin `CLOSE_WIN` -> quit binding that
-/// `input-default-bindings=no` drops. Async: the boot path never parks on
-/// mpv's core.
-fn install_mpv_close_binding() {
-    let kb = cs("keybind");
-    let name = cs("CLOSE_WIN");
-    let action = cs("quit");
-    let argv = [kb.as_ptr(), name.as_ptr(), action.as_ptr()];
-    unsafe { jfn_mpv::api::jfn_mpv_command_async(argv.as_ptr(), argv.len()) };
-}
-
-/// Wake any thread parked in `mpv_wait_event` whenever a host publishes a
-/// window change, so the VO wait re-reads the readiness inputs mpv never
-/// reports: `MpvHost::host_ready` and the host-owned extent on backends that
-/// own their toplevel.
-fn wake_mpv_on_window_change() -> jfn_platform_abi::WindowSubscription {
-    jfn_platform_abi::subscribe_window_changed(jfn_mpv::api::jfn_mpv_wakeup)
 }
 
 async fn setup_mpv_environment(
@@ -930,20 +904,16 @@ struct RunningRuntime<'a> {
     _overlay: jfn_cef::WebOverlay,
 }
 impl RunningRuntime<'_> {
-    /// Enable external producers only after all overlay/manager callbacks exist.
-    fn start_ingestion(instance: &Instance) -> Result<(), PlaybackStartError> {
-        plat().media_session().start(instance);
-        if !jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread() {
-            return Err(PlaybackStartError);
-        }
-        Ok(())
-    }
-
     async fn run(mut self, instance: &Instance) -> c_int {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
-            Self::start_ingestion(instance)
+            plat().media_session().start(instance);
+            if jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread() {
+                Ok(())
+            } else {
+                Err(PlaybackStartError)
+            }
         };
         if let Err(error) = &ingestion {
             tracing::error!(target: "Main", "{error}");
@@ -1012,7 +982,7 @@ fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
     // maximize, and a set_geometry landing mid-flight leaves mpv's stored
     // window size disagreeing with the visible window.
     let locked = saved.maximized || window.fullscreen || window.maximized;
-    let Some((logical, physical)) = crate::window_geometry::saved_sizes(&saved) else {
+    let (Some(logical), Some(physical)) = (saved.logical, saved.physical) else {
         return Ok(());
     };
     let reconciled = plat()
@@ -1137,7 +1107,9 @@ pub fn jfn_app_main() -> c_int {
     // root_cache_path construction below.
     let cli = cli::Cli::parse();
     if cli.version {
-        print_version(&version);
+        println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        jfn_mpv::probe::jfn_mpv_print_version_info();
         return EXIT_SUCCESS;
     }
     if let Some(path) = &cli.config_dir {
@@ -1419,9 +1391,15 @@ async fn start_mpv(
 
     // input-default-bindings=no drops the builtin CLOSE_WIN -> quit binding;
     // the WM close button needs it back.
-    install_mpv_close_binding();
+    let kb = cs("keybind");
+    let name = cs("CLOSE_WIN");
+    let action = cs("quit");
+    let argv = [kb.as_ptr(), name.as_ptr(), action.as_ptr()];
+    unsafe { jfn_mpv::api::jfn_mpv_command_async(argv.as_ptr(), argv.len()) };
 
-    resources.native.get_mut().mpv.window_wake = Some(wake_mpv_on_window_change());
+    resources.native.get_mut().mpv.window_wake = Some(jfn_platform_abi::subscribe_window_changed(
+        jfn_mpv::api::jfn_mpv_wakeup,
+    ));
 
     // Platform init precedes both the shell overlay and `CefInitialize`: the
     // overlay's surface needs the backend's compositor devices, and the

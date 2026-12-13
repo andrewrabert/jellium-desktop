@@ -24,7 +24,9 @@ impl cef::rc::Rc for JfnDisplayHandlerBuilder {
 
 impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
     fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: c_int) {
-        crate::client::Inner::on_fullscreen_mode_change(fullscreen != 0);
+        if let Some(p) = crate::platform_ops::ops() {
+            p.set_fullscreen(fullscreen != 0);
+        }
     }
     fn on_cursor_change(
         &self,
@@ -35,7 +37,7 @@ impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
     ) -> c_int {
         let t: sys::cef_cursor_type_t = type_.into();
         if let Some(shape) = CursorShape::from_cef(t as i32) {
-            crate::client::Inner::emit_cursor(shape);
+            jfn_input::cursor::cursor_from_web(shape);
         }
         1
     }

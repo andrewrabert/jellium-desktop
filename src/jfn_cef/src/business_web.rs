@@ -107,14 +107,6 @@ fn parse_metadata_json(json: &str) -> MediaMetadata {
     out
 }
 
-const fn media_type_to_pb(t: u8) -> PbMediaType {
-    match t {
-        MT_AUDIO => PbMediaType::Audio,
-        MT_VIDEO => PbMediaType::Video,
-        _ => PbMediaType::Unknown,
-    }
-}
-
 fn post_metadata(meta: &MediaMetadata) {
     pb_post(PbInput::Metadata(jfn_playback::MediaMetadata {
         id: meta.id.clone(),
@@ -125,7 +117,11 @@ fn post_metadata(meta: &MediaMetadata) {
         duration_us: meta.duration_us,
         art_url: String::new(),
         art_data_uri: String::new(),
-        media_type: media_type_to_pb(meta.media_type),
+        media_type: match meta.media_type {
+            MT_AUDIO => PbMediaType::Audio,
+            MT_VIDEO => PbMediaType::Video,
+            _ => PbMediaType::Unknown,
+        },
     }));
 }
 

@@ -124,14 +124,8 @@ pub fn report_refresh(source: RefreshSource, rate: RefreshRate) {
         changed
     };
     if changed {
-        notify();
+        SUBSCRIBERS.notify();
     }
-}
-
-/// Runs every subscriber with the publish lock released: each one reads the
-/// interval back.
-fn notify() {
-    SUBSCRIBERS.notify();
 }
 
 /// The highest-ranked refresh rate published so far, or `None` while no

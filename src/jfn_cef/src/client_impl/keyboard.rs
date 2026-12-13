@@ -7,18 +7,15 @@ use crate::client::Inner;
 use crate::client_impl::os_ffi::OsKeyEvent;
 use jfn_platform_abi::event_flags::{EVENTFLAG_ALT_DOWN, EVENTFLAG_CONTROL_DOWN};
 
-fn action_modifier() -> u32 {
-    jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
-        p.display().action_modifier_flag()
-    })
-}
-
 fn is_paste_shortcut(e: &KeyEvent) -> bool {
     let kt: sys::cef_key_event_type_t = e.type_.into();
     if kt != sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN {
         return false;
     }
-    if (e.modifiers & action_modifier()) == 0 {
+    let action_modifier = jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
+        p.display().action_modifier_flag()
+    });
+    if (e.modifiers & action_modifier) == 0 {
         return false;
     }
     if (e.modifiers & EVENTFLAG_ALT_DOWN) != 0 {

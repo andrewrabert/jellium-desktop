@@ -685,10 +685,6 @@ pub fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
     handle.map_or(Ok(()), JoinHandle::join)
 }
 
-fn vo_display(rt: &WlRuntime) -> Option<crate::app_conn::AppDisplay> {
-    crate::app_conn::app_display(rt)
-}
-
 struct Required {
     compositor: CompositorState,
     shm: ShmGlobal,
@@ -710,20 +706,13 @@ fn bind_required(
     })
 }
 
-fn has_decoration_manager(globals: &wayland_client::globals::GlobalList) -> bool {
-    globals.contents().with_list(|list| {
-        list.iter()
-            .any(|g| g.interface == "zxdg_decoration_manager_v1")
-    })
-}
-
 /// Creates the app-owned toplevel and starts its dispatch thread. Idempotent:
 /// it is polled until mpv's VO display is available.
 pub async fn ensure_started(rt: &'static WlRuntime) {
     if rt.root().started.load(Ordering::Acquire) {
         return;
     }
-    let Some(display) = vo_display(rt) else {
+    let Some(display) = crate::app_conn::app_display(rt) else {
         return;
     };
     if rt.root().started.swap(true, Ordering::AcqRel) {
@@ -887,7 +876,10 @@ fn negotiate_decorations(
     globals: &wayland_client::globals::GlobalList,
     request: DecorationRequest,
 ) -> bool {
-    let negotiated = has_decoration_manager(globals);
+    let negotiated = globals.contents().with_list(|list| {
+        list.iter()
+            .any(|g| g.interface == "zxdg_decoration_manager_v1")
+    });
     if !negotiated {
         if request == DecorationRequest::ServerSide {
             tracing::warn!(target: "Main", "root window: no zxdg_decoration_manager_v1; server-side requested, drawing no titlebar");
@@ -1175,7 +1167,7 @@ impl WindowHandler for RootState {
         let suspended = configure.state.contains(WindowState::SUSPENDED);
         if suspended != self.suspended {
             self.suspended = suspended;
-            crate::window_state::feed_suspended(suspended);
+            jfn_playback::lifecycle::jfn_lifecycle_set_visible(!suspended);
         }
 
         // Absent the decoration protocol SCTK reports its client-side default,

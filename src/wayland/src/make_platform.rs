@@ -272,7 +272,9 @@ impl Platform for WaylandPlatform {
     }
 
     fn set_cursor(&self, shape: CursorShape) {
-        crate::input_lifecycle::set_cursor_active(self.rt(), shape);
+        if let Some(input) = self.rt().input() {
+            input.set_cursor(shape.as_raw().cast_unsigned());
+        }
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) {

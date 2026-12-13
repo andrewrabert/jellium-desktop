@@ -192,7 +192,11 @@ impl Platform for X11Platform {
     }
 
     fn display_scale(&self, at: Option<WindowPos>) -> jfn_platform_abi::Scale {
-        crate::scale::display_scale(at)
+        tracing::trace!(
+            target: "x11::scale",
+            "X11 DPI is per-server, so {at:?} names the scale X11 reports"
+        );
+        crate::scale::query_display_scale()
     }
 
     // the app creates the WM-managed window; mpv embeds into its child

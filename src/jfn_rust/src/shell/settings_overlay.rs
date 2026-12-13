@@ -73,18 +73,11 @@ impl SettingsOverlay {
 
     #[cfg(test)]
     pub(crate) fn testing(active: Tab) -> Self {
-        Self::testing_with_metadata(
+        Self::with_settings(
             active,
             crate::shell::metadata::ApplicationMetadata::testing(),
+            Settings::testing(),
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn testing_with_metadata(
-        active: Tab,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-    ) -> Self {
-        Self::with_settings(active, metadata, Settings::testing())
     }
 
     #[must_use]

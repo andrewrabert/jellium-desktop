@@ -221,7 +221,8 @@ async fn transition(
     match (state, message) {
         (ShuttingDown, _) => Ok(ShuttingDown),
         (_, ManagerMsg::Shutdown) => {
-            run_shutdown(overlay).await?;
+            jfn_playback::shutdown::jfn_shutdown_fanout();
+            overlay.close().await?;
             Ok(ShuttingDown)
         }
         (Running, ManagerMsg::SetVisible(false)) => Ok(hide(overlay, true, state, Hidden)),
@@ -232,12 +233,6 @@ async fn transition(
         (Hidden, ManagerMsg::Suspend) => Ok(Suspended),
         _ => Ok(state),
     }
-}
-
-async fn run_shutdown(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError> {
-    jfn_playback::shutdown::jfn_shutdown_fanout();
-    overlay.close().await?;
-    Ok(())
 }
 
 /// `run` is a task of its own, so its panic is reported here and the wake

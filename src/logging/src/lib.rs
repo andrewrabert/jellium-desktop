@@ -397,12 +397,6 @@ fn emit(category: Category, level: Level, msg: &str) {
     with_category_target!(category, emit_at, level, msg);
 }
 
-/// True if the filter admits any TRACE-level callsite — used to decide
-/// whether to prepend HH:MM:SS.mmm on console lines.
-fn filter_is_trace(filter: &EnvFilter) -> bool {
-    filter.max_level_hint() == Some(LevelFilter::TRACE)
-}
-
 pub fn jfn_log_init(path: &str, filter: &str) {
     let path_str = path.to_string();
     let filter_str_raw = filter.to_string();
@@ -444,7 +438,7 @@ pub fn jfn_log_init(path: &str, filter: &str) {
 
     let env_filter = EnvFilter::try_new(&filter_str).unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let trace_mode = filter_is_trace(&env_filter);
+    let trace_mode = env_filter.max_level_hint() == Some(LevelFilter::TRACE);
 
     let console_layer = fmt::layer()
         .event_format(ConsoleFormat { trace_mode, color })
@@ -778,28 +772,6 @@ mod tests {
         // Global info, CEF=off → CEF Error disabled, Main Error enabled.
         assert!(!enabled_under("info,CEF=off", Category::Cef, Level::Error));
         assert!(enabled_under("info,CEF=off", Category::Main, Level::Error));
-    }
-
-    #[test]
-    fn filter_is_trace_detects_bare_and_target_directives() {
-        for directive in [
-            "trace",
-            "info,mpv=trace",
-            "debug,CEF=trace,mpv=warn",
-            "mpv=5",
-            "CEF[{field}]=trace",
-        ] {
-            assert!(
-                filter_is_trace(&EnvFilter::new(directive)),
-                "expected trace mode for {directive:?}"
-            );
-        }
-        for directive in ["info", "debug,mpv=warn", "warn,CEF=off"] {
-            assert!(
-                !filter_is_trace(&EnvFilter::new(directive)),
-                "unexpected trace mode for {directive:?}"
-            );
-        }
     }
 
     #[test]

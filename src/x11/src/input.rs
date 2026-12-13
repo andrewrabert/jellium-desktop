@@ -310,10 +310,12 @@ fn view_point(x: i32, y: i32) -> Result<jfn_platform_abi::LogicalPoint, ExtentEr
             )
         })
         .transpose()?;
-    Ok(crate::scale::view_point(
-        extent,
-        jfn_platform_abi::PhysicalPoint { x, y },
-    ))
+    let p = jfn_platform_abi::PhysicalPoint { x, y };
+    Ok(
+        extent.map_or(jfn_platform_abi::LogicalPoint { x: p.x, y: p.y }, |e| {
+            e.to_logical_point(p)
+        }),
+    )
 }
 
 fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputError> {
@@ -564,15 +566,11 @@ struct CursorState {
 
 unsafe impl Send for CursorState {}
 
-fn live_overlay_windows() -> Vec<u32> {
-    crate::x11_state::overlay_windows().as_ref().clone()
-}
-
 fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
     let conn = &st.conn;
     // Pointer sits over the grabbed overlay windows, so the cursor must be set on
     // them, not the mpv window beneath.
-    let windows = live_overlay_windows();
+    let windows = crate::x11_state::overlay_windows().as_ref().clone();
     if windows.is_empty() {
         return;
     }

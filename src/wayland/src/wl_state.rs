@@ -684,7 +684,7 @@ fn surface_from_handle(
     }
 }
 
-fn parent_layer_locked(st: &WlState, ptr: *mut PlatformSurface) {
+pub fn parent_layer_locked(st: &WlState, ptr: *mut PlatformSurface) {
     if ptr.is_null() {
         return;
     }
@@ -726,10 +726,6 @@ pub fn ensure_root_locked(rt: &'static crate::runtime::WlRuntime, st: &mut WlSta
         parent_layer_locked(st, ptr);
     }
     tracing::info!(target: "Main", "CEF layers parented under app root");
-}
-
-pub fn parent_layer(st: &WlState, ptr: *mut PlatformSurface) {
-    parent_layer_locked(st, ptr);
 }
 
 // =====================================================================
