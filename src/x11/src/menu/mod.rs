@@ -117,26 +117,27 @@ struct X11PopupSurface {
 
 impl X11PopupSurface {
     fn send(&self, op: Op) -> Result<(), QueueError> {
-        let slot = self.tx.lock();
-        let tx = slot.as_ref().ok_or(QueueError::NotRunning)?;
-        tx.send(op).map_err(|_| QueueError::Gone)
+        self.tx
+            .lock()
+            .as_ref()
+            .ok_or(QueueError::NotRunning)?
+            .send(op)
+            .map_err(|_| QueueError::Gone)
     }
 
     /// Stops accepting ops, then dismisses every menu left in the queue. `rx` is
     /// `None` once the popup loop has run: it consumed the queue itself.
     fn close(&self, rx: Option<UnboundedReceiver<Op>>) {
-        let doomed: Vec<Generation> = {
-            let mut slot = self.tx.lock();
-            *slot = None;
-            rx.into_iter()
-                .flat_map(|mut rx| {
-                    std::iter::from_fn(move || rx.try_recv().ok()).filter_map(|op| match op {
-                        Op::Create { generation, .. } => Some(generation),
-                        _ => None,
-                    })
+        *self.tx.lock() = None;
+        let doomed: Vec<Generation> = rx
+            .into_iter()
+            .flat_map(|mut rx| {
+                std::iter::from_fn(move || rx.try_recv().ok()).filter_map(|op| match op {
+                    Op::Create { generation, .. } => Some(generation),
+                    _ => None,
                 })
-                .collect()
-        };
+            })
+            .collect();
         for generation in doomed {
             dismiss(generation);
         }

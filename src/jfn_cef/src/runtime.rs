@@ -313,6 +313,7 @@ impl Session {
             return None;
         }
         state.in_flight += 1;
+        drop(state);
         Some(DispatchPermit(self))
     }
     pub(crate) fn dispatch<R>(&self, work: impl FnOnce() -> R) -> Option<R> {

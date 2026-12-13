@@ -220,7 +220,9 @@ impl WindowState {
         if st.basis != basis {
             return Err(Superseded);
         }
-        Ok(f())
+        let r = f();
+        drop(st);
+        Ok(r)
     }
 
     pub(crate) fn representable(&self, logical: WindowSize) -> Result<(), BuildError> {

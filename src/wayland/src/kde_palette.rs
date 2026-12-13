@@ -112,6 +112,7 @@ pub fn set_color(
 
     rt.root().set_titlebar_palette(&new_path);
     state.current_path = Some(new_path_c);
+    drop(guard);
 }
 
 pub fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
@@ -121,4 +122,5 @@ pub fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
         let old_path = std::path::Path::new(std::ffi::OsStr::from_bytes(old.as_bytes()));
         let _ = fs::remove_file(old_path);
     }
+    drop(guard);
 }

@@ -259,12 +259,11 @@ pub fn start(rt: &tokio::runtime::Handle) -> bool {
 /// to the environment). App-side connections that may run before
 /// [`restore_real_display`] use this so they never route through the proxy.
 pub fn real_display() -> Option<String> {
-    let guard = state().lock();
-    let st = guard.as_ref()?;
-    if st.epoch == DisplayEpoch::RealRestored {
-        return None;
-    }
-    st.orig_display.clone()
+    state()
+        .lock()
+        .as_ref()
+        .filter(|st| st.epoch != DisplayEpoch::RealRestored)
+        .and_then(|st| st.orig_display.clone())
 }
 
 /// Put `DISPLAY`/`XAUTHORITY` back to the real server so the app's own
@@ -288,6 +287,7 @@ pub fn restore_real_display() {
         None if st.xauth_temp.is_some() => unsafe { std::env::remove_var("XAUTHORITY") },
         None => {}
     }
+    drop(guard);
 }
 
 /// Stop accepting new connections, wait for the accept loop to end, and clean
@@ -890,12 +890,14 @@ impl<'a> EventFramer<'a> {
     }
 
     fn stale_configure(&self, unit: &[u8]) -> bool {
-        let guard = self.embed.ctx.lock();
-        let Some(ctx) = guard.as_ref() else {
+        let Ok((e, _)) = ConfigureNotifyEvent::try_parse(unit) else {
             return false;
         };
-        ConfigureNotifyEvent::try_parse(unit)
-            .is_ok_and(|(e, _)| e.window == ctx.video_host && (e.width, e.height) != ctx.published)
+        self.embed
+            .ctx
+            .lock()
+            .as_ref()
+            .is_some_and(|ctx| e.window == ctx.video_host && (e.width, e.height) != ctx.published)
     }
 }
 

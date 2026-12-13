@@ -733,7 +733,9 @@ impl GeoLoop {
                 let top = record.top_physical.max(0);
                 // Feed the actor the authoritative swapchain target in lockstep.
                 record.actor.resize(parent_geom.2, parent_geom.3 - top);
-                (top, record.external)
+                let external = record.external;
+                drop(g);
+                (top, external)
             };
 
             let mut state = work.fsm.get(&id).copied().unwrap_or(OverlayState {

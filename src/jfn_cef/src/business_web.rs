@@ -376,10 +376,12 @@ fn handle_player_command(name: &str, args: Option<&ListValue>) -> bool {
         }),
         "playerOsdActive" => with_args(args, |a| {
             let active = a.bool(0) != 0;
-            let mut was_fullscreen = WAS_FULLSCREEN_BEFORE_OSD.lock();
             if active {
-                *was_fullscreen = jfn_playback_fullscreen();
-            } else if !*was_fullscreen && let Some(platform) = jfn_platform_abi::try_lease() {
+                *WAS_FULLSCREEN_BEFORE_OSD.lock() = jfn_playback_fullscreen();
+                return;
+            }
+            let was_fullscreen = *WAS_FULLSCREEN_BEFORE_OSD.lock();
+            if !was_fullscreen && let Some(platform) = jfn_platform_abi::try_lease() {
                 platform.set_fullscreen(false);
             }
         }),

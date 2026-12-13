@@ -87,7 +87,7 @@ pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintF
     // Taken before the frame is consumed: the actor holds a frame the swapchain
     // could not take, and only the producer named here is owed its successor.
     let source = frame.source();
-    Ok(frame.present(|content| {
+    let presented = frame.present(|content| {
         match content {
             Content::Accelerated(texture) => record.actor.present_shared(texture, source),
             Content::Software {
@@ -99,7 +99,9 @@ pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintF
                 .present_software(dirty, pixels, size.w, size.h, source),
         }
         Presented::issued()
-    }))
+    });
+    drop(g);
+    Ok(presented)
 }
 
 /// Whether the content can reach the screen at all, checked before the frame is
@@ -149,7 +151,9 @@ pub fn window_target(id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
         let record = g.get_mut(id)?;
         let first = !record.external;
         record.external = true;
-        (first, record.window)
+        let window = record.window;
+        drop(g);
+        (first, window)
     };
     if first {
         let _ = enqueue(GeometryCommand::SetExternal { id });

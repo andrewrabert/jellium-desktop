@@ -241,6 +241,7 @@ impl Inner {
                 p.phase = PopupPhase::Hidden;
                 Self::reset_popup_state(&mut p);
             }
+            drop(p);
             was
         };
         if !was_visible {

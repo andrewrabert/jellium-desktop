@@ -579,10 +579,10 @@ impl Dispatch<WlBuffer, ()> for DispatchState {
 pub fn pump_events(rt: &'static crate::runtime::WlRuntime) {
     if let Some(state) = rt.try_core() {
         let mut st = state.lock();
-        let st = &mut *st;
         let _ = st
             .queue
             .dispatch_pending(&mut DispatchState::new(rt.buffers(), rt.callbacks()));
+        drop(st);
     }
 }
 

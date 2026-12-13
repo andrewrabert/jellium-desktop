@@ -77,5 +77,6 @@ pub fn app_display(rt: &crate::runtime::WlRuntime) -> Option<AppDisplay> {
         display,
         _backend: backend,
     };
+    drop(state);
     Some(display)
 }

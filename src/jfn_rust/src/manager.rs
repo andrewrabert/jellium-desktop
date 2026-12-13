@@ -170,15 +170,16 @@ pub fn jfn_manager_send(msg: ManagerMsg) {
 }
 
 async fn manager_loop(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError> {
-    let mut rx = manager().rx.lock().await;
     let mut state = LifecycleState::Running;
     // What ended the previous wait; it leads the next batch.
     let mut woke: Option<ManagerMsg> = None;
     loop {
         let mut work: Vec<ManagerMsg> = woke.take().into_iter().collect();
+        let mut rx = manager().rx.lock().await;
         while let Ok(queued) = rx.try_recv() {
             work.extend(queued);
         }
+        drop(rx);
         if jfn_shutting_down() && state != LifecycleState::ShuttingDown {
             work.push(ManagerMsg::Shutdown);
         }
@@ -189,7 +190,7 @@ async fn manager_loop(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError>
             }
         }
         // The sender shares this receiver's slot, so the queue never closes.
-        let Some(next) = rx.recv().await else {
+        let Some(next) = manager().rx.lock().await.recv().await else {
             return Ok(());
         };
         woke = next;
