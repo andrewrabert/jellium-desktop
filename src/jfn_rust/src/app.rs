@@ -1116,6 +1116,7 @@ fn application_metadata(cef_version: &CefVersion) -> std::io::Result<Application
 }
 
 pub fn jfn_app_main() -> c_int {
+    #[cfg(not(target_os = "linux"))]
     crate::platform_install::install_early();
 
     let cef_runtime = match LoadedCef::load() {
