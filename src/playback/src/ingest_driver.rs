@@ -251,7 +251,7 @@ pub fn jfn_playback_observe_mpv_properties(backend: u8) -> bool {
 
     // window-id precedes osd-dimensions so the platform's window handle
     // resolves before the first digest asks the platform for scale.
-    let pairs: &[(u64, &std::ffi::CStr, mpv_format)] = &[
+    let pairs: &[(u64, &std::ffi::CStr, mpv_format::Type)] = &[
         (WINDOW_ID, c"window-id", mpv_format::MPV_FORMAT_INT64),
         (OSD_DIMS, c"osd-dimensions", mpv_format::MPV_FORMAT_NODE),
         (FULLSCREEN, c"fullscreen", mpv_format::MPV_FORMAT_FLAG),

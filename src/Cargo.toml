@@ -80,7 +80,6 @@ cast_sign_loss = "allow"
 mem_forget = "deny"
 
 # TODO: fix these nursery lints and remove the allows
-use_self = "allow"
 future_not_send = "allow"
 non_send_fields_in_send_ty = "allow"
 

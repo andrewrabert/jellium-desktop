@@ -9,17 +9,17 @@ use crate::sys;
 #[repr(u32)]
 #[allow(clippy::unnecessary_cast)] // bindgen emits i32 on windows, u32 on linux; cast keeps both green
 pub enum LogLevel {
-    Off = sys::mpv_log_level::MPV_LOG_LEVEL_NONE.0 as u32,
-    Fatal = sys::mpv_log_level::MPV_LOG_LEVEL_FATAL.0 as u32,
-    Error = sys::mpv_log_level::MPV_LOG_LEVEL_ERROR.0 as u32,
-    Warn = sys::mpv_log_level::MPV_LOG_LEVEL_WARN.0 as u32,
-    Info = sys::mpv_log_level::MPV_LOG_LEVEL_INFO.0 as u32,
+    Off = sys::mpv_log_level::MPV_LOG_LEVEL_NONE as u32,
+    Fatal = sys::mpv_log_level::MPV_LOG_LEVEL_FATAL as u32,
+    Error = sys::mpv_log_level::MPV_LOG_LEVEL_ERROR as u32,
+    Warn = sys::mpv_log_level::MPV_LOG_LEVEL_WARN as u32,
+    Info = sys::mpv_log_level::MPV_LOG_LEVEL_INFO as u32,
     /// Maps to mpv's "v".
-    Verbose = sys::mpv_log_level::MPV_LOG_LEVEL_V.0 as u32,
+    Verbose = sys::mpv_log_level::MPV_LOG_LEVEL_V as u32,
     /// Maps to mpv's "debug".
-    Debug = sys::mpv_log_level::MPV_LOG_LEVEL_DEBUG.0 as u32,
+    Debug = sys::mpv_log_level::MPV_LOG_LEVEL_DEBUG as u32,
     /// Maps to mpv's "trace".
-    Trace = sys::mpv_log_level::MPV_LOG_LEVEL_TRACE.0 as u32,
+    Trace = sys::mpv_log_level::MPV_LOG_LEVEL_TRACE as u32,
 }
 
 impl LogLevel {
@@ -40,7 +40,7 @@ impl LogLevel {
 
     /// Inverse of `from_raw` for the libmpv enum.
     #[must_use]
-    pub const fn from_raw(raw: sys::mpv_log_level) -> Self {
+    pub const fn from_raw(raw: sys::mpv_log_level::Type) -> Self {
         match raw {
             sys::mpv_log_level::MPV_LOG_LEVEL_FATAL => Self::Fatal,
             sys::mpv_log_level::MPV_LOG_LEVEL_ERROR => Self::Error,
