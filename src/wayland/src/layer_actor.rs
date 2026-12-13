@@ -275,12 +275,15 @@ impl LayerMailbox {
         deadline: Instant,
         ready: impl Fn(&LayerState) -> bool,
     ) -> Option<MutexGuard<'_, LayerState>> {
-        if let Ok(state) = tokio::time::timeout_at(deadline.into(), self.wait(&ready)).await {
-            Some(state)
-        } else {
-            let state = self.state.lock();
-            ready(&state).then_some(state)
-        }
+        tokio::time::timeout_at(deadline.into(), self.wait(&ready))
+            .await
+            .map_or_else(
+                |_| {
+                    let state = self.state.lock();
+                    ready(&state).then_some(state)
+                },
+                Some,
+            )
     }
 }
 

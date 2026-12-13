@@ -15,16 +15,15 @@ use std::ffi::CString;
 /// Avoids the prior `CString::new(x).unwrap_or_default()` pattern that
 /// silently handed `""` to downstream consumers (e.g. mpv).
 pub fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
-    if let Ok(c) = CString::new(s) {
-        Some(c)
-    } else {
-        jfn_logging::log(
-            jfn_logging::Category::Cef,
-            jfn_logging::Level::Warn,
-            &format!("{label}: interior NUL in JS string; dropping IPC"),
-        );
-        None
-    }
+    CString::new(s)
+        .inspect_err(|_| {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Warn,
+                &format!("{label}: interior NUL in JS string; dropping IPC"),
+            );
+        })
+        .ok()
 }
 
 // --- app-specific dispatch -------------------------------------------------

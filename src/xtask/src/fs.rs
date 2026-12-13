@@ -82,15 +82,11 @@ pub fn copy_glob(src_dir: &Path, dst_dir: &Path, patterns: &[&str]) -> Result<()
 fn match_pattern(pat: &str, name: &str) -> bool {
     // Trivial glob: leading `*` (suffix match), trailing `*` (prefix match),
     // contains `.so` style middle match, or exact.
-    if let Some(rest) = pat.strip_prefix('*') {
-        if let Some(rest) = rest.strip_suffix('*') {
-            name.contains(rest)
-        } else {
-            name.ends_with(rest)
-        }
-    } else if let Some(rest) = pat.strip_suffix('*') {
-        name.starts_with(rest)
-    } else {
-        name == pat
+    match (pat.strip_prefix('*'), pat.strip_suffix('*')) {
+        (Some(rest), _) => rest
+            .strip_suffix('*')
+            .map_or_else(|| name.ends_with(rest), |middle| name.contains(middle)),
+        (None, Some(prefix)) => name.starts_with(prefix),
+        (None, None) => name == pat,
     }
 }

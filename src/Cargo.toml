@@ -82,7 +82,6 @@ mem_forget = "deny"
 # TODO: fix these nursery lints and remove the allows
 use_self = "allow"
 future_not_send = "allow"
-option_if_let_else = "allow"
 significant_drop_tightening = "allow"
 non_send_fields_in_send_ty = "allow"
 
