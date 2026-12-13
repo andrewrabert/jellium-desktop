@@ -61,10 +61,6 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 
 const DRM_FORMAT_ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
 
-/// FS transition tolerance in texels — first paint within this of the
-/// new mpv size ends the transition.
-pub const TRANSITION_TOLERANCE_TEXELS: i32 = 32;
-
 // =====================================================================
 // Per-surface state
 // =====================================================================
@@ -749,16 +745,6 @@ impl WlState {
         self.gpu = Some(gpu);
         self.use_gpu_paint = true;
     }
-}
-
-// Does an incoming frame's visible size match the authoritative physical window
-// size (within tolerance)? Reads the single source, not a per-layer copy.
-pub fn size_in_tolerance(rt: &crate::runtime::WlRuntime, vw: i32, vh: i32) -> bool {
-    let Some(ext) = rt.window().window_extent() else {
-        return true;
-    };
-    let (pw, ph) = (ext.physical().w(), ext.physical().h());
-    (vw - pw).abs() <= TRANSITION_TOLERANCE_TEXELS && (vh - ph).abs() <= TRANSITION_TOLERANCE_TEXELS
 }
 
 // =====================================================================

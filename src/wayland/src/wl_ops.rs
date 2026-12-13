@@ -13,7 +13,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use crate::layer::{LayerSurface, SurfaceRef, ViewportState};
 use crate::layer_actor::{LayerActor, LayerBackend};
 use crate::runtime::WlRuntime;
-use crate::wl_state::{PlatformSurface, WlState, size_in_tolerance};
+use crate::wl_state::{PlatformSurface, WlState};
 
 fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
     rt.try_core().map(parking_lot::Mutex::lock)
@@ -306,8 +306,7 @@ fn window_viewport(rt: &WlRuntime) -> ViewportState {
 /// surface has no commit stream for it right now.
 ///
 /// Asked before the frame is consumed. A window that has published no extent
-/// rejects every frame. A dmabuf frame also needs the protocol and a size the
-/// window still expects.
+/// rejects every frame. A dmabuf frame also needs the protocol.
 fn accepts(
     rt: &'static WlRuntime,
     st: &WlState,
@@ -319,12 +318,7 @@ fn accepts(
     }
     let extent = rt.window().window_extent()?;
     match content {
-        Content::Accelerated(tex) => {
-            st.dmabuf.is_some()
-                && tex.coded().w > 0
-                && tex.coded().h > 0
-                && size_in_tolerance(rt, tex.visible_rect().w, tex.visible_rect().h)
-        }
+        Content::Accelerated(tex) => st.dmabuf.is_some() && tex.coded().w > 0 && tex.coded().h > 0,
         Content::Software { size, pixels, .. } => {
             size.w > 0
                 && size.h > 0
