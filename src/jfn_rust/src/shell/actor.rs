@@ -751,10 +751,14 @@ impl Loop {
 
     fn absorb_batch(&mut self) -> Flow {
         let batch = std::mem::take(&mut self.batch);
+        let before = self.current;
         for work in batch {
             if self.absorb(work) == Flow::Stop {
                 return Flow::Stop;
             }
+        }
+        if self.current != before {
+            self.painter.resize(self.current);
         }
         Flow::Continue
     }
@@ -778,10 +782,7 @@ impl Loop {
             } => {
                 self.model.web_top = web_top;
                 self.model.basis = basis;
-                if extent != self.current {
-                    self.painter.resize(extent);
-                    self.current = extent;
-                }
+                self.current = extent;
                 self.discard_cache();
             }
             Work::Redraw => {}
