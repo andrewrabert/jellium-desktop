@@ -9,6 +9,7 @@
 //! still counts as "active" because the user may want to toggle
 //! fullscreen while paused.
 
+use crate::coordinator::PlaybackCoordinator;
 use crate::ffi::coord_slot;
 use crate::types::{MediaType, PlaybackPhase, PlayerPresence};
 
@@ -28,11 +29,13 @@ const VK_F11: i32 = 0x7A;
 const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
 
 fn video_player_active() -> bool {
-    let guard = coord_slot().lock();
-    let Some(c) = guard.as_ref() else {
+    let Some(s) = coord_slot()
+        .lock()
+        .as_ref()
+        .map(PlaybackCoordinator::snapshot)
+    else {
         return false;
     };
-    let s = c.snapshot();
     s.media_type == MediaType::Video
         && s.presence == PlayerPresence::Present
         && s.phase != PlaybackPhase::Stopped

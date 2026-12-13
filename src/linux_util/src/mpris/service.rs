@@ -547,6 +547,7 @@ async fn handle_event(ev: &PlaybackEvent, bus: &mut Bus) {
             | PlaybackEventKind::BufferedRangesChanged
             | PlaybackEventKind::DisplayHzChanged => {}
         }
+        drop(s);
     }
 
     if do_recompute && let Err(e) = emit_properties_changed(&bus.iface, &mut bus.last_props).await {

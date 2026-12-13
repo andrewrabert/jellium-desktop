@@ -218,6 +218,7 @@ fn on_complete(state: &Arc<Mutex<ProbeState>>, request: &Urlrequest) {
         let base = st.base.clone();
         st.active = None;
         let cb = st.callback.take();
+        drop(st);
         (ok, base, cb)
     };
     if let Some(f) = cb {
