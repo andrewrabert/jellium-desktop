@@ -26,8 +26,11 @@ pub fn run(args: &BuildArgs) -> Result<()> {
     };
 
     // Cargo invocation — mirror the env CMake passes today.
-    let target_dir = paths::cargo_target_dir(&out);
-    let manifest = paths::workspace_manifest();
+    let target_dir = out.join("cargo-target");
+    let manifest = paths::repo_root()
+        .join("src")
+        .join("jfn_rust")
+        .join("Cargo.toml");
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--release")

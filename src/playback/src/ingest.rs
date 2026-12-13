@@ -214,7 +214,7 @@ fn digest_property<C: IngestCtx>(
             PropertyValue::None
         )))],
         WINDOW_ID => {
-            if let Some(id) = as_int(value) {
+            if let &PropertyValue::Int(id) = value {
                 let previous = state.window_id.swap(id, Ordering::Relaxed);
                 if id != previous {
                     return Ok(vec![IngestOut::WindowHandleChanged(id)]);
@@ -263,7 +263,7 @@ fn digest_osd_dims<C: IngestCtx>(
         .os_logical_size()
         .filter(|l| l.w > 0 && l.h > 0)
         .map_or_else(
-            || extent_of(scale, physical),
+            || WindowExtent::new(physical, scale, physical.to_logical(scale)?),
             |logical| extent_at(scale, logical),
         );
     let extent = extent?;
@@ -275,14 +275,6 @@ fn digest_osd_dims<C: IngestCtx>(
 /// physical size is the single conversion of the logical one.
 pub fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(logical.to_physical(scale)?, scale, logical)
-}
-
-/// The extent a reported scale and mpv's exact pixel size name.
-///
-/// mpv's pixel size is carried through verbatim; the logical size is the
-/// single conversion of it.
-pub fn extent_of(scale: Scale, physical: PhysicalSize) -> Result<WindowExtent, ExtentError> {
-    WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
 fn digest_cache_state(value: &PropertyValue) -> Vec<IngestOut> {
@@ -313,14 +305,6 @@ fn digest_cache_state(value: &PropertyValue) -> Vec<IngestOut> {
 const fn as_flag(v: &PropertyValue) -> Option<bool> {
     if let PropertyValue::Flag(f) = v {
         Some(*f)
-    } else {
-        None
-    }
-}
-
-const fn as_int(v: &PropertyValue) -> Option<i64> {
-    if let PropertyValue::Int(i) = v {
-        Some(*i)
     } else {
         None
     }

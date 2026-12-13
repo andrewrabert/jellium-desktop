@@ -20,16 +20,13 @@ pub struct Scale {
     denominator: NonZeroU64,
 }
 
-/// `floor(num / den)` for a strictly positive `den`.
-const fn floor_div(num: i128, den: i128) -> i128 {
-    let q = num / den;
-    if num % den != 0 && num < 0 { q - 1 } else { q }
-}
-
 /// `floor(num / den + 1/2)` for a strictly positive `den`: round-half-up,
 /// monotone over the whole input range.
 const fn div_round_half_up(num: i128, den: i128) -> i128 {
-    floor_div(num * 2 + den, den * 2)
+    let num = num * 2 + den;
+    let den = den * 2;
+    let q = num / den;
+    if num % den != 0 && num < 0 { q - 1 } else { q }
 }
 
 const fn gcd(mut a: u64, mut b: u64) -> u64 {

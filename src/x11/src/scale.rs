@@ -10,9 +10,7 @@
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jfn_platform_abi::{
-    ExtentError, LogicalPoint, PhysicalPoint, PhysicalSize, Scale, WindowExtent, WindowPos,
-};
+use jfn_platform_abi::{ExtentError, PhysicalSize, Scale, WindowExtent};
 use x11rb::connection::Connection;
 use x11rb::resource_manager::new_from_resource_manager;
 use x11rb::rust_connection::RustConnection;
@@ -60,18 +58,6 @@ fn probe() -> Option<Scale> {
 /// scale once it has published one, else [`query_display_scale`].
 pub fn window_scale() -> Scale {
     crate::x11_state::published_parent().map_or_else(query_display_scale, |s| s.scale)
-}
-
-/// The scale X11 reports for `at`.
-///
-/// X11's DPI sources are per-server, not per-display, so every position
-/// names the same scale as [`query_display_scale`].
-pub fn display_scale(at: Option<WindowPos>) -> Scale {
-    tracing::trace!(
-        target: "x11::scale",
-        "X11 DPI is per-server, so {at:?} names the scale X11 reports"
-    );
-    query_display_scale()
 }
 
 /// Logs `raw` beside the quantized value whenever the two differ: the
@@ -144,13 +130,6 @@ pub fn extent(physical: PhysicalSize, scale: Scale) -> Result<WindowExtent, Exte
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
-/// The pointer position in the space `extent`'s logical size names.
-///
-/// The identity when no extent has been published.
-pub fn view_point(extent: Option<WindowExtent>, p: PhysicalPoint) -> LogicalPoint {
-    extent.map_or(LogicalPoint { x: p.x, y: p.y }, |e| e.to_logical_point(p))
-}
-
 /// Half-steps of 96 DPI, matching mpv's `x11_common.c`, so saved logical
 /// sizes round-trip across the ownership change. Rejects a result at or below
 /// 1.0.
@@ -182,7 +161,7 @@ fn quantize_dpi_steps(dpi: f64) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jfn_platform_abi::{COVERED_SCALES, LogicalSize};
+    use jfn_platform_abi::{COVERED_SCALES, LogicalPoint, LogicalSize, PhysicalPoint};
 
     fn scale(value: f64) -> Option<Scale> {
         Scale::from_f64(value)
@@ -250,13 +229,10 @@ mod tests {
                 let physical = LOGICAL.to_physical(s)?;
                 let e = extent(physical, s)?;
                 let logical = e.logical();
-                let last = view_point(
-                    Some(e),
-                    PhysicalPoint {
-                        x: physical.w - 1,
-                        y: physical.h - 1,
-                    },
-                );
+                let last = e.to_logical_point(PhysicalPoint {
+                    x: physical.w - 1,
+                    y: physical.h - 1,
+                });
                 Ok(last
                     == LogicalPoint {
                         x: logical.w - 1,
@@ -269,10 +245,6 @@ mod tests {
 
     #[test]
     fn a_pointer_maps_by_the_identity_before_the_first_published_extent() {
-        assert_eq!(
-            view_point(None, PhysicalPoint { x: 42, y: 7 }),
-            LogicalPoint { x: 42, y: 7 }
-        );
         let physical = PhysicalSize { w: 0, h: 720 };
         assert_eq!(
             extent(physical, Scale::ONE),
@@ -286,20 +258,5 @@ mod tests {
     #[test]
     fn an_unanswered_probe_reports_one() {
         assert_eq!(unanswered(), Scale::ONE);
-    }
-
-    #[test]
-    fn every_position_names_the_same_scale() {
-        let reported = query_display_scale();
-        let positions = [
-            None,
-            Some(WindowPos { x: 0, y: 0 }),
-            Some(WindowPos { x: 1920, y: 1080 }),
-            Some(WindowPos { x: -100, y: -100 }),
-        ];
-        assert_eq!(
-            positions.map(display_scale).to_vec(),
-            vec![reported; positions.len()]
-        );
     }
 }

@@ -39,19 +39,15 @@ const RULES: &[PatternRule] = &[
     },
 ];
 
-fn find_token_end(buf: &[u8], from: usize, terminators: &[u8]) -> usize {
-    buf[from..]
-        .iter()
-        .position(|c| terminators.contains(c))
-        .map_or(buf.len(), |p| p + from)
-}
-
 fn elide(buf: &mut [u8], rule: &PatternRule) {
     let mut start = 0;
     while let Some(rel) = memmem::find(&buf[start..], rule.needle) {
         let pos = start + rel;
         let token_start = pos + rule.needle.len();
-        let token_end = find_token_end(buf, token_start, rule.terminators);
+        let token_end = buf[token_start..]
+            .iter()
+            .position(|c| rule.terminators.contains(c))
+            .map_or(buf.len(), |p| p + token_start);
         for b in &mut buf[token_start..token_end] {
             *b = b'x';
         }

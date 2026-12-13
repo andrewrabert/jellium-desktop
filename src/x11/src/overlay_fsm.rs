@@ -50,10 +50,6 @@ pub enum Effect {
     Place,
 }
 
-fn rect_differs(observed: Option<Geom>, geom: Geom) -> bool {
-    observed.is_none_or(|o| o != geom)
-}
-
 /// Re-derive this overlay's desired placement from `inputs` and emit the minimal
 /// idempotent effects to converge `state`. A converged, unchanged state yields `[]`.
 pub fn step(state: &mut OverlayState, inputs: &Inputs) -> Vec<Effect> {
@@ -91,7 +87,7 @@ pub fn step(state: &mut OverlayState, inputs: &Inputs) -> Vec<Effect> {
         force = true;
     }
 
-    if force || rect_differs(inputs.observed, inputs.parent_geom) {
+    if force || inputs.observed.is_none_or(|o| o != inputs.parent_geom) {
         effects.push(Effect::Place);
     }
     effects

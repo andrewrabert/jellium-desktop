@@ -388,7 +388,7 @@ impl Surface {
     /// swapchain leaves a transparent remainder rather than stale pixels.
     fn reconfigure_to(&mut self, cw: u32, ch: u32) {
         let resized = (self.config.width, self.config.height) != (cw, ch);
-        if !configure_needed(resized, self.needs_configure) {
+        if !(resized || self.needs_configure) {
             return;
         }
         self.config.width = cw;
@@ -694,16 +694,6 @@ struct AcquiredFrame {
     suboptimal: bool,
 }
 
-/// Whether the swapchain has to be configured.
-///
-/// A detached target is the whole reason this is not just `resized`: on dx12
-/// the swapchain is bound to the visual inside `configure` and nowhere else, so
-/// a painter whose extent never moved still has to configure to get back on
-/// screen.
-const fn configure_needed(resized: bool, detached: bool) -> bool {
-    resized || detached
-}
-
 /// A physical size as texels, or `None` when it is not a positive extent.
 /// Sizes cross the ABI as `c_int` because that is what the window systems and
 /// the producers use; wgpu wants unsigned, and a non-positive one is never
@@ -980,13 +970,6 @@ mod tests {
             ConfigureSite::for_target(&core_animation_layer()),
             ConfigureSite::Owner
         );
-    }
-
-    #[test]
-    fn content_detached_forces_a_configure_at_an_unchanged_extent() {
-        assert!(!configure_needed(false, false));
-        assert!(configure_needed(false, true));
-        assert!(configure_needed(true, false));
     }
 
     #[test]

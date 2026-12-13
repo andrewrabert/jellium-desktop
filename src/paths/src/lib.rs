@@ -39,14 +39,6 @@ pub fn set_cache_dir_override(path: PathBuf) {
     overrides().cache_dir = Some(path);
 }
 
-fn config_override() -> Option<PathBuf> {
-    overrides().config_dir.clone()
-}
-
-fn cache_override() -> Option<PathBuf> {
-    overrides().cache_dir.clone()
-}
-
 #[cfg(not(windows))]
 fn env_or(var: &str, fallback: &str) -> String {
     match std::env::var(var) {
@@ -96,7 +88,8 @@ pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
 
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Some(path) = config_override() {
+    let overridden = overrides().config_dir.clone();
+    if let Some(path) = overridden {
         return ensure(path);
     }
     ensure(imp::config_base().join(APP_DIR_NAME))
@@ -104,7 +97,8 @@ pub fn config_dir() -> PathBuf {
 
 #[must_use]
 pub fn cache_dir() -> PathBuf {
-    if let Some(path) = cache_override() {
+    let overridden = overrides().cache_dir.clone();
+    if let Some(path) = overridden {
         return ensure(path);
     }
     ensure(imp::cache_base().join(APP_DIR_NAME))

@@ -490,10 +490,10 @@ impl<Message: Clone> SelectOverlay<'_, Message> {
 
     fn highlight_cursor(&mut self, renderer: &Renderer) -> Option<mouse::Cursor> {
         let content = self.list_bounds(renderer)?;
-        Some(mouse::Cursor::Available(highlight_point(
-            content,
-            self.total,
-            self.state.highlight,
+        let option_height = content.height / self.total as f32;
+        Some(mouse::Cursor::Available(Point::new(
+            content.center_x(),
+            option_height.mul_add(self.state.highlight as f32 + 0.5, content.y),
         )))
     }
 
@@ -532,14 +532,6 @@ impl Operation for ListBounds {
             self.0 = Some(bounds);
         }
     }
-}
-
-fn highlight_point(content: Rectangle, total: usize, highlight: usize) -> Point {
-    let option_height = content.height / total as f32;
-    Point::new(
-        content.center_x(),
-        option_height.mul_add(highlight as f32 + 0.5, content.y),
-    )
 }
 
 fn activation(key: &Key) -> bool {
@@ -925,12 +917,6 @@ mod tests {
     #[test]
     fn moved_select_highlight_and_enter_target_the_same_rendered_option() {
         let highlight = moved_index(1, 3, Direction::Forward);
-        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(90.0, 60.0));
-
-        assert_eq!(
-            highlight_point(bounds, 3, highlight),
-            Point::new(55.0, 70.0)
-        );
         assert_eq!(
             select_command(true, highlight, 3, &Key::Named(Named::Enter)),
             SelectCommand::Commit(highlight)

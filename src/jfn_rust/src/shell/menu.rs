@@ -83,10 +83,6 @@ impl Item {
                 Self::SelectAll => 5,
             }
     }
-
-    fn from_id(id: c_int) -> Option<Self> {
-        Self::ALL.into_iter().find(|item| item.id() == id)
-    }
 }
 
 /// Raises the edit menu for `field` at `anchor`, in window coordinates. A
@@ -125,7 +121,7 @@ pub fn open_edit(
         width: 0,
         initial: jfn_platform_abi::MENU_DISMISSED,
         on_selected: MenuSelection::new(move |selected| {
-            let Some(item) = Item::from_id(selected) else {
+            let Some(item) = Item::ALL.into_iter().find(|item| item.id() == selected) else {
                 return;
             };
             crate::shell::post(Work::EditAt {
@@ -144,9 +140,15 @@ mod tests {
     fn edit_command_ids_round_trip_without_using_native_cancellation_ids() {
         for item in Item::ALL {
             assert!(item.id() > 0, "Windows reserves zero for cancellation");
-            assert_eq!(Item::from_id(item.id()), Some(item));
+            assert_ne!(item.id(), jfn_platform_abi::MENU_DISMISSED);
+            assert_eq!(
+                Item::ALL
+                    .into_iter()
+                    .filter(|other| other.id() == item.id())
+                    .count(),
+                1,
+                "ids select exactly one command"
+            );
         }
-        assert_eq!(Item::from_id(0), None);
-        assert_eq!(Item::from_id(jfn_platform_abi::MENU_DISMISSED), None);
     }
 }

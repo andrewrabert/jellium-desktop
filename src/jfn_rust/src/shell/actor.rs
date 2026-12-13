@@ -979,7 +979,11 @@ fn resolve_deferred(
                 menu_anchor = menu_anchor.or(raised);
             }
             Deferred::EditMenuAtCaret => {
-                menu_anchor = menu_anchor.or_else(|| fields.focused().map(caret_anchor));
+                menu_anchor = menu_anchor.or_else(|| {
+                    fields.focused().map(|f| {
+                        WindowPoint::from_window(f64::from(f.caret.x), f64::from(f.caret.y))
+                    })
+                });
             }
             Deferred::PrimaryPaste(p) => {
                 if let Some(field) = fields.at(point(p)) {
@@ -1082,7 +1086,11 @@ fn update_ui(
         user_interface::State::Outdated => (mouse::Interaction::None, Deadline::none()),
     };
     if let user_interface::State::Updated { clipboard, .. } = &state {
-        write_clipboard(clipboard);
+        if let Some(clipboard::Content::Text(text)) = &clipboard.write
+            && let Some(lease) = jfn_platform_abi::try_lease()
+        {
+            lease.platform().clipboard_write_text(text);
+        }
         if clipboard.reads.contains(&clipboard::Kind::Text) {
             read_clipboard(wake_tx.clone(), Reader::Iced);
         }
@@ -1263,15 +1271,6 @@ fn read_primary(tx: UnboundedSender<Work>, reader: Reader) {
     }));
 }
 
-/// Writes iced's pending clipboard content, text alone.
-fn write_clipboard(clipboard: &clipboard::Clipboard) {
-    if let Some(clipboard::Content::Text(text)) = &clipboard.write
-        && let Some(lease) = jfn_platform_abi::try_lease()
-    {
-        lease.platform().clipboard_write_text(text);
-    }
-}
-
 /// Writes the focused field's selection to the primary selection whenever the
 /// selection changed and is not empty; a selection replaced by an identical
 /// one is a change, and a backend that serves none writes nothing.
@@ -1311,12 +1310,6 @@ fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
         return;
     };
     primary.write_text(text);
-}
-
-/// The window point an edit menu raised from the keyboard anchors at: the
-/// focused field's caret.
-fn caret_anchor(field: &crate::shell::fields::Snapshot) -> WindowPoint {
-    window_point(field.caret)
 }
 
 /// The menu a right press raises: the edit menu over a shell field, with the
@@ -1443,10 +1436,6 @@ fn initial_window() -> Result<(WindowExtent, std::ffi::c_int, WindowBasis), Loop
 
 pub(crate) const fn point(p: WindowPoint) -> Point {
     Point::new(p.x() as f32, p.y() as f32)
-}
-
-pub(crate) fn window_point(p: Point) -> WindowPoint {
-    WindowPoint::from_window(f64::from(p.x), f64::from(p.y))
 }
 
 #[cfg(test)]

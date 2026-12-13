@@ -168,14 +168,6 @@ fn drm_render_node(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Option
     (drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor))
 }
 
-/// Whether the device advertises every extension the import path needs.
-fn required_extensions_present(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
-    let available = device_extensions(instance, phys);
-    REQUIRED_EXTENSIONS
-        .iter()
-        .all(|want| available.iter().any(|p| ext_name(p) == *want))
-}
-
 fn required_extensions_enabled(device: &wgpu::Device) -> bool {
     unsafe { device.as_hal::<vulkan::Api>() }.is_some_and(|d| {
         let enabled = d.enabled_device_extensions();
@@ -185,13 +177,6 @@ fn required_extensions_enabled(device: &wgpu::Device) -> bool {
     })
 }
 
-const fn vk_format(format: DmabufFormat) -> vk::Format {
-    match format {
-        DmabufFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
-        DmabufFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
-    }
-}
-
 const fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
     match format {
         DmabufFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
@@ -199,8 +184,19 @@ const fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
     }
 }
 
+const fn vk_format(format: DmabufFormat) -> vk::Format {
+    match format {
+        DmabufFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+        DmabufFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
 fn import_supported(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
-    if !required_extensions_present(instance, phys) {
+    let available = device_extensions(instance, phys);
+    if !REQUIRED_EXTENSIONS
+        .iter()
+        .all(|want| available.iter().any(|p| ext_name(p) == *want))
+    {
         return false;
     }
     unsafe { format_importable(instance, phys, vk::Format::B8G8R8A8_UNORM) }

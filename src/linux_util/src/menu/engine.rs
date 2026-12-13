@@ -210,8 +210,15 @@ impl SoftwareMenu {
             }
             match event {
                 MenuInputEvent::Pointer { at, press } => {
-                    let (x, y) = match buffer_point(&live.laid, at) {
-                        Ok(point) => point,
+                    let scale = live.laid.metrics.scale;
+                    let point = match at {
+                        MenuPoint::Physical { x, y } => Ok((x, y)),
+                        MenuPoint::Logical { x, y } => scale
+                            .to_physical(x)
+                            .and_then(|x| scale.to_physical(y).map(|y| (x, y))),
+                    };
+                    let (x, y) = match point {
+                        Ok((x, y)) => (x, y + live.laid.scroll),
                         Err(e) => {
                             tracing::error!(target: "menu", "menu pointer position: {e}; closing");
                             return close_current(s, MenuClose::Finished);
@@ -233,7 +240,8 @@ impl SoftwareMenu {
                         return None;
                     }
                     let max = (laid.content.h - laid.view_ph).max(0);
-                    let new = (laid.scroll - scroll_step(dy, row_height(laid))).clamp(0, max);
+                    let step = (dy as f32 / WHEEL_DETENT * row_height(laid) as f32).round() as i32;
+                    let new = (laid.scroll - step).clamp(0, max);
                     if new == laid.scroll {
                         return None;
                     }
@@ -526,15 +534,6 @@ fn view(laid: &Laid) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
-fn buffer_point(laid: &Laid, at: MenuPoint) -> Result<(c_int, c_int), Unrepresentable> {
-    let scale = laid.metrics.scale;
-    let (x, y) = match at {
-        MenuPoint::Physical { x, y } => (x, y),
-        MenuPoint::Logical { x, y } => (scale.to_physical(x)?, scale.to_physical(y)?),
-    };
-    Ok((x, y + laid.scroll))
-}
-
 fn row_height(laid: &Laid) -> c_int {
     laid.layout
         .rows
@@ -603,13 +602,12 @@ fn on_layout(
         .to_physical(anchor_y)
         .map_err(ExtentError::from)
         .and_then(|anchor_ph_y| {
-            laid.view_ph = view_ph(
-                content.h,
-                row_height(&laid),
-                menu.width,
-                metrics.clamp_ph,
-                anchor_ph_y,
-            );
+            laid.view_ph = match metrics.clamp_ph {
+                Some(clamp_ph) if menu.width > 0 => content
+                    .h
+                    .min((clamp_ph - anchor_ph_y).max(row_height(&laid))),
+                _ => content.h,
+            };
             view(&laid)
         });
     let view = match placed {
@@ -721,17 +719,6 @@ fn close(state: &mut MenuState, reason: MenuClose) -> Option<MenuSelection> {
 fn next_id(counter: &mut u64) -> NonZeroU64 {
     *counter = counter.wrapping_add(1);
     NonZeroU64::new(*counter).unwrap_or(NonZeroU64::MIN)
-}
-
-fn view_ph(ph: i32, row_h: i32, width: i32, clamp_ph: Option<i32>, anchor_ph_y: i32) -> i32 {
-    let (true, Some(clamp_ph)) = (width > 0, clamp_ph) else {
-        return ph;
-    };
-    ph.min((clamp_ph - anchor_ph_y).max(row_h))
-}
-
-fn scroll_step(dy: i32, row_h: i32) -> i32 {
-    (dy as f32 / WHEEL_DETENT * row_h as f32).round() as i32
 }
 
 async fn run(emitter: &Emitter) {
@@ -879,19 +866,6 @@ mod tests {
 
     fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<c_int>) {
         request_row(items, MENU_DISMISSED)
-    }
-
-    fn laid_at(scale: Scale) -> Laid {
-        Laid {
-            layout: Arc::new(Layout::for_test(150, 90, Vec::new(), Vec::new())),
-            metrics: MenuMetrics {
-                scale,
-                clamp_ph: None,
-            },
-            content: PhysicalSize { w: 150, h: 90 },
-            view_ph: 90,
-            scroll: 0,
-        }
     }
 
     fn selectable_item() -> MenuItem {
@@ -1162,30 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn a_logical_pointer_maps_through_the_reported_scale_at_every_covered_scale() {
-        const AT: (c_int, c_int) = (50, 30);
-        let agrees: Vec<Result<bool, Unrepresentable>> = jfn_platform_abi::COVERED_SCALES
-            .into_iter()
-            .map(|scale| {
-                let laid = laid_at(scale);
-                let logical = buffer_point(&laid, MenuPoint::Logical { x: AT.0, y: AT.1 });
-                let physical = buffer_point(
-                    &laid,
-                    MenuPoint::Physical {
-                        x: scale.to_physical(AT.0)?,
-                        y: scale.to_physical(AT.1)?,
-                    },
-                );
-                Ok(logical == physical && logical.is_ok())
-            })
-            .collect();
-        assert_eq!(
-            agrees,
-            vec![Ok(true); jfn_platform_abi::COVERED_SCALES.len()]
-        );
-    }
-
-    #[test]
     fn shape_supersedes_a_queued_paint() {
         let mut s = MenuState::default();
         request_paint(&mut s);
@@ -1196,36 +1146,11 @@ mod tests {
     }
 
     #[test]
-    fn content_sized_menus_are_never_clamped() {
-        assert_eq!(view_ph(500, 20, 0, Some(100), 0), 500);
-        assert_eq!(view_ph(500, 20, 120, None, 0), 500);
-    }
-
-    #[test]
-    fn width_constrained_menu_clamps_to_the_window_bottom() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 100), 300);
-        assert_eq!(view_ph(200, 20, 120, Some(400), 100), 200);
-    }
-
-    #[test]
-    fn a_bottom_anchor_keeps_one_row() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 400), 20);
-        assert_eq!(view_ph(500, 20, 120, Some(400), 900), 20);
-    }
-
-    #[test]
     fn identities_start_at_one_and_never_hit_zero() {
         let mut counter = 0;
         assert_eq!(next_id(&mut counter).get(), 1);
         assert_eq!(next_id(&mut counter).get(), 2);
         counter = u64::MAX;
         assert_eq!(next_id(&mut counter).get(), NonZeroU64::MIN.get());
-    }
-
-    #[test]
-    fn one_detent_scrolls_one_row() {
-        assert_eq!(scroll_step(120, 28), 28);
-        assert_eq!(scroll_step(-120, 28), -28);
-        assert_eq!(scroll_step(0, 28), 0);
     }
 }

@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 use jfn_platform_abi::{
-    BootGeometry, LogicalSize, PhysicalSize, PlacedGeometry, Platform, Scale, Unrepresentable,
-    WindowGeometry, WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
+    BootGeometry, LogicalSize, PlacedGeometry, Platform, Scale, Unrepresentable, WindowGeometry,
+    WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
 };
 
 use jfn_config::JfnWindowGeometry;
@@ -100,13 +100,6 @@ pub enum BootGeometryError {
     },
 }
 
-/// The logical and physical sizes the saved geometry was written at.
-///
-/// `None` unless it records both, each with two positive axes.
-pub fn saved_sizes(g: &JfnWindowGeometry) -> Option<(LogicalSize, PhysicalSize)> {
-    Some((g.logical?, g.physical?))
-}
-
 pub fn controller() -> &'static WindowGeometryController {
     static CONTROLLER: OnceLock<WindowGeometryController> = OnceLock::new();
     CONTROLLER.get_or_init(WindowGeometryController::new)
@@ -145,7 +138,7 @@ mod tests {
     use super::*;
     use jfn_platform_abi::geometry::{Bounds, clamp_to_screen};
     use jfn_platform_abi::{
-        MpvScreen, ScreenName, TargetScreen, WindowExtent, WindowPos, WindowState,
+        MpvScreen, PhysicalSize, ScreenName, TargetScreen, WindowExtent, WindowPos, WindowState,
     };
 
     struct FakeWindowSource {
@@ -320,33 +313,6 @@ mod tests {
                 .unwrap();
             assert_eq!(g.logical.map(|s| s.w), Some(logical));
         }
-    }
-
-    #[test]
-    fn saved_sizes_declines_a_geometry_missing_either_pair() {
-        assert_eq!(saved_sizes(&JfnWindowGeometry::default()), None);
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                physical: Some(PHYSICAL_900),
-                ..Default::default()
-            }),
-            None
-        );
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                logical: Some(LOGICAL_720),
-                ..Default::default()
-            }),
-            None
-        );
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                logical: Some(LOGICAL_720),
-                physical: Some(PHYSICAL_900),
-                ..Default::default()
-            }),
-            Some((LOGICAL_720, PHYSICAL_900))
-        );
     }
 
     #[test]

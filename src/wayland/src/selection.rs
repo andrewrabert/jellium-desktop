@@ -16,9 +16,7 @@ use tokio::sync::Notify;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
-use smithay_client_toolkit::data_device_manager::data_offer::{
-    DataOfferHandler, DragOffer, SelectionOffer,
-};
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
 use smithay_client_toolkit::data_device_manager::data_source::{
     CopyPasteSource, DataSourceHandler,
 };
@@ -333,7 +331,10 @@ impl State {
                 .device
                 .as_ref()
                 .and_then(|device| device.data().selection_offer())
-                .and_then(|offer| receive_clipboard(&offer)),
+                .and_then(|offer| {
+                    let mime = offer.with_mime_types(preferred_mime)?;
+                    offer.receive(mime).ok().map(OwnedFd::from)
+                }),
             Kind::Primary => self
                 .selection
                 .primary_device
@@ -499,11 +500,6 @@ fn resolve(mut read: Read_) {
         Ok("") | Err(_) => on_done(None),
         Ok(text) => on_done(Some(text)),
     }
-}
-
-fn receive_clipboard(offer: &SelectionOffer) -> Option<OwnedFd> {
-    let mime = offer.with_mime_types(preferred_mime)?;
-    offer.receive(mime).ok().map(OwnedFd::from)
 }
 
 /// The first offered mime type this client understands, in preference order.

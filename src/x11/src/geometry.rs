@@ -577,13 +577,6 @@ fn read_wm_state(conn: &RustConnection, win: Window) -> (bool, bool) {
     (false, false)
 }
 
-fn geometric_fullscreen(conn: &RustConnection, root: Window, geom: Geom) -> bool {
-    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(x11rb::cookie::Cookie::reply) {
-        return geom.2 >= i32::from(rgeo.width) && geom.3 >= i32::from(rgeo.height);
-    }
-    false
-}
-
 /// An empty `XShape` input region: the window accepts no pointer events of its
 /// own, so everything falls through to the app top-level below it.
 fn set_empty_input_region(conn: &RustConnection, window: Window) {
@@ -597,11 +590,6 @@ fn set_empty_input_region(conn: &RustConnection, window: Window) {
         &[],
     );
     let _ = conn.flush();
-}
-
-fn overlay_mapped(conn: &RustConnection, win: Window) -> Option<bool> {
-    let r = conn.get_window_attributes(win).ok()?.reply().ok()?;
-    Some(r.map_state != x11rb::protocol::xproto::MapState::UNMAPPED)
 }
 
 /// Apply the FSM effects for one overlay. `Effect::Place` reasserts position +
@@ -717,7 +705,11 @@ impl GeoLoop {
             if observed.is_some() {
                 watch_window(conn, window, EventMask::STRUCTURE_NOTIFY);
             }
-            let observed_mapped = overlay_mapped(conn, window);
+            let observed_mapped = conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|r| r.map_state != x11rb::protocol::xproto::MapState::UNMAPPED);
 
             let shown = work
                 .visibility
@@ -765,13 +757,6 @@ impl GeoLoop {
         }
         work.commit_resize(conn);
     }
-}
-
-fn is_wm_delete(e: &ClientMessageEvent) -> bool {
-    let Some(host) = crate::x11_state::host() else {
-        return false;
-    };
-    e.type_ == host.atoms.wm_protocols && e.data.as_data32()[0] == host.atoms.wm_delete_window
 }
 
 /// Data layout: `[protocol, timestamp, lo, hi, _]`.
@@ -934,6 +919,20 @@ impl Drop for GeoLoop {
         publish_applied(u64::MAX);
         jfn_playback::lifecycle::jfn_lifecycle_set_visible(false);
     }
+}
+
+fn geometric_fullscreen(conn: &RustConnection, root: Window, geom: Geom) -> bool {
+    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(x11rb::cookie::Cookie::reply) {
+        return geom.2 >= i32::from(rgeo.width) && geom.3 >= i32::from(rgeo.height);
+    }
+    false
+}
+
+fn is_wm_delete(e: &ClientMessageEvent) -> bool {
+    let Some(host) = crate::x11_state::host() else {
+        return false;
+    };
+    e.type_ == host.atoms.wm_protocols && e.data.as_data32()[0] == host.atoms.wm_delete_window
 }
 
 fn handle_event(state: &mut GeoLoop, ev: &Event) -> Pending {

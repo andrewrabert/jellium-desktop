@@ -23,12 +23,6 @@ fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
 // Lifetime helpers
 // =====================================================================
 
-/// The returned pointer is stable for the surface's lifetime; the caller owns
-/// it until `free_surface`.
-fn new_boxed(visibility: Visibility, overlay: jfn_platform_abi::Overlay) -> *mut PlatformSurface {
-    Box::into_raw(Box::new(PlatformSurface::new(visibility, overlay)))
-}
-
 unsafe fn drop_boxed(p: *mut PlatformSurface) {
     if !p.is_null() {
         drop(unsafe { Box::from_raw(p) });
@@ -49,7 +43,7 @@ pub fn alloc_surface(
 ) -> Result<*mut PlatformSurface, jfn_platform_abi::AllocError> {
     // Take the lock before allocating: bailing out afterwards would leak the box.
     let mut st = core(rt).ok_or(jfn_platform_abi::AllocError)?;
-    let ptr = new_boxed(Visibility::Hidden, overlay);
+    let ptr = Box::into_raw(Box::new(PlatformSurface::new(Visibility::Hidden, overlay)));
     // SAFETY: ptr is freshly heap-allocated; no aliases yet.
     let s = unsafe { surface_mut(ptr) };
 
@@ -67,7 +61,7 @@ pub fn alloc_surface(
 
     s.layer_actor = Some(build_actor(rt, &st, &surface, &viewport, s.visibility));
     s.surface = Some(SurfaceRef::new(surface, viewport));
-    crate::wl_state::parent_layer(&st, ptr);
+    crate::wl_state::parent_layer_locked(&st, ptr);
     if let Some(extent) = rt.window().window_extent()
         && let Err(e) = place(s, extent)
     {

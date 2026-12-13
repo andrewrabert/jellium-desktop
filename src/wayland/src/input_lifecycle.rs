@@ -12,7 +12,6 @@
 use std::ffi::c_void;
 
 use crate::input::Callbacks;
-use jfn_platform_abi::cursor::CursorShape;
 
 use jfn_input::{
     jfn_input_dispatch_char, jfn_input_dispatch_history_nav, jfn_input_dispatch_keyboard_focus,
@@ -39,15 +38,4 @@ pub fn lifecycle_init(rt: &'static crate::runtime::WlRuntime, display: *mut c_vo
         return;
     };
     let _ = rt.set_input(thread);
-}
-
-/// An error is the input thread's panic.
-pub fn lifecycle_cleanup(rt: &'static crate::runtime::WlRuntime) -> std::thread::Result<()> {
-    rt.input().map_or(Ok(()), |input| input.shutdown(rt))
-}
-
-pub fn set_cursor_active(rt: &crate::runtime::WlRuntime, shape: CursorShape) {
-    if let Some(input) = rt.input() {
-        input.set_cursor(shape.as_raw().cast_unsigned());
-    }
 }

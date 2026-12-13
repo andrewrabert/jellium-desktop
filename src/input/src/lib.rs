@@ -57,15 +57,6 @@ const MBT_LEFT: c_int = 0;
 const MBT_MIDDLE: c_int = 1;
 const MBT_RIGHT: c_int = 2;
 
-const fn cef_button(button_code: u32) -> Option<c_int> {
-    match button_code {
-        buttons::BTN_LEFT => Some(MBT_LEFT),
-        buttons::BTN_RIGHT => Some(MBT_RIGHT),
-        buttons::BTN_MIDDLE => Some(MBT_MIDDLE),
-        _ => None,
-    }
-}
-
 fn routing() -> Result<Option<Routing>, WindowStateError> {
     let Some(shell) = sink::shell_state() else {
         return Ok(None);
@@ -182,8 +173,11 @@ pub fn jfn_input_dispatch_mouse_button(
     p: WindowPoint,
     mods: u32,
 ) {
-    let Some(btn) = cef_button(button_code) else {
-        return;
+    let btn = match button_code {
+        buttons::BTN_LEFT => MBT_LEFT,
+        buttons::BTN_RIGHT => MBT_RIGHT,
+        buttons::BTN_MIDDLE => MBT_MIDDLE,
+        _ => return,
     };
     let routing = match routing() {
         Ok(Some(routing)) => routing,

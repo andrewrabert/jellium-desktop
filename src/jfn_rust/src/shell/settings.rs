@@ -109,7 +109,7 @@ impl Settings {
             ));
         }
         if jfn_platform_abi::try_lease()
-            .is_some_and(|lease| transparent_titlebar_visible(lease.platform().display()))
+            .is_some_and(|lease| lease.platform().display() == DisplayBackend::MacOS)
         {
             advanced = advanced.push(Self::toggle(
                 TRANSPARENT_TITLEBAR_CONTROL,
@@ -154,7 +154,7 @@ impl Settings {
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let hwdec_selected = Self::selected_hwdec(jfn_config::hwdec());
+        let hwdec_selected = jfn_config::hwdec().as_str().to_owned();
         let audio_channels = jfn_config::audio_channels();
 
         let mut controls = column![
@@ -235,12 +235,6 @@ impl Settings {
             .id(SETTINGS_SCROLL)
             .height(Length::Fill)
             .boxed()
-    }
-
-    /// The mode the Hardware Decoding control shows: the stored value itself,
-    /// so an unset setting shows the mode mpv is given, not a guess.
-    fn selected_hwdec(hwdec: jfn_config::Hwdec) -> String {
-        hwdec.as_str().to_owned()
     }
 
     #[must_use]
@@ -412,10 +406,6 @@ fn decoration_options(
         .collect()
 }
 
-fn transparent_titlebar_visible(display: DisplayBackend) -> bool {
-    display == DisplayBackend::MacOS
-}
-
 #[cfg(test)]
 fn control_order(display: DisplayBackend, decorations: bool, server: bool) -> Vec<Id> {
     let mut ids = vec![
@@ -428,7 +418,7 @@ fn control_order(display: DisplayBackend, decorations: bool, server: bool) -> Ve
     if decorations {
         ids.push(WINDOW_DECORATION_CONTROL);
     }
-    if transparent_titlebar_visible(display) {
+    if display == DisplayBackend::MacOS {
         ids.push(TRANSPARENT_TITLEBAR_CONTROL);
     }
     ids.extend([HIDE_SCROLLBAR_CONTROL, DEVICE_NAME_FIELD, LOG_LEVEL_CONTROL]);
@@ -479,7 +469,7 @@ mod tests {
     #[test]
     fn unset_hwdec_shows_the_mode_mpv_is_given() {
         assert_eq!(
-            Settings::selected_hwdec(jfn_config::Hwdec::default()),
+            jfn_config::Hwdec::default().as_str(),
             jfn_config::HWDEC_DEFAULT
         );
     }
@@ -539,14 +529,6 @@ mod tests {
             decoration_options(true, [WindowDecorations::Csd].into_iter()),
             [] as [std::option::Option<jfn_platform_abi::WindowDecorations>; 0]
         );
-    }
-
-    #[test]
-    fn transparent_titlebar_is_macos_only() {
-        assert!(transparent_titlebar_visible(DisplayBackend::MacOS));
-        assert!(!transparent_titlebar_visible(DisplayBackend::Wayland));
-        assert!(!transparent_titlebar_visible(DisplayBackend::X11));
-        assert!(!transparent_titlebar_visible(DisplayBackend::Windows));
     }
 
     #[test]

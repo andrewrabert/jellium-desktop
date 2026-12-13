@@ -234,10 +234,13 @@ pub(crate) struct ExtraInfo {
 impl ExtraInfo {
     pub(crate) fn from_dictionary(dict: &DictionaryValue) -> Self {
         Self {
-            functions: read_native_functions(dict),
-            scripts: read_injected_scripts(dict),
+            functions: read_typed_list(dict, FUNCTIONS_KEY, NativeFunction::from_name),
+            scripts: read_typed_list(dict, SCRIPTS_KEY, InjectedScript::from_name),
             device_profile_json: read_string(dict, DEVICE_PROFILE_JSON_KEY),
-            shared_textures_enabled: read_bool(dict, SHARED_TEXTURES_ENABLED_KEY),
+            shared_textures_enabled: {
+                let key = CefString::from(SHARED_TEXTURES_ENABLED_KEY);
+                dict.has_key(Some(&key)) == 1 && dict.bool(Some(&key)) == 1
+            },
             window_decorations: read_string(dict, WINDOW_DECORATIONS_KEY)
                 .as_deref()
                 .and_then(WindowDecorations::parse),
@@ -251,8 +254,16 @@ impl ExtraInfo {
 
     pub(crate) fn into_dictionary(self) -> Option<DictionaryValue> {
         let dict = dictionary_value_create()?;
-        write_native_functions(&dict, &self.functions)?;
-        write_injected_scripts(&dict, &self.scripts)?;
+        write_string_list(
+            &dict,
+            FUNCTIONS_KEY,
+            self.functions.iter().map(|f| f.name()),
+        )?;
+        write_string_list(
+            &dict,
+            SCRIPTS_KEY,
+            self.scripts.iter().map(|s| s.file_name()),
+        )?;
         dict.set_bool(
             Some(&CefString::from(SHARED_TEXTURES_ENABLED_KEY)),
             i32::from(self.shared_textures_enabled),
@@ -302,14 +313,6 @@ impl ExtraInfo {
     }
 }
 
-fn read_native_functions(dict: &DictionaryValue) -> Vec<NativeFunction> {
-    read_typed_list(dict, FUNCTIONS_KEY, NativeFunction::from_name)
-}
-
-fn read_injected_scripts(dict: &DictionaryValue) -> Vec<InjectedScript> {
-    read_typed_list(dict, SCRIPTS_KEY, InjectedScript::from_name)
-}
-
 fn read_typed_list<T>(
     dict: &DictionaryValue,
     key: &str,
@@ -335,19 +338,6 @@ fn read_string(dict: &DictionaryValue, key: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn read_bool(dict: &DictionaryValue, key: &str) -> bool {
-    let key = CefString::from(key);
-    dict.has_key(Some(&key)) == 1 && dict.bool(Some(&key)) == 1
-}
-
-fn write_native_functions(dict: &DictionaryValue, functions: &[NativeFunction]) -> Option<()> {
-    write_string_list(dict, FUNCTIONS_KEY, functions.iter().map(|f| f.name()))
-}
-
-fn write_injected_scripts(dict: &DictionaryValue, scripts: &[InjectedScript]) -> Option<()> {
-    write_string_list(dict, SCRIPTS_KEY, scripts.iter().map(|s| s.file_name()))
 }
 
 fn write_string_list<'a>(
