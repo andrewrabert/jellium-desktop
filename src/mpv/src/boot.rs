@@ -94,7 +94,7 @@ unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
 fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error::Result<()> {
     match handle.set_option_string(name, value) {
         Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND.0 => {
+        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
             tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
             Ok(())
         }
@@ -109,7 +109,7 @@ fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error:
 fn set_option_flag_or_skip(handle: &Handle, name: &str, value: bool) -> crate::error::Result<()> {
     match handle.set_option_flag(name, value) {
         Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND.0 => {
+        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
             tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
             Ok(())
         }

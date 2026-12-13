@@ -25,7 +25,7 @@ pub enum EndFileReason {
 }
 
 impl EndFileReason {
-    fn from_raw(reason: sys::mpv_end_file_reason, error: i32) -> Self {
+    fn from_raw(reason: sys::mpv_end_file_reason::Type, error: i32) -> Self {
         match reason {
             sys::mpv_end_file_reason::MPV_END_FILE_REASON_EOF => Self::Eof,
             sys::mpv_end_file_reason::MPV_END_FILE_REASON_STOP => Self::Stop,
@@ -34,9 +34,9 @@ impl EndFileReason {
                 Self::Error(crate::error::Error::new(error))
             }
             sys::mpv_end_file_reason::MPV_END_FILE_REASON_REDIRECT => Self::Redirect,
-            // The bindgen newtype wraps c_int on MSVC but c_uint on unix
+            // The bindgen enum type is c_int on MSVC but c_uint on unix
             // targets; both widen losslessly to i64.
-            other => Self::Unknown(i64::from(other.0)),
+            other => Self::Unknown(i64::from(other)),
         }
     }
 }
@@ -145,7 +145,7 @@ impl Event {
     /// `ev` must reference a valid `mpv_event` returned by `mpv_wait_event`.
     /// All borrowed pointers are copied; the caller may invoke
     /// `mpv_wait_event` again immediately after this returns.
-    #[allow(clippy::unnecessary_cast)] // mpv_event_id.0 is i32 on windows, u32 on linux
+    #[allow(clippy::unnecessary_cast)] // mpv_event_id::Type is i32 on windows, u32 on linux
     #[must_use]
     pub unsafe fn from_raw(ev: *const sys::mpv_event) -> Self {
         if ev.is_null() {
@@ -226,7 +226,7 @@ impl Event {
                     name: cstr_to_string(h.name),
                 }
             },
-            other => Self::Other(other.0 as u32),
+            other => Self::Other(other as u32),
         }
     }
 }
