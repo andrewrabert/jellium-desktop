@@ -6,16 +6,20 @@
 use std::sync::Arc;
 
 use iced_core::renderer::Renderer as _;
-use iced_core::{Color, Size};
+use iced_core::{Color, Element, Size};
+use iced_runtime::user_interface::{Cache, UserInterface};
 use iced_wgpu::graphics::{Antialiasing, Shell, Viewport};
 use iced_wgpu::{Engine, Renderer};
 use jfn_gpu_paint::{FrameSize, Presented, SurfaceLost, Surfaces, Swapchain, WindowTarget};
 use jfn_platform_abi::WindowExtent;
 
+use crate::shell::theme::Theme;
+
 pub struct Painter {
     swapchain: Swapchain,
     renderer: Renderer,
     viewport: Viewport,
+    cache: Cache,
 }
 
 struct Waker(Arc<dyn Fn() + Send + Sync>);
@@ -65,7 +69,25 @@ impl Painter {
             swapchain,
             renderer,
             viewport: viewport(extent),
+            cache: Cache::new(),
         })
+    }
+
+    pub fn build<'a, Message: 'a>(
+        &mut self,
+        view: Element<'a, Message, Theme, Renderer>,
+        bounds: Size,
+    ) -> UserInterface<'a, Message, Theme, Renderer> {
+        UserInterface::build(
+            view,
+            bounds,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        )
+    }
+
+    pub fn retain<Message>(&mut self, ui: UserInterface<'_, Message, Theme, Renderer>) {
+        self.cache = ui.into_cache();
     }
 
     pub fn resize(&mut self, extent: WindowExtent) {
