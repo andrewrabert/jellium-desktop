@@ -6,7 +6,7 @@ use jfn_platform_abi::{
     MenuDelivery, MenuItem, MenuKind, MenuOpenError, MenuRequest, MenuSelection, WindowPoint,
 };
 
-use crate::shell::actor::{Target, Work};
+use crate::shell::actor::{Input, Target};
 use crate::shell::fields::Snapshot;
 use crate::shell::lang::Strings;
 
@@ -86,7 +86,7 @@ impl Item {
 }
 
 /// Raises the edit menu for `field` at `anchor`, in window coordinates. A
-/// selection posts [`crate::shell::actor::Work::EditAt`] naming `field`; a dismissal
+/// selection posts [`crate::shell::actor::Input::EditAt`] naming `field`; a dismissal
 /// posts nothing. No accelerator text is drawn.
 ///
 /// # Errors
@@ -124,7 +124,7 @@ pub fn open_edit(
             let Some(item) = Item::ALL.into_iter().find(|item| item.id() == selected) else {
                 return;
             };
-            crate::shell::post(Work::EditAt {
+            crate::shell::post(Input::EditAt {
                 field: Target::Named(id),
                 command: item.command(),
             });

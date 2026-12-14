@@ -1032,7 +1032,9 @@ async fn start_web_overlay(
             &cef.runtime,
             jfn_cef::WebOverlayConfig {
                 on_event: std::sync::Arc::new(|event| {
-                    crate::shell::post(crate::shell::actor::Work::WebEvent(event));
+                    if let Some(channel) = crate::shell::channel() {
+                        drop(channel.web_event_tx.send(event));
+                    }
                 }),
                 frame_rate: rate,
                 shared_textures: cef.shared_textures,
@@ -1040,7 +1042,9 @@ async fn start_web_overlay(
             },
         )
         .inspect(|overlay| {
-            crate::shell::post(crate::shell::actor::Work::WebAttached(overlay.clone()));
+            if let Some(channel) = crate::shell::channel() {
+                drop(channel.web_overlay_tx.send(overlay.clone()));
+            }
         })
     }));
     // A manager that is not activated has its task awaited to its end before

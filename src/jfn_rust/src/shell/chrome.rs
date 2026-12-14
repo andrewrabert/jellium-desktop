@@ -1,25 +1,24 @@
 //! The titlebar view and the state the rest of the process pushes into it.
 
-use parking_lot::Mutex;
+use std::sync::LazyLock;
+
+use tokio::sync::watch;
 
 use crate::shell::state::ChromeInputs;
 
-static INPUTS: Mutex<ChromeInputs> = Mutex::new(ChromeInputs {
-    video_active: false,
-    osd_visible: false,
+static INPUTS: LazyLock<watch::Sender<ChromeInputs>> = LazyLock::new(|| {
+    watch::Sender::new(ChromeInputs {
+        video_active: false,
+        osd_visible: false,
+    })
 });
 
-type Listener = Box<dyn Fn(ChromeInputs) + Send + Sync>;
-
-static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
-
 pub fn inputs() -> ChromeInputs {
-    *INPUTS.lock()
+    *INPUTS.borrow()
 }
 
-/// Registered once by `shell_start`; fired on every change.
-pub fn set_listener(f: Listener) {
-    *LISTENER.lock() = Some(f);
+pub fn subscribe() -> watch::Receiver<ChromeInputs> {
+    INPUTS.subscribe()
 }
 
 /// jellyfin-web's video OSD visibility, pushed from `jfn_playback::chrome`.
@@ -33,17 +32,11 @@ pub fn set_video_active(active: bool) {
 }
 
 fn update(f: impl FnOnce(&mut ChromeInputs)) {
-    let changed = {
-        let mut inputs = INPUTS.lock();
+    INPUTS.send_if_modified(|inputs| {
         let before = *inputs;
-        f(&mut inputs);
-        (*inputs != before).then_some(*inputs)
-    };
-    if let Some(now) = changed
-        && let Some(l) = LISTENER.lock().as_ref()
-    {
-        l(now);
-    }
+        f(inputs);
+        *inputs != before
+    });
 }
 
 use iced_core::{Alignment, Element, Length, Point, Rectangle, Size, mouse};

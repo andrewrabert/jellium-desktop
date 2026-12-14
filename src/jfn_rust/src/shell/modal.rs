@@ -199,9 +199,9 @@ impl Stack {
 
     /// The top view's backdrop; transparent when the stack is empty, so
     /// jellyfin-web shows through everywhere no widget draws.
-    pub fn backdrop(&self, chrome: Color, screen: &Screen) -> Color {
+    pub fn backdrop(&self, screen: &Screen) -> Color {
         match self.top() {
-            Some(View::Connect(connect)) => connect.backdrop(chrome, screen),
+            Some(View::Connect(connect)) => connect.backdrop(screen),
             Some(View::SettingsOverlay(overlay)) => overlay.backdrop(),
             None => Color::TRANSPARENT,
         }

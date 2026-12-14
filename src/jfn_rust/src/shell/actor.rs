@@ -2,7 +2,7 @@
 //!
 //! Its thread is the sole writer of the swapchain and of the `CAMetalLayer` /
 //! `IDCompositionVisual` / `wl_surface` behind it. Everything else in the
-//! process talks to the overlay by posting [`Work`].
+//! process talks to the overlay by posting [`Input`].
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -28,27 +28,15 @@ use crate::shell::modal::{Identity, Stack, Transition};
 use crate::shell::paint::Painter;
 use crate::shell::state::{self, ChromeInputs};
 use crate::shell::theme::Theme;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 
 /// How long the actor waits for a surface target before giving up: the
 /// backend creates the window on its own thread, moments after `alloc_surface`.
 const TARGET_WAIT: Duration = Duration::from_secs(5);
 
-pub enum Work {
+pub enum Input {
     Event(Event),
-    Window {
-        extent: WindowExtent,
-        web_top: std::ffi::c_int,
-        basis: WindowBasis,
-    },
-    Redraw,
-    OpenAbout,
-    OpenClientSettings,
-    Chrome(ChromeInputs),
-    /// The buffered theme colour changed; the titlebar and backdrop repaint.
-    ChromeBackground(iced_core::Color),
     /// A selection read's text; `None` for a read that fetched nothing.
     SelectionText {
         reader: Reader,
@@ -66,10 +54,6 @@ pub enum Work {
         field: Target,
         command: jfn_input::EditCommand,
     },
-    /// CEF is initialized; pending connection operations can now be submitted.
-    WebAttached(jfn_cef::WebOverlay),
-    WebEvent(jfn_cef::WebEvent),
-    Shutdown,
 }
 
 /// Which field an edit acts on.
@@ -145,8 +129,17 @@ impl Deadline {
 /// The actor's channel, built before its thread exists. Work posted into it
 /// waits in the queue the thread takes at spawn rather than being dropped.
 pub struct Channel {
-    tx: UnboundedSender<Work>,
-    rx: parking_lot::Mutex<Option<UnboundedReceiver<Work>>>,
+    pub(crate) input_tx: UnboundedSender<Input>,
+    input_rx: parking_lot::Mutex<Option<UnboundedReceiver<Input>>>,
+    pub(crate) transition_tx: UnboundedSender<Transition>,
+    transition_rx: parking_lot::Mutex<Option<UnboundedReceiver<Transition>>>,
+    pub(crate) web_overlay_tx: UnboundedSender<jfn_cef::WebOverlay>,
+    web_overlay_rx: parking_lot::Mutex<Option<UnboundedReceiver<jfn_cef::WebOverlay>>>,
+    pub(crate) web_event_tx: UnboundedSender<jfn_cef::WebEvent>,
+    web_event_rx: parking_lot::Mutex<Option<UnboundedReceiver<jfn_cef::WebEvent>>>,
+    pub(crate) window_tx: watch::Sender<Option<jfn_platform_abi::WindowState>>,
+    pub(crate) chrome_background_tx: watch::Sender<Option<iced_core::Color>>,
+    pub(crate) frame_requested: Arc<Notify>,
 }
 
 impl Default for Channel {
@@ -158,28 +151,28 @@ impl Default for Channel {
 impl Channel {
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = unbounded_channel();
+        let (input_tx, input_rx) = unbounded_channel();
+        let (transition_tx, transition_rx) = unbounded_channel();
+        let (web_overlay_tx, web_overlay_rx) = unbounded_channel();
+        let (web_event_tx, web_event_rx) = unbounded_channel();
         Self {
-            tx,
-            rx: parking_lot::Mutex::new(Some(rx)),
+            input_tx,
+            input_rx: parking_lot::Mutex::new(Some(input_rx)),
+            transition_tx,
+            transition_rx: parking_lot::Mutex::new(Some(transition_rx)),
+            web_overlay_tx,
+            web_overlay_rx: parking_lot::Mutex::new(Some(web_overlay_rx)),
+            web_event_tx,
+            web_event_rx: parking_lot::Mutex::new(Some(web_event_rx)),
+            window_tx: watch::Sender::new(None),
+            chrome_background_tx: watch::Sender::new(None),
+            frame_requested: Arc::new(Notify::new()),
         }
-    }
-
-    pub fn post(&self, work: Work) {
-        drop(self.tx.send(work));
-    }
-
-    fn sender(&self) -> UnboundedSender<Work> {
-        self.tx.clone()
-    }
-
-    fn take_receiver(&self) -> Option<UnboundedReceiver<Work>> {
-        self.rx.lock().take()
     }
 }
 
 pub struct Actor {
-    tx: UnboundedSender<Work>,
+    shutdown_tx: oneshot::Sender<()>,
     thread: JoinHandle<()>,
     /// Closes when the render thread's closure has ended, by return or unwind.
     exited: oneshot::Receiver<()>,
@@ -190,7 +183,7 @@ impl Actor {
     /// the `CAMetalLayer` / `IDCompositionVisual` / `wl_surface` behind it.
     ///
     /// One pass, in order:
-    ///   1. drain every queued [`Work`], blocking only when the queue is empty
+    ///   1. drain every queued [`Input`], blocking only when the queue is empty
     ///      and no deadline is due;
     ///   2. build the `UserInterface` from the model;
     ///   3. `update` it with the drained events followed by a
@@ -213,22 +206,18 @@ impl Actor {
     ///
     /// # Errors
     ///
-    /// Returns a [`crate::shell::StartError`] when the channel's receiver was
-    /// already taken, or the runtime or the thread cannot be created.
+    /// Returns a [`crate::shell::StartError`] when the runtime or the thread
+    /// cannot be created.
     pub fn spawn(
         surface: SurfaceHandle,
-        channel: &Channel,
+        channel: &'static Channel,
         gpu: Arc<jfn_gpu_paint::Surfaces>,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
         platform: jfn_platform_abi::PlatformLease,
         on_ready: oneshot::Sender<Result<(), LoopStartError>>,
     ) -> Result<Self, crate::shell::StartError> {
-        let mut rx = channel
-            .take_receiver()
-            .ok_or(crate::shell::StartError::ReceiverUnavailable)?;
-        let tx = channel.sender();
-        let wake_tx = channel.sender();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
@@ -241,19 +230,25 @@ impl Actor {
                 let _platform = platform;
                 let runtime = runtime;
                 runtime.block_on(run(
-                    surface, &gpu, &mut rx, &wake_tx, metadata, actions, on_ready,
+                    surface,
+                    &gpu,
+                    channel,
+                    shutdown_rx,
+                    metadata,
+                    actions,
+                    on_ready,
                 ));
             })?;
-        Ok(Self { tx, thread, exited })
-    }
-
-    pub fn post(&self, work: Work) {
-        drop(self.tx.send(work));
+        Ok(Self {
+            shutdown_tx,
+            thread,
+            exited,
+        })
     }
 
     /// Requests shutdown and confirms termination, including TLS destructors.
     pub async fn join(self) -> JoinOutcome {
-        drop(self.tx.send(Work::Shutdown));
+        let _delivery = self.shutdown_tx.send(());
         join_bounded(self.thread, self.exited, SHUTDOWN_TIMEOUT).await
     }
 }
@@ -323,13 +318,9 @@ fn focus_after_rebuild(
     previous_tab: Option<crate::shell::settings_overlay::Tab>,
     tab: Option<crate::shell::settings_overlay::Tab>,
     initial: Option<Id>,
-    prior: Option<Id>,
-    cache_lost: bool,
 ) -> Option<Id> {
     if previous_identity != identity || previous_tab != tab {
         initial
-    } else if cache_lost {
-        prior
     } else {
         None
     }
@@ -389,8 +380,7 @@ impl Model {
     /// The open modal's backdrop; fully transparent when none is open, so
     /// jellyfin-web shows through everywhere no widget draws.
     fn backdrop(&self) -> iced_core::Color {
-        self.stack
-            .backdrop(self.theme.chrome_background, &self.screen)
+        self.stack.backdrop(&self.screen)
     }
 
     /// When the model next needs a frame on its own.
@@ -425,22 +415,12 @@ fn settings_overlay_dismiss_last(messages: Vec<Message>) -> Vec<Message> {
 
 type Ui<'a> = UserInterface<'a, Message, Theme, iced_wgpu::Renderer>;
 
-/// Whether the loop goes on after a piece of work.
-#[derive(PartialEq, Eq)]
-enum Flow {
-    Continue,
-    Stop,
-}
-
 /// Focus bookkeeping that outlives a rebuilt widget tree. A changed modal gets
-/// its own initial target; a discarded widget cache restores the exact prior
-/// target instead of resetting Settings focus.
+/// its own initial target.
 #[derive(Default)]
 struct FocusMemory {
     modal_identity: Option<Identity>,
     modal_tab: Option<crate::shell::settings_overlay::Tab>,
-    prior: Option<Id>,
-    cache_lost: bool,
     pending_move: Option<Direction>,
     settings_chain: Option<Box<dyn iced_core::widget::Operation>>,
 }
@@ -456,12 +436,9 @@ impl FocusMemory {
     /// it was decided for.
     fn plan(&mut self, model: &mut Model) -> FocusPlan {
         let identity = model.stack.identity();
-        let cache_was_lost = self.cache_lost;
         let restoration = model.stack.settings_overlay_mut().and_then(|overlay| {
             if overlay.active() == crate::shell::settings_overlay::Tab::Settings {
-                overlay
-                    .take_restoration()
-                    .or_else(|| cache_was_lost.then(|| overlay.restoration()))
+                overlay.take_restoration()
             } else {
                 None
             }
@@ -473,12 +450,9 @@ impl FocusMemory {
             self.modal_tab,
             tab,
             model.stack.initial_focus(&model.screen),
-            self.prior.clone(),
-            self.cache_lost,
         );
         self.modal_identity = identity;
         self.modal_tab = tab;
-        self.cache_lost = false;
         FocusPlan {
             target,
             restoration,
@@ -545,10 +519,17 @@ struct Updated {
 struct Loop {
     actions: crate::shell::ApplicationActions,
     surface: SurfaceHandle,
-    wake_tx: UnboundedSender<Work>,
+    input_tx: UnboundedSender<Input>,
+    input_rx: UnboundedReceiver<Input>,
+    transition_rx: UnboundedReceiver<Transition>,
+    web_overlay_rx: UnboundedReceiver<jfn_cef::WebOverlay>,
+    web_event_rx: UnboundedReceiver<jfn_cef::WebEvent>,
+    window_rx: watch::Receiver<Option<jfn_platform_abi::WindowState>>,
+    chrome_rx: watch::Receiver<ChromeInputs>,
+    chrome_background_rx: watch::Receiver<Option<iced_core::Color>>,
+    frame_requested: Arc<Notify>,
     painter: Painter,
     model: Model,
-    cache: user_interface::Cache,
     events: Vec<Event>,
     cursor: Cursor,
     waker: shell::Waker,
@@ -559,7 +540,6 @@ struct Loop {
     /// Set by a pass that left the model unsettled: the next one starts
     /// without waiting and draws nothing until it does settle.
     immediate: bool,
-    batch: Vec<Work>,
     /// Edits waiting for a widget tree to apply them to, and the requests
     /// that need one to resolve against.
     queued: Vec<Apply>,
@@ -576,14 +556,13 @@ struct Loop {
 async fn run(
     surface: SurfaceHandle,
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
-    rx: &mut UnboundedReceiver<Work>,
-    wake_tx: &UnboundedSender<Work>,
+    channel: &'static Channel,
+    mut shutdown_rx: oneshot::Receiver<()>,
     metadata: crate::shell::metadata::ApplicationMetadata,
     actions: crate::shell::ApplicationActions,
     on_ready: oneshot::Sender<Result<(), LoopStartError>>,
 ) {
-    let mut pending = Vec::new();
-    let target = match wait_for_target(surface, rx, wake_tx, &mut pending).await {
+    let target = match wait_for_target(surface, &channel.frame_requested, &mut shutdown_rx).await {
         Ok(target) => target,
         Err(error) => {
             crate::shell::publish_no_overlay();
@@ -591,7 +570,7 @@ async fn run(
             return;
         }
     };
-    let mut state = match Loop::start(surface, gpu, wake_tx, target, metadata, actions).await {
+    let mut state = match Loop::start(surface, gpu, channel, target, metadata, actions).await {
         Ok(state) => state,
         Err(error) => {
             drop(on_ready.send(Err(error)));
@@ -600,9 +579,8 @@ async fn run(
         }
     };
     drop(on_ready.send(Ok(())));
-    state.batch = pending;
     state.immediate = true;
-    state.run(rx).await;
+    state.run(shutdown_rx).await;
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -611,8 +589,6 @@ pub enum TargetWaitError {
     NoPlatform,
     #[error("startup canceled by shutdown")]
     Shutdown,
-    #[error("work channel disconnected")]
-    Disconnected,
     #[error("no window target for the overlay surface before the deadline")]
     Timeout,
 }
@@ -623,6 +599,8 @@ pub enum LoopStartError {
     NoTarget(#[source] TargetWaitError),
     #[error("platform unavailable")]
     NoPlatform,
+    #[error("shell receiver has already been claimed")]
+    ReceiverUnavailable,
     #[error("window extent: {0}")]
     Extent(#[from] ExtentError),
     #[error("window state: {0}")]
@@ -636,16 +614,39 @@ impl Loop {
     async fn start(
         surface: SurfaceHandle,
         gpu: &Arc<jfn_gpu_paint::Surfaces>,
-        wake_tx: &UnboundedSender<Work>,
+        channel: &'static Channel,
         target: jfn_gpu_paint::WindowTarget,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
     ) -> Result<Self, LoopStartError> {
+        let input_rx = channel
+            .input_rx
+            .lock()
+            .take()
+            .ok_or(LoopStartError::ReceiverUnavailable)?;
+        let transition_rx = channel
+            .transition_rx
+            .lock()
+            .take()
+            .ok_or(LoopStartError::ReceiverUnavailable)?;
+        let web_overlay_rx = channel
+            .web_overlay_rx
+            .lock()
+            .take()
+            .ok_or(LoopStartError::ReceiverUnavailable)?;
+        let web_event_rx = channel
+            .web_event_rx
+            .lock()
+            .take()
+            .ok_or(LoopStartError::ReceiverUnavailable)?;
+        let window_rx = channel.window_tx.subscribe();
+        let chrome_rx = crate::shell::chrome::subscribe();
+        let chrome_background_rx = channel.chrome_background_tx.subscribe();
         let (extent, web_top, basis) = initial_window()?;
         let wake = {
-            let tx = wake_tx.clone();
+            let frame_requested = Arc::clone(&channel.frame_requested);
             Arc::new(move || {
-                drop(tx.send(Work::Redraw));
+                frame_requested.notify_one();
             }) as Arc<dyn Fn() + Send + Sync>
         };
         let painter = Painter::new(gpu, target, extent, Arc::clone(&wake))
@@ -673,22 +674,25 @@ impl Loop {
         Ok(Self {
             actions,
             surface,
-            wake_tx: wake_tx.clone(),
+            input_tx: channel.input_tx.clone(),
+            input_rx,
+            transition_rx,
+            web_overlay_rx,
+            web_event_rx,
+            window_rx,
+            chrome_rx,
+            chrome_background_rx,
+            frame_requested: Arc::clone(&channel.frame_requested),
             painter,
             model,
-            cache: user_interface::Cache::new(),
             events: Vec::new(),
             cursor: Cursor::Unavailable,
             waker,
-            redraw: Redraw(wake_tx.clone()),
+            redraw: Redraw(Arc::clone(&channel.frame_requested)),
             current: extent,
-            focus: FocusMemory {
-                cache_lost: true,
-                ..FocusMemory::default()
-            },
+            focus: FocusMemory::default(),
             pending: Deadline::none(),
             immediate: false,
-            batch: Vec::new(),
             queued: Vec::new(),
             deferred: Vec::new(),
             last_primary: None,
@@ -696,77 +700,83 @@ impl Loop {
         })
     }
 
-    async fn run(mut self, rx: &mut UnboundedReceiver<Work>) {
+    async fn run(mut self, mut shutdown_rx: oneshot::Receiver<()>) {
         loop {
-            if !self.immediate && self.wait(rx).await == Flow::Stop {
-                break;
+            let mut deadline = if self.immediate {
+                Deadline::at(Instant::now())
+            } else {
+                self.pending.merge(self.model.deadline())
+            };
+            loop {
+                let wait = deadline.wait_for(Instant::now());
+                let due = async move {
+                    match wait {
+                        Some(Duration::ZERO) => {}
+                        Some(timeout) => tokio::time::sleep(timeout).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => return,
+                    Some(input) = self.input_rx.recv() => self.absorb(input),
+                    Some(transition) = self.transition_rx.recv() => {
+                        self.model.transition(transition);
+                    }
+                    Some(overlay) = self.web_overlay_rx.recv() => {
+                        self.model.connection.attach(overlay);
+                    }
+                    Some(event) = self.web_event_rx.recv() => {
+                        let connection = &mut self.model.connection;
+                        match event {
+                            jfn_cef::WebEvent::ProbeFinished { cycle, base } => match base {
+                                Some(base) => connection.probe_resolved(cycle, base),
+                                None => connection.probe_failed(cycle),
+                            },
+                            jfn_cef::WebEvent::NavigationFailed(navigation) => {
+                                connection.navigation_failed(navigation);
+                            }
+                            jfn_cef::WebEvent::FramePresented(presented) => {
+                                connection.frame_presented(presented);
+                            }
+                        }
+                        connection.flush_requests();
+                    }
+                    Ok(()) = self.window_rx.changed() => {
+                        let window = *self.window_rx.borrow_and_update();
+                        if let Some(window) = window {
+                            self.model.web_top = window.web_top;
+                            self.model.basis = window.basis;
+                            if window.extent != self.current {
+                                self.painter.resize(window.extent);
+                                self.current = window.extent;
+                            }
+                        }
+                    }
+                    Ok(()) = self.chrome_rx.changed() => {
+                        self.model.inputs = *self.chrome_rx.borrow_and_update();
+                    }
+                    Ok(()) = self.chrome_background_rx.changed() => {
+                        let color = *self.chrome_background_rx.borrow_and_update();
+                        if let Some(color) = color {
+                            self.model.theme.chrome_background = color;
+                        }
+                    }
+                    () = self.frame_requested.notified() => {}
+                    () = due => break,
+                }
+                deadline = Deadline::at(Instant::now());
             }
             self.pending = Deadline::none();
             self.immediate = false;
-            if self.drain(rx) == Flow::Stop {
-                break;
-            }
-            if self.absorb_batch() == Flow::Stop {
-                break;
-            }
             self.pass().await;
         }
     }
 
-    /// Waits until work arrives or the nearest deadline is due. A deadline
-    /// already in the past yields one immediate pass rather than a
-    /// zero-length wait the loop would spin on.
-    async fn wait(&mut self, rx: &mut UnboundedReceiver<Work>) -> Flow {
-        let deadline = self.pending.merge(self.model.deadline());
-        let now = Instant::now();
-        if deadline.elapsed(now) {
-            return Flow::Continue;
-        }
-        let blocked = match deadline.wait_for(now) {
-            Some(timeout) => match tokio::time::timeout(timeout, rx.recv()).await {
-                Ok(Some(work)) => Some(work),
-                Err(_elapsed) => None,
-                Ok(None) => return Flow::Stop,
-            },
-            None => match rx.recv().await {
-                Some(work) => Some(work),
-                None => return Flow::Stop,
-            },
-        };
-        self.batch.extend(blocked);
-        Flow::Continue
-    }
-
-    /// Takes the whole queue, so a pointer stream faster than the refresh
-    /// rate collapses into one pass instead of backing up.
-    fn drain(&mut self, rx: &mut UnboundedReceiver<Work>) -> Flow {
-        loop {
-            match rx.try_recv() {
-                Ok(work) => self.batch.push(work),
-                Err(TryRecvError::Empty) => return Flow::Continue,
-                Err(TryRecvError::Disconnected) => return Flow::Stop,
-            }
-        }
-    }
-
-    fn absorb_batch(&mut self) -> Flow {
-        let batch = std::mem::take(&mut self.batch);
-        let before = self.current;
-        for work in batch {
-            if self.absorb(work) == Flow::Stop {
-                return Flow::Stop;
-            }
-        }
-        if self.current != before {
-            self.painter.resize(self.current);
-        }
-        Flow::Continue
-    }
-
-    /// Folds one piece of work into the state the next pass builds from.
-    fn absorb(&mut self, work: Work) -> Flow {
-        match work {
-            Work::Event(event) => {
+    /// Folds one input into the state the next pass builds from.
+    fn absorb(&mut self, input: Input) {
+        match input {
+            Input::Event(event) => {
                 if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
                     self.cursor = Cursor::Available(position);
                 }
@@ -775,28 +785,7 @@ impl Loop {
                 }
                 self.events.push(event);
             }
-            Work::Window {
-                extent,
-                web_top,
-                basis,
-            } => {
-                self.model.web_top = web_top;
-                self.model.basis = basis;
-                self.current = extent;
-                self.discard_cache();
-            }
-            Work::Redraw => {}
-            Work::OpenAbout => {
-                self.model.transition(Transition::OpenAbout);
-                self.discard_cache();
-            }
-            Work::OpenClientSettings => {
-                self.model.transition(Transition::OpenClientSettings);
-                self.discard_cache();
-            }
-            Work::Chrome(inputs) => self.model.inputs = inputs,
-            Work::ChromeBackground(color) => self.model.theme.chrome_background = color,
-            Work::SelectionText { reader, text } => match (reader, text) {
+            Input::SelectionText { reader, text } => match (reader, text) {
                 (Reader::Iced, Some(text)) => {
                     self.events
                         .push(Event::Clipboard(clipboard::Event::Read(Ok(Arc::new(
@@ -808,37 +797,13 @@ impl Loop {
                 }
                 (_, None) => {}
             },
-            Work::ContextMenu(p) => self.deferred.push(Deferred::ContextMenu(p)),
-            Work::EditMenuAtCaret => self.deferred.push(Deferred::EditMenuAtCaret),
-            Work::PrimaryPaste(p) => self.deferred.push(Deferred::PrimaryPaste(p)),
-            Work::EditAt { field, command } => {
+            Input::ContextMenu(p) => self.deferred.push(Deferred::ContextMenu(p)),
+            Input::EditMenuAtCaret => self.deferred.push(Deferred::EditMenuAtCaret),
+            Input::PrimaryPaste(p) => self.deferred.push(Deferred::PrimaryPaste(p)),
+            Input::EditAt { field, command } => {
                 self.deferred.push(Deferred::Edit(field, command));
             }
-            Work::WebAttached(overlay) => self.model.connection.attach(overlay),
-            Work::WebEvent(event) => {
-                let connection = &mut self.model.connection;
-                match event {
-                    jfn_cef::WebEvent::ProbeFinished { cycle, base } => match base {
-                        Some(base) => connection.probe_resolved(cycle, base),
-                        None => connection.probe_failed(cycle),
-                    },
-                    jfn_cef::WebEvent::NavigationFailed(navigation) => {
-                        connection.navigation_failed(navigation);
-                    }
-                    jfn_cef::WebEvent::FramePresented(presented) => {
-                        connection.frame_presented(presented);
-                    }
-                }
-                connection.flush_requests();
-            }
-            Work::Shutdown => return Flow::Stop,
         }
-        Flow::Continue
-    }
-
-    fn discard_cache(&mut self) {
-        self.cache = user_interface::Cache::new();
-        self.focus.cache_lost = true;
     }
 
     /// One pass: rebuild the tree, update it with the drained events, and
@@ -861,14 +826,12 @@ impl Loop {
         let this = &mut *self;
         let model = &this.model;
         let painter = &mut this.painter;
-        let mut ui = UserInterface::build(
+        let mut ui = painter.build(
             model.view(),
             Size::new(
                 this.current.logical().w as f32,
                 this.current.logical().h as f32,
             ),
-            std::mem::replace(&mut this.cache, user_interface::Cache::new()),
-            painter.renderer(),
         );
         if this.focus.apply(&mut ui, painter.renderer(), plan) {
             this.immediate = true;
@@ -879,7 +842,7 @@ impl Loop {
             model,
             &mut this.deferred,
             &mut this.queued,
-            &this.wake_tx,
+            &this.input_tx,
             this.actions,
         );
         let retained_settings = retained_settings(&mut ui, painter, model);
@@ -890,10 +853,10 @@ impl Loop {
             &mut this.events,
             this.cursor,
             &this.waker,
-            &this.wake_tx,
+            &this.input_tx,
         );
         this.pending = this.pending.merge(updated.redraw);
-        this.focus.prior = publish_settled(&mut ui, painter.renderer(), &mut this.last_primary);
+        publish_settled(&mut ui, painter.renderer(), &mut this.last_primary);
         crate::shell::router_sink::set_interaction(updated.interaction);
 
         // Asked while the widget tree still borrows the model, because applying
@@ -928,7 +891,7 @@ impl Loop {
                 this.pending = this.pending.merge(Deadline::at(retry_at));
             }
         }
-        this.cache = ui.into_cache();
+        painter.retain(ui);
         if let Some((focus, offset)) = retained_settings
             && let Some(overlay) = this.model.stack.settings_overlay_mut()
         {
@@ -961,7 +924,7 @@ fn resolve_deferred(
     model: &Model,
     deferred: &mut Vec<Deferred>,
     queued: &mut Vec<Apply>,
-    wake_tx: &UnboundedSender<Work>,
+    input_tx: &UnboundedSender<Input>,
     actions: crate::shell::ApplicationActions,
 ) {
     let fields = Fields::collect(ui, painter.renderer());
@@ -988,11 +951,11 @@ fn resolve_deferred(
             }
             Deferred::PrimaryPaste(p) => {
                 if let Some(field) = fields.at(point(p)) {
-                    read_primary(wake_tx.clone(), Reader::Field(field.id.clone()));
+                    read_primary(input_tx.clone(), Reader::Field(field.id.clone()));
                 }
             }
             Deferred::Edit(target, command) => {
-                queue_edit(&fields, &target, command, queued, wake_tx);
+                queue_edit(&fields, &target, command, queued, input_tx);
             }
         }
     }
@@ -1046,7 +1009,7 @@ fn update_ui(
     events: &mut Vec<Event>,
     cursor: Cursor,
     waker: &shell::Waker,
-    wake_tx: &UnboundedSender<Work>,
+    input_tx: &UnboundedSender<Input>,
 ) -> Updated {
     events.push(Event::Window(
         window::Event::RedrawRequested(Instant::now()),
@@ -1093,7 +1056,7 @@ fn update_ui(
             lease.platform().clipboard_write_text(text);
         }
         if clipboard.reads.contains(&clipboard::Kind::Text) {
-            read_clipboard(wake_tx.clone(), Reader::Iced);
+            read_clipboard(input_tx.clone(), Reader::Iced);
         }
     }
     Updated {
@@ -1118,12 +1081,12 @@ enum Painted {
     Requested,
 }
 
-/// The shell overlay's frame source: `request_frame` queues a `Work::Redraw`.
-struct Redraw(UnboundedSender<Work>);
+/// The shell overlay's frame source: `request_frame` wakes the render loop.
+struct Redraw(Arc<Notify>);
 
 impl FrameSource for Redraw {
     fn request_frame(&self) {
-        drop(self.0.send(Work::Redraw));
+        self.0.notify_one();
     }
 }
 
@@ -1212,7 +1175,7 @@ fn queue_edit(
     target: &Target,
     command: jfn_input::EditCommand,
     queued: &mut Vec<Apply>,
-    tx: &UnboundedSender<Work>,
+    tx: &UnboundedSender<Input>,
 ) {
     use jfn_input::EditCommand as E;
     let field = match target {
@@ -1238,15 +1201,15 @@ fn queue_edit(
 }
 
 /// Requests the OS clipboard's text; the reply arrives as
-/// [`Work::SelectionText`].
-fn read_clipboard(tx: UnboundedSender<Work>, reader: Reader) {
+/// [`Input::SelectionText`].
+fn read_clipboard(tx: UnboundedSender<Input>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
     lease
         .platform()
         .clipboard_read_text_async(Box::new(move |text| {
-            drop(tx.send(Work::SelectionText {
+            drop(tx.send(Input::SelectionText {
                 reader,
                 text: text.map(str::to_owned),
             }));
@@ -1255,17 +1218,17 @@ fn read_clipboard(tx: UnboundedSender<Work>, reader: Reader) {
 
 /// Requests the primary selection's text, replying `None` on a backend that
 /// serves none.
-fn read_primary(tx: UnboundedSender<Work>, reader: Reader) {
+fn read_primary(tx: UnboundedSender<Input>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
     let plat = lease.platform();
     let Some(primary) = plat.primary_selection() else {
-        drop(tx.send(Work::SelectionText { reader, text: None }));
+        drop(tx.send(Input::SelectionText { reader, text: None }));
         return;
     };
     primary.read_text_async(Box::new(move |text| {
-        drop(tx.send(Work::SelectionText {
+        drop(tx.send(Input::SelectionText {
             reader,
             text: text.map(str::to_owned),
         }));
@@ -1276,19 +1239,15 @@ fn read_primary(tx: UnboundedSender<Work>, reader: Reader) {
 /// selection changed and is not empty; a selection replaced by an identical
 /// one is a change, and a backend that serves none writes nothing.
 /// Publishes what the settled tree reports about its fields — the primary
-/// selection and the focused field's edit state — and returns the control
-/// that holds keyboard focus.
+/// selection and the focused field's edit state.
 fn publish_settled(
     ui: &mut Ui<'_>,
     renderer: &iced_wgpu::Renderer,
     last_primary: &mut Option<(Id, u64)>,
-) -> Option<Id> {
+) {
     let fields = Fields::collect(ui, renderer);
-    let mut focused = controls::focused_id();
-    ui.operate(renderer, &mut focused);
     publish_primary(&fields, last_primary);
     jfn_input::publish_field_edit(fields.focused().map(|field| field.edit));
-    focused.get()
 }
 
 fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
@@ -1374,28 +1333,30 @@ async fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
 
 async fn wait_for_target(
     surface: SurfaceHandle,
-    rx: &mut UnboundedReceiver<Work>,
-    wake_tx: &UnboundedSender<Work>,
-    pending: &mut Vec<Work>,
+    frame_requested: &Arc<Notify>,
+    shutdown_rx: &mut oneshot::Receiver<()>,
 ) -> Result<jfn_gpu_paint::WindowTarget, TargetWaitError> {
     let lease = jfn_platform_abi::try_lease().ok_or(TargetWaitError::NoPlatform)?;
     let plat = lease.platform();
-    let tx = wake_tx.clone();
+    let ready = Arc::clone(frame_requested);
     plat.on_surface_target_ready(
         surface,
         Box::new(move || {
-            drop(tx.send(Work::Redraw));
+            ready.notify_one();
         }),
     );
-    await_target(rx, pending, Instant::now() + TARGET_WAIT, || {
-        plat.surface_window_target(surface)
-    })
+    await_target(
+        frame_requested,
+        shutdown_rx,
+        Instant::now() + TARGET_WAIT,
+        || plat.surface_window_target(surface),
+    )
     .await
 }
 
 async fn await_target<T>(
-    rx: &mut UnboundedReceiver<Work>,
-    pending: &mut Vec<Work>,
+    frame_requested: &Notify,
+    shutdown_rx: &mut oneshot::Receiver<()>,
     deadline: Instant,
     mut query: impl FnMut() -> Option<T>,
 ) -> Result<T, TargetWaitError> {
@@ -1407,11 +1368,11 @@ async fn await_target<T>(
             return Err(TargetWaitError::Timeout);
         }
         let timeout = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(timeout, rx.recv()).await {
-            Ok(Some(Work::Shutdown)) => return Err(TargetWaitError::Shutdown),
-            Ok(Some(work)) => pending.push(work),
-            Ok(None) => return Err(TargetWaitError::Disconnected),
-            Err(_elapsed) => return Err(TargetWaitError::Timeout),
+        tokio::select! {
+            biased;
+            _ = &mut *shutdown_rx => return Err(TargetWaitError::Shutdown),
+            () = frame_requested.notified() => {}
+            () = tokio::time::sleep(timeout) => return Err(TargetWaitError::Timeout),
         }
     }
 }
@@ -1490,15 +1451,15 @@ mod tests {
     }
 
     #[test]
-    fn target_wait_preserves_work_and_observes_readiness() {
+    fn target_wait_observes_readiness() {
         let rt = private_runtime();
-        let (tx, mut rx) = super::unbounded_channel();
-        tx.send(super::Work::OpenAbout).unwrap();
-        let mut pending = Vec::new();
+        let frame_requested = super::Notify::new();
+        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
+        frame_requested.notify_one();
         let mut queries = 0;
         let target = rt.block_on(super::await_target(
-            &mut rx,
-            &mut pending,
+            &frame_requested,
+            &mut shutdown_rx,
             super::Instant::now() + super::TARGET_WAIT,
             || {
                 queries += 1;
@@ -1506,36 +1467,34 @@ mod tests {
             },
         ));
         assert_eq!(target, Ok(42));
-        assert!(matches!(pending.as_slice(), [super::Work::OpenAbout]));
     }
 
     #[test]
     fn target_wait_stops_on_shutdown_or_deadline() {
         let rt = private_runtime();
-        let (tx, mut rx) = super::unbounded_channel();
-        tx.send(super::Work::Shutdown).unwrap();
-        let mut pending = Vec::new();
+        let frame_requested = super::Notify::new();
+        let (shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
+        shutdown_tx.send(()).unwrap();
         assert_eq!(
             rt.block_on(super::await_target(
-                &mut rx,
-                &mut pending,
+                &frame_requested,
+                &mut shutdown_rx,
                 super::Instant::now() + super::TARGET_WAIT,
                 || None::<()>
             )),
             Err(super::TargetWaitError::Shutdown)
         );
-        // A continuous work stream must not extend the deadline.
-        tx.send(super::Work::Redraw).unwrap();
+        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
+        frame_requested.notify_one();
         assert_eq!(
             rt.block_on(super::await_target(
-                &mut rx,
-                &mut pending,
+                &frame_requested,
+                &mut shutdown_rx,
                 super::Instant::now(),
                 || None::<()>
             )),
             Err(super::TargetWaitError::Timeout)
         );
-        assert!(pending.is_empty());
     }
 
     use super::*;
@@ -1770,7 +1729,6 @@ mod tests {
 
     #[test]
     fn settings_messages_preserve_the_current_focus_target() {
-        let focused = Id::new("focused-setting");
         assert_eq!(
             focus_after_rebuild(
                 Some(Identity::SettingsOverlay),
@@ -1778,8 +1736,6 @@ mod tests {
                 Some(crate::shell::settings_overlay::Tab::Settings),
                 Some(crate::shell::settings_overlay::Tab::Settings),
                 Some(Id::new("initial")),
-                Some(focused),
-                false,
             ),
             None
         );
@@ -1795,27 +1751,8 @@ mod tests {
                 Some(crate::shell::settings_overlay::Tab::About),
                 Some(crate::shell::settings_overlay::Tab::Settings),
                 Some(initial.clone()),
-                Some(Id::new("old-focus")),
-                true,
             ),
             Some(initial)
-        );
-    }
-
-    #[test]
-    fn resize_or_cache_loss_restores_the_prior_target() {
-        let prior = Id::new("prior-focus");
-        assert_eq!(
-            focus_after_rebuild(
-                Some(Identity::SettingsOverlay),
-                Some(Identity::SettingsOverlay),
-                Some(crate::shell::settings_overlay::Tab::Settings),
-                Some(crate::shell::settings_overlay::Tab::Settings),
-                Some(Id::new("initial")),
-                Some(prior.clone()),
-                true,
-            ),
-            Some(prior)
         );
     }
 
@@ -1829,8 +1766,6 @@ mod tests {
                 None,
                 Some(crate::shell::settings_overlay::Tab::Settings),
                 Some(initial.clone()),
-                None,
-                true,
             ),
             Some(initial)
         );

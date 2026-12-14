@@ -120,12 +120,12 @@ impl Connect {
         .boxed()
     }
 
-    /// `chrome` opaque while the screen is up, faded to zero alpha across the
-    /// retirement, so the page appears through it rather than after it.
-    pub fn backdrop(&self, chrome: Color, screen: &Screen) -> Color {
+    /// [`theme::BACKGROUND`] opaque while the screen is up, faded to zero alpha
+    /// across the retirement, so the page appears through it rather than after it.
+    pub fn backdrop(&self, screen: &Screen) -> Color {
         Color {
             a: opacity(screen),
-            ..chrome
+            ..theme::BACKGROUND
         }
     }
 
