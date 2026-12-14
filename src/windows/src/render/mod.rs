@@ -63,7 +63,7 @@ impl Entry {
             content.AddVisual(&popup, true, None::<&IDCompositionVisual>)?;
             devices.root().AddVisual(
                 &content,
-                overlay == jfn_platform_abi::Overlay::Shell,
+                overlay != jfn_platform_abi::Overlay::Shell,
                 None::<&IDCompositionVisual>,
             )?;
         }
