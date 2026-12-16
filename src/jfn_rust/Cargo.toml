@@ -44,16 +44,19 @@ jfn-logging = { path = "../logging" }
 jfn-mpv = { path = "../mpv" }
 jfn-paths = { path = "../paths" }
 jfn-playback = { path = "../playback" }
-jfn-instance-ipc = { path = "../instance_ipc" }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+interprocess.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 thiserror.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 jfn-macos = { path = "../macos" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 jfn-windows = { path = "../windows" }
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"

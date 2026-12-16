@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use std::thread;
 use std::time::Duration;
 
-use jfn_instance_ipc::{Listener, Start, Stream};
 use jfn_platform_abi::Instance;
+use jfn_rust::instance_ipc::{Listener, Start, Stream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -117,7 +117,7 @@ fn second_bind_reports_already_running() {
 fn stale_socket_is_reclaimed() {
     let rt = rt();
     let (_dir, instance) = scratch_instance();
-    let path = jfn_instance_ipc::Name::for_instance(&instance)
+    let path = jfn_rust::instance_ipc::Name::for_instance(&instance)
         .unwrap()
         .path()
         .to_path_buf();
@@ -146,7 +146,7 @@ fn stale_socket_is_reclaimed() {
 fn clean_drop_frees_name() {
     let rt = rt();
     let (_dir, instance) = scratch_instance();
-    let path = jfn_instance_ipc::Name::for_instance(&instance)
+    let path = jfn_rust::instance_ipc::Name::for_instance(&instance)
         .unwrap()
         .path()
         .to_path_buf();

@@ -240,11 +240,11 @@ impl jfn_platform_abi::MediaSink for HostWindow {
                 return;
             }
         };
-        jfn_windows_sink::jfn_windows_sink_start_for(hwnd.0 as isize);
+        crate::sink::jfn_windows_sink_start_for(hwnd.0 as isize);
     }
 
     fn stop(&self) -> std::thread::Result<()> {
-        jfn_windows_sink::jfn_windows_sink_stop()
+        crate::sink::jfn_windows_sink_stop()
     }
 }
 

@@ -23,6 +23,8 @@ mod process;
 #[cfg(target_os = "windows")]
 mod render;
 #[cfg(target_os = "windows")]
+mod sink;
+#[cfg(target_os = "windows")]
 mod window;
 
 #[cfg(target_os = "windows")]

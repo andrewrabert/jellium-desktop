@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
+use crate::instance_ipc::jfn::{Request, Response};
+use crate::instance_ipc::{Listener, Start, Stream};
 use crate::shell::metadata::ApplicationMetadata;
 use clap::Parser;
 use jfn_cef::version::CefVersion;
 use jfn_cef::{APP_VERSION_FULL, BrowserCef, InitializedCef, LoadedCef, ProcessDispatch};
-use jfn_instance_ipc::jfn::{Request, Response};
-use jfn_instance_ipc::{Listener, Start, Stream};
 use jfn_logging::{Category, Level};
 use jfn_platform_abi::{
     IdleInhibitLevel, Instance, MpvScreen, Platform, WindowGeometry, WindowStateError,
@@ -1187,7 +1187,7 @@ async fn run_process(
     };
     // The accept loop lives on the runtime's workers while `run_app` keeps the
     // main thread in the native loop.
-    match Listener::try_start(&instance, jfn_instance_ipc::jfn::handle).await {
+    match Listener::try_start(&instance, crate::instance_ipc::jfn::handle).await {
         Start::Started(_listener) => {
             #[cfg(target_os = "linux")]
             let running = run_app(rt, &instance, opts, cef_runtime, metadata, display);
