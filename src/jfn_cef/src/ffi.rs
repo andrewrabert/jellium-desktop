@@ -140,7 +140,18 @@ pub fn jfn_cef_initialize(
         settings.multi_threaded_message_loop = 1;
     }
 
-    fill_paths(&mut settings, paths);
+    let set = |dst: &mut CefString, v: Option<std::path::PathBuf>| {
+        if let Some(v) = v {
+            *dst = CefString::from(v.to_string_lossy().as_ref());
+        }
+    };
+    set(
+        &mut settings.browser_subprocess_path,
+        paths.browser_subprocess_path,
+    );
+    set(&mut settings.framework_dir_path, paths.framework_dir_path);
+    set(&mut settings.resources_dir_path, paths.resources_dir_path);
+    set(&mut settings.locales_dir_path, paths.locales_dir_path);
 
     // An external pump must install its run-loop hooks before
     // CefInitialize so the first OnScheduleMessagePumpWork (fired
@@ -243,21 +254,4 @@ pub fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
         host.pump_shutdown();
     }
     shutdown();
-}
-
-// ---- helpers ---------------------------------------------------------------
-
-fn fill_paths(settings: &mut Settings, paths: jfn_platform_abi::CefPaths) {
-    let set = |dst: &mut CefString, v: Option<std::path::PathBuf>| {
-        if let Some(v) = v {
-            *dst = CefString::from(v.to_string_lossy().as_ref());
-        }
-    };
-    set(
-        &mut settings.browser_subprocess_path,
-        paths.browser_subprocess_path,
-    );
-    set(&mut settings.framework_dir_path, paths.framework_dir_path);
-    set(&mut settings.resources_dir_path, paths.resources_dir_path);
-    set(&mut settings.locales_dir_path, paths.locales_dir_path);
 }

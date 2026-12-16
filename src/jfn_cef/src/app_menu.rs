@@ -31,9 +31,3 @@ pub fn build_closure(
         }
     })
 }
-
-pub fn dispatch_closure(
-    on_selected: Arc<dyn Fn(i32) -> bool + Send + Sync>,
-) -> Box<crate::client::ContextDispatcherFn> {
-    Box::new(move |id| on_selected(id))
-}

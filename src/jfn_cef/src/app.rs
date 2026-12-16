@@ -30,9 +30,6 @@ fn readonly_attr() -> V8Propertyattribute {
     V8Propertyattribute::from(sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_READONLY)
 }
 
-// Baseline Chromium features disabled in every process (Google services,
-// telemetry, spell check). Merged with all other `disable-features`
-// contributors by `append_merged_features`.
 const DISABLED_FEATURES: &[&str] = &[
     "PushMessaging",
     "BackgroundSync",
@@ -57,22 +54,6 @@ fn split_features(value: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::trim)
         .filter(|f| !f.is_empty())
         .map(str::to_string)
-}
-
-// A feature-list switch is last-occurrence-wins in Chromium, so it must be
-// appended exactly once with every contributor's features merged in.
-fn append_merged_features(cl: &CommandLine, name: &str, mut features: Vec<String>) {
-    let key = CefString::from(name);
-    if cl.has_switch(Some(&key)) == 1 {
-        let existing = userfree_to_string(&cl.switch_value(Some(&key)));
-        features.extend(split_features(&existing));
-    }
-    let mut seen = std::collections::HashSet::new();
-    features.retain(|f| seen.insert(f.clone()));
-    cl.append_switch_with_value(
-        Some(&key),
-        Some(&CefString::from(features.join(",").as_str())),
-    );
 }
 
 // ----- App ------------------------------------------------------------------
@@ -178,7 +159,17 @@ impl cef::ImplApp for JfnAppBuilder {
             }
         }
 
-        append_merged_features(cl, "disable-features", disable_features);
+        let key = CefString::from("disable-features");
+        if cl.has_switch(Some(&key)) == 1 {
+            let existing = userfree_to_string(&cl.switch_value(Some(&key)));
+            disable_features.extend(split_features(&existing));
+        }
+        let mut seen = std::collections::HashSet::new();
+        disable_features.retain(|f| seen.insert(f.clone()));
+        cl.append_switch_with_value(
+            Some(&key),
+            Some(&CefString::from(disable_features.join(",").as_str())),
+        );
     }
 
     fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
@@ -333,7 +324,26 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
         };
         let Some(profile) = profile else { return };
 
-        inject_jmp_native(browser, &profile, ctx);
+        if let Some(global) = ctx.global()
+            && let Some(mut jmp_native) = v8_value_create_object(None, None)
+        {
+            let browser_id = browser.identifier();
+            for function in profile.functions() {
+                let cef_name = CefString::from(function.name());
+                let _ = browser_id;
+                let mut handler = cef::V8Handler::new(NativeHandlerBuilder {
+                    cef: CefObject::default(),
+                });
+                let Some(mut fn_val) =
+                    v8_value_create_function(Some(&cef_name), Some(&mut handler))
+                else {
+                    continue;
+                };
+                jmp_native.set_value_bykey(Some(&cef_name), Some(&mut fn_val), readonly_attr());
+            }
+            let key = CefString::from("jmpNative");
+            global.set_value_bykey(Some(&key), Some(&mut jmp_native), readonly_attr());
+        }
         PaintScheduler::on_context_created(profile.shared_textures_enabled(), frame);
         run_user_scripts(&profile, frame);
     }
@@ -573,30 +583,10 @@ fn collect_popup_options(frame: &Frame) -> PopupOptions {
     out
 }
 
-fn inject_jmp_native(browser: &Browser, profile: &ExtraInfo, context: &V8Context) {
-    let Some(global) = context.global() else {
-        return;
-    };
-    let Some(mut jmp_native) = v8_value_create_object(None, None) else {
-        return;
-    };
-    let browser_id = browser.identifier();
-    for function in profile.functions() {
-        let cef_name = CefString::from(function.name());
-        let _ = browser_id;
-        let mut handler = cef::V8Handler::new(NativeHandlerBuilder {
-            cef: CefObject::default(),
-        });
-        let Some(mut fn_val) = v8_value_create_function(Some(&cef_name), Some(&mut handler)) else {
-            continue;
-        };
-        jmp_native.set_value_bykey(Some(&cef_name), Some(&mut fn_val), readonly_attr());
-    }
-    let key = CefString::from("jmpNative");
-    global.set_value_bykey(Some(&key), Some(&mut jmp_native), readonly_attr());
-}
-
 fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
+    use std::sync::OnceLock;
+    static INITED: OnceLock<()> = OnceLock::new();
+
     let scripts = profile.scripts();
     if scripts.is_empty() {
         return;
@@ -604,7 +594,11 @@ fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
 
     // Renderer is a separate process; load settings here for placeholder
     // substitution.
-    ensure_renderer_settings_loaded();
+    INITED.get_or_init(|| {
+        let path = jfn_paths::config_dir().join("settings.json");
+        jfn_config::settings_init(&path);
+        let _ = jfn_config::settings_load();
+    });
 
     let mut code = String::new();
     for (i, script) in scripts.iter().enumerate() {
@@ -649,14 +643,4 @@ fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
     let url = CefString::from(&url_uf);
     let code_cef = CefString::from(code.as_str());
     frame.execute_java_script(Some(&code_cef), Some(&url), 0);
-}
-
-fn ensure_renderer_settings_loaded() {
-    use std::sync::OnceLock;
-    static INITED: OnceLock<()> = OnceLock::new();
-    INITED.get_or_init(|| {
-        let path = jfn_paths::config_dir().join("settings.json");
-        jfn_config::settings_init(&path);
-        let _ = jfn_config::settings_load();
-    });
 }

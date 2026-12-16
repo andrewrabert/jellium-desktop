@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::business_common::{apply_setting_value, js_cstr_or_warn};
 use crate::client::Inner;
-use crate::ipc::{BrowserMessage, list_int, list_opt_string, list_string};
+use crate::ipc::{BrowserMessage, list_int, list_string};
 use jfn_color::jfn_cef_parse_color;
 use jfn_color::theme::{jfn_theme_color_on_color, jfn_theme_color_set_video_mode};
 use jfn_mpv::api::{
@@ -58,9 +58,8 @@ pub(crate) fn install(client: &Arc<Inner>, application_menu: crate::ApplicationM
     client.set_message_handler(Some(Box::new(|message| handle_message(&message))));
 
     client.set_context_menu_builder(Some(crate::app_menu::build_closure(application_menu.items)));
-    client.set_context_menu_dispatcher(Some(crate::app_menu::dispatch_closure(
-        application_menu.on_selected,
-    )));
+    let on_selected = application_menu.on_selected;
+    client.set_context_menu_dispatcher(Some(Box::new(move |id| on_selected(id))));
 }
 
 fn parse_metadata_json(json: &str) -> MediaMetadata {
@@ -240,7 +239,11 @@ fn handle_message(message: &BrowserMessage) -> bool {
         "setSettingValue" => with_args(args, |a| {
             let section = list_string(a, 0);
             let key = list_string(a, 1);
-            let value = list_opt_string(a, 2);
+            let value = if a.get_type(2).as_ref() == &cef::sys::cef_value_type_t::VTYPE_STRING {
+                Some(list_string(a, 2))
+            } else {
+                None
+            };
             apply_setting_value(&section, &key, value.as_deref());
         }),
         "themeColor" => with_args(args, |a| {

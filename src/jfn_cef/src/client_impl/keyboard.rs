@@ -7,23 +7,6 @@ use crate::client::Inner;
 use crate::client_impl::os_ffi::OsKeyEvent;
 use jfn_platform_abi::event_flags::{EVENTFLAG_ALT_DOWN, EVENTFLAG_CONTROL_DOWN};
 
-fn is_paste_shortcut(e: &KeyEvent) -> bool {
-    let kt: sys::cef_key_event_type_t = e.type_.into();
-    if kt != sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN {
-        return false;
-    }
-    let action_modifier = jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
-        p.display().action_modifier_flag()
-    });
-    if (e.modifiers & action_modifier) == 0 {
-        return false;
-    }
-    if (e.modifiers & EVENTFLAG_ALT_DOWN) != 0 {
-        return false;
-    }
-    e.windows_key_code == i32::from(b'V')
-}
-
 #[derive(Clone)]
 pub struct JfnKeyboardHandlerBuilder {
     pub(super) inner: Arc<Inner>,
@@ -51,7 +34,20 @@ impl cef::ImplKeyboardHandler for JfnKeyboardHandlerBuilder {
         _is_keyboard_shortcut: Option<&mut c_int>,
     ) -> c_int {
         let Some(e) = event else { return 0 };
-        if !is_paste_shortcut(e) {
+        let kt: sys::cef_key_event_type_t = e.type_.into();
+        if kt != sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN {
+            return 0;
+        }
+        let action_modifier = jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
+            p.display().action_modifier_flag()
+        });
+        if (e.modifiers & action_modifier) == 0 {
+            return 0;
+        }
+        if (e.modifiers & EVENTFLAG_ALT_DOWN) != 0 {
+            return 0;
+        }
+        if e.windows_key_code != i32::from(b'V') {
             return 0;
         }
         i32::from(self.inner.try_paste())
