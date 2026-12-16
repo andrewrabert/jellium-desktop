@@ -60,7 +60,7 @@ fn register_builtin_sinks(c: &PlaybackCoordinator) {
 
     c.add_builtin_event_sink(crate::idle_inhibit_sink::deliver);
     c.add_builtin_event_sink(crate::browser_sink::deliver);
-    c.add_builtin_event_sink(crate::theme_color_sink::deliver);
+    c.add_builtin_event_sink(crate::chrome::deliver);
 }
 
 /// Waits for the worker task and the delivery thread to finish.

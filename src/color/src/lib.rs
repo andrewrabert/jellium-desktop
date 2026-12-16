@@ -1,10 +1,34 @@
 //! CSS- and mpv-form color string parsing. Both parsers pack the result
 //! into a 24-bit RGB integer and use 0 (black) for malformed input.
-//!
-//! Also hosts the window-scoped `ThemeColor` tracker (see [`theme`]).
 
-pub mod theme;
 use std::ffi::{CStr, c_char};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb(u32);
+
+impl Rgb {
+    #[must_use]
+    pub const fn from_packed(rgb: u32) -> Self {
+        Self(rgb & 0x00FF_FFFF)
+    }
+
+    #[must_use]
+    pub const fn packed(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn from_css(value: &str) -> Self {
+        Self(parse_cef(value.as_bytes()))
+    }
+}
+
+impl fmt::Display for Rgb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:06x}", self.0)
+    }
+}
 
 const fn parse_hex_nibble(c: u8) -> Option<u8> {
     match c {
@@ -145,13 +169,6 @@ const unsafe fn cstr_bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// # Safety
 /// `s` must be NUL-terminated or null.
 #[must_use]
-pub unsafe fn jfn_cef_parse_color(s: *const c_char) -> u32 {
-    parse_cef(unsafe { cstr_bytes(s) })
-}
-
-/// # Safety
-/// `s` must be NUL-terminated or null.
-#[must_use]
 pub unsafe fn jfn_mpv_parse_color(s: *const c_char) -> u32 {
     parse_mpv(unsafe { cstr_bytes(s) })
 }
@@ -165,6 +182,13 @@ mod tests {
     }
     fn mpv(s: &str) -> u32 {
         parse_mpv(s.as_bytes())
+    }
+
+    #[test]
+    fn rgb_displays_as_hex() {
+        assert_eq!(Rgb::from_packed(0x0010_1010).to_string(), "#101010");
+        assert_eq!(Rgb::from_packed(0x00ab_cdef).to_string(), "#abcdef");
+        assert_eq!(Rgb::from_packed(0x0000_0000).to_string(), "#000000");
     }
 
     #[test]

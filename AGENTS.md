@@ -36,7 +36,7 @@ counts the same as a new crate.
 
 1. **Globals in place of ownership.** Callbacks and singletons live in `static` /
    `OnceLock<Mutex<Option<..>>>` slots and `AtomicPtr<()>` function pointers
-   (`playback::ffi::COORD`, `exec_js`, `theme_color_sink`, `idle_inhibit_sink`,
+   (`playback::ffi::COORD`, `exec_js`, `idle_inhibit_sink`,
    `browser_sink`, `lifecycle`). No signature shows who owns or calls them. The
    sound form is a constructed value with one owner, passed through signatures.
 2. **The `Platform` god trait.** One leaked `&'static dyn Platform` carries

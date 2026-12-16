@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 cef.workspace = true
+jfn-color = { path = "../color" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-paths = { path = "../paths" }
 parking_lot.workspace = true

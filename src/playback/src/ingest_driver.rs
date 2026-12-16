@@ -360,7 +360,10 @@ pub fn jfn_playback_set_shutdown_handler<F: Fn() + Send + Sync + 'static>(cb: F)
 /// `false` if the handle is not yet initialized or the threads are
 /// already running.
 #[must_use]
-pub fn jfn_playback_start_mpv_event_thread() -> bool {
+pub fn jfn_playback_start_mpv_event_thread(
+    shared: &tokio::runtime::Handle,
+    theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+) -> bool {
     let mut guard = event_thread_slot().lock();
     if guard.is_some() {
         return false;
@@ -380,7 +383,7 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
             return false;
         }
     };
-    let (events, rx) = match jfn_mpv::EventLoop::spawn(handle) {
+    let (events, rx) = match jfn_mpv::EventLoop::spawn(handle, shared, theme_color) {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("[playback] failed to spawn mpv event loop: {e}");

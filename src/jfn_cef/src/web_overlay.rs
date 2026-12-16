@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use cef::ThreadId;
 use parking_lot::Mutex;
 
+use jfn_color::Rgb;
 use jfn_gpu_paint::RefreshRate;
 use jfn_platform_abi::Visibility;
 
@@ -19,12 +20,14 @@ use size::view_size;
 pub struct WebOverlayConfig {
     pub on_event: crate::WebEventHandler,
     pub application_menu: crate::ApplicationMenu,
+    pub page_color: tokio::sync::watch::Sender<Rgb>,
     pub frame_rate: Option<RefreshRate>,
     pub shared_textures: bool,
 }
 
 struct Overlay {
     application_menu: Mutex<Option<crate::ApplicationMenu>>,
+    page_color: tokio::sync::watch::Sender<Rgb>,
     session: Arc<crate::runtime::Session>,
     platform: Mutex<Option<jfn_platform_abi::PlatformLease>>,
     close: tokio::sync::Mutex<()>,
@@ -100,6 +103,7 @@ impl WebOverlay {
         let overlay = Self {
             inner: Arc::new(Overlay {
                 application_menu: Mutex::new(Some(config.application_menu)),
+                page_color: config.page_color,
                 session: Arc::clone(&runtime.session),
                 platform: Mutex::new(Some(runtime.platform_lease())),
                 close: tokio::sync::Mutex::new(()),
@@ -201,7 +205,7 @@ impl WebOverlay {
         );
         client.set_name("web");
         client.apply_view_size(size)?;
-        crate::business_web::install(&client, application_menu);
+        crate::business_web::install(&client, application_menu, self.inner.page_color.clone());
         self.inner
             .client
             .set(Arc::downgrade(&client))

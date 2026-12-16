@@ -18,6 +18,7 @@ parking_lot.workspace = true
 arc-swap.workspace = true
 cef.workspace = true
 slotmap.workspace = true
+jfn-color = { path = "../color" }
 jfn-compositor-core = { path = "../compositor_core" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }

@@ -33,6 +33,7 @@ objc2-metal.workspace = true
 objc2-quartz-core.workspace = true
 
 [dependencies]
+jfn-color = { path = "../color" }
 jfn-platform-abi = { path = "../platform_abi" }
 parking_lot.workspace = true
 thiserror.workspace = true

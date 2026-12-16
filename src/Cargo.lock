@@ -2348,9 +2348,6 @@ dependencies = [
 [[package]]
 name = "jfn-color"
 version = "0.1.0-dev"
-dependencies = [
- "parking_lot 0.13.0",
-]
 
 [[package]]
 name = "jfn-compositor-core"
@@ -2466,6 +2463,7 @@ dependencies = [
  "cef",
  "dispatch2",
  "jfn-cef",
+ "jfn-color",
  "jfn-compositor-core",
  "jfn-gpu-paint",
  "jfn-input",
@@ -2518,6 +2516,7 @@ name = "jfn-platform-abi"
 version = "0.1.0-dev"
 dependencies = [
  "cef",
+ "jfn-color",
  "jfn-gpu-paint",
  "jfn-paths",
  "nix",
@@ -2534,6 +2533,7 @@ dependencies = [
 name = "jfn-playback"
 version = "0.1.0-dev"
 dependencies = [
+ "jfn-color",
  "jfn-js-json",
  "jfn-mpv",
  "jfn-platform-abi",
@@ -2592,6 +2592,7 @@ version = "0.1.0-dev"
 dependencies = [
  "cef",
  "error_reporter",
+ "jfn-color",
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-linux-util",
@@ -2618,6 +2619,7 @@ name = "jfn-windows"
 version = "0.1.0-dev"
 dependencies = [
  "cef",
+ "jfn-color",
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-platform-abi",
@@ -2638,6 +2640,7 @@ dependencies = [
  "arc-swap",
  "cef",
  "gethostname",
+ "jfn-color",
  "jfn-compositor-core",
  "jfn-gpu-paint",
  "jfn-input",

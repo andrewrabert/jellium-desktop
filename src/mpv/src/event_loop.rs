@@ -14,15 +14,18 @@
 
 use crate::event::Event;
 use crate::handle::Handle;
+use jfn_color::Rgb;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 pub struct EventLoop {
     handle: Arc<Handle>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    color_wake: tokio::task::JoinHandle<()>,
 }
 
 impl EventLoop {
@@ -33,7 +36,13 @@ impl EventLoop {
     ///
     /// # Errors
     /// The I/O error from spawning the drain thread.
-    pub fn spawn(handle: Arc<Handle>) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
+    pub fn spawn(
+        handle: Arc<Handle>,
+        rt: &tokio::runtime::Handle,
+        mut theme_color: watch::Receiver<Rgb>,
+    ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
+        let mut color_changes = theme_color.clone();
+        theme_color.mark_changed();
         let (tx, rx) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -41,13 +50,23 @@ impl EventLoop {
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("jfn-mpv-events".into())
-                .spawn(move || drain(&handle, &stop, &tx))?
+                .spawn(move || drain(&handle, &stop, &tx, &mut theme_color))?
         };
+        let waking = Arc::downgrade(&handle);
+        let color_wake = rt.spawn(async move {
+            while color_changes.changed().await.is_ok() {
+                let Some(handle) = waking.upgrade() else {
+                    return;
+                };
+                handle.wakeup();
+            }
+        });
         Ok((
             Self {
                 handle,
                 stop,
                 thread: Some(thread),
+                color_wake,
             },
             rx,
         ))
@@ -62,6 +81,7 @@ impl EventLoop {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
+        self.color_wake.abort();
         self.stop.store(true, Ordering::Release);
         self.handle.wakeup();
         thread.join()
@@ -76,10 +96,21 @@ impl Drop for EventLoop {
     }
 }
 
-fn drain(handle: &Handle, stop: &AtomicBool, tx: &UnboundedSender<Event>) {
+fn drain(
+    handle: &Handle,
+    stop: &AtomicBool,
+    tx: &UnboundedSender<Event>,
+    theme_color: &mut watch::Receiver<Rgb>,
+) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
+        }
+        if theme_color.has_changed().unwrap_or(false) {
+            let color = theme_color.borrow_and_update().to_string();
+            if let Err(e) = handle.set_property_string_async(0, "background-color", &color) {
+                tracing::warn!(target: "mpv", "background-color {color}: {e}");
+            }
         }
         let event = handle.wait_event(-1.0);
         match event {

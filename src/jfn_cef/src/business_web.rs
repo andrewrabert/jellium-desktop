@@ -8,12 +8,12 @@ use cef::{ImplListValue, ListValue};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 use crate::business_common::{apply_setting_value, js_cstr_or_warn};
 use crate::client::Inner;
 use crate::ipc::{BrowserMessage, list_int, list_string};
-use jfn_color::jfn_cef_parse_color;
-use jfn_color::theme::{jfn_theme_color_on_color, jfn_theme_color_set_video_mode};
+use jfn_color::Rgb;
 use jfn_mpv::api::{
     jfn_mpv_audio_add, jfn_mpv_load_file, jfn_mpv_pause, jfn_mpv_play, jfn_mpv_seek_absolute,
     jfn_mpv_set_aspect_mode, jfn_mpv_set_audio_delay, jfn_mpv_set_audio_track, jfn_mpv_set_muted,
@@ -47,15 +47,20 @@ struct MediaMetadata {
 /// OSD, so dismissing the OSD only leaves fullscreen if the OSD put us there.
 static WAS_FULLSCREEN_BEFORE_OSD: Mutex<bool> = Mutex::new(false);
 
-/// Install jellyfin-web's handlers before its client is submitted to CEF.
-pub(crate) fn install(client: &Arc<Inner>, application_menu: crate::ApplicationMenu) {
+pub(crate) fn install(
+    client: &Arc<Inner>,
+    application_menu: crate::ApplicationMenu,
+    page_color: watch::Sender<Rgb>,
+) {
     client.set_created_callback(Some(Arc::new(|| {
         // The router owns this browser's CEF focus: it is live here, and a
         // focus published before it existed reached nothing.
         jfn_input::web_became_live();
     })));
 
-    client.set_message_handler(Some(Box::new(|message| handle_message(&message))));
+    client.set_message_handler(Some(Box::new(move |message| {
+        handle_message(&message, &page_color)
+    })));
 
     client.set_context_menu_builder(Some(crate::app_menu::build_closure(application_menu.items)));
     let on_selected = application_menu.on_selected;
@@ -176,7 +181,6 @@ fn handle_player_load(args: &ListValue) {
     pb_post(PbInput::Position(i64::from(start_ms) * 1000));
 
     if !metadata_json.is_empty() {
-        jfn_theme_color_set_video_mode(meta.media_type == MT_VIDEO);
         jfn_playback::chrome::set_video_active(meta.media_type == MT_VIDEO);
         post_metadata(&meta);
     }
@@ -212,7 +216,7 @@ fn with_args(args: Option<&ListValue>, f: impl FnOnce(&ListValue)) -> bool {
     true
 }
 
-fn handle_message(message: &BrowserMessage) -> bool {
+fn handle_message(message: &BrowserMessage, page_color: &watch::Sender<Rgb>) -> bool {
     let args = message.args();
 
     if message.name() == "openClientSettings" {
@@ -253,17 +257,13 @@ fn handle_message(message: &BrowserMessage) -> bool {
                 jfn_logging::Level::Debug,
                 &format!("themeColor IPC: {color}"),
             );
-            if let Some(c) = js_cstr_or_warn("themeColor", &color) {
-                let rgb = unsafe { jfn_cef_parse_color(c.as_ptr()) };
-                jfn_theme_color_on_color(rgb);
-            }
+            page_color.send_replace(Rgb::from_css(&color));
         }),
         "setOsdVisible" => with_args(args, |a| {
             jfn_playback::chrome::set_osd_visible(a.bool(0) != 0);
         }),
         "notifyMetadata" => with_args(args, |a| {
             let meta = parse_metadata_json(&list_string(a, 0));
-            jfn_theme_color_set_video_mode(meta.media_type == MT_VIDEO);
             jfn_playback::chrome::set_video_active(meta.media_type == MT_VIDEO);
             post_metadata(&meta);
         }),
