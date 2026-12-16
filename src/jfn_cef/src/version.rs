@@ -72,7 +72,7 @@ impl Serialize for CefVersion {
     }
 }
 
-fn commit_hash(_runtime: &crate::runtime::LibraryLoaded) -> Result<ShortHash, VersionError> {
+pub(crate) fn probe(_runtime: &crate::runtime::LibraryLoaded) -> Result<CefVersion, VersionError> {
     // cef_api_hash's first call also configures the libcef API version;
     // it must get the same value the cef crate passes.
     let ptr = unsafe { cef::sys::cef_api_hash(cef::sys::CEF_API_VERSION_LAST, 2) };
@@ -82,13 +82,8 @@ fn commit_hash(_runtime: &crate::runtime::LibraryLoaded) -> Result<ShortHash, Ve
     let full = unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map_err(|_| VersionError::InvalidCommitHash)?;
-    ShortHash::from_prefix(full).ok_or(VersionError::InvalidCommitHash)
-}
-
-pub(crate) fn probe(runtime: &crate::runtime::LibraryLoaded) -> Result<CefVersion, VersionError> {
-    let commit = commit_hash(runtime)?;
+    let commit = ShortHash::from_prefix(full).ok_or(VersionError::InvalidCommitHash)?;
     let v = |entry| {
-        // SAFETY: runtime proves the process library has been loaded and pinned.
         let value = unsafe { cef_version_info(entry) };
         u32::try_from(value).map_err(|_| VersionError::InvalidComponent { entry, value })
     };

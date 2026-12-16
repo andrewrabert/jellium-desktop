@@ -93,42 +93,6 @@ impl Probe {
     }
 }
 
-/// Builds the HEAD request on `TID_UI` and publishes its handle.
-fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
-    let head_url = {
-        let st = state.lock();
-        if st.cancelled || !st.session.is_active() {
-            return;
-        }
-        st.url.clone()
-    };
-    let client = cef::UrlrequestClient::new(JfnServerProbeClient {
-        state: Arc::clone(state),
-        cef: CefObject::default(),
-    });
-    let request = make_request("HEAD", &head_url, client);
-    let mut st = state.lock();
-    if st.cancelled || !st.session.is_active() {
-        if let Some(r) = request {
-            r.cancel();
-        }
-        return;
-    }
-    if let Some(r) = request {
-        st.active = Some(r);
-    } else {
-        jfn_logging::log(
-            jfn_logging::Category::Cef,
-            jfn_logging::Level::Warn,
-            "server probe: CefURLRequest::Create returned null",
-        );
-        if let Some(f) = st.callback.take() {
-            drop(st);
-            f(None);
-        }
-    }
-}
-
 fn cancel_on_ui(state: &Arc<Mutex<ProbeState>>) {
     let request = state.lock().active.take();
     if let Some(r) = request {
@@ -157,7 +121,40 @@ impl cef::rc::Rc for StartTask {
 impl cef::ImplTask for StartTask {
     fn execute(&self) {
         let session = Arc::clone(&self.state.lock().session);
-        session.dispatch(|| start_on_ui(&self.state));
+        session.dispatch(|| {
+            let head_url = {
+                let st = self.state.lock();
+                if st.cancelled || !st.session.is_active() {
+                    return;
+                }
+                st.url.clone()
+            };
+            let client = cef::UrlrequestClient::new(JfnServerProbeClient {
+                state: Arc::clone(&self.state),
+                cef: CefObject::default(),
+            });
+            let request = make_request("HEAD", &head_url, client);
+            let mut st = self.state.lock();
+            if st.cancelled || !st.session.is_active() {
+                if let Some(r) = request {
+                    r.cancel();
+                }
+                return;
+            }
+            if let Some(r) = request {
+                st.active = Some(r);
+            } else {
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Warn,
+                    "server probe: CefURLRequest::Create returned null",
+                );
+                if let Some(f) = st.callback.take() {
+                    drop(st);
+                    f(None);
+                }
+            }
+        });
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_task_t {

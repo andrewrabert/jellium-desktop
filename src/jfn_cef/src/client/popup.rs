@@ -7,19 +7,6 @@ use crate::platform_ops::{MenuDelivery, MenuItem, MenuRequest, MenuSelection};
 
 use super::{Inner, PopupAt, PopupPhase, PopupState};
 
-fn options_as_items(options: &[String]) -> Vec<MenuItem> {
-    options
-        .iter()
-        .zip(0..)
-        .map(|(label, id)| MenuItem {
-            id,
-            label: label.clone(),
-            enabled: true,
-            separator: false,
-        })
-        .collect()
-}
-
 // Windows virtual-key codes CEF expects in KeyEvent::windows_key_code.
 const VK_RETURN: i32 = 0x0D;
 const VK_ESCAPE: i32 = 0x1B;
@@ -196,7 +183,16 @@ impl Inner {
         match (self.dropdown(), at) {
             (MenuDelivery::Host(host), PopupAt::Window(anchor, basis)) => {
                 let opened = host.open(MenuRequest {
-                    items: options_as_items(&opts),
+                    items: opts
+                        .iter()
+                        .zip(0..)
+                        .map(|(label, id)| MenuItem {
+                            id,
+                            label: label.clone(),
+                            enabled: true,
+                            separator: false,
+                        })
+                        .collect(),
                     anchor,
                     basis,
                     width: w,

@@ -11,19 +11,6 @@ use crate::platform_ops::{MENU_DISMISSED, MenuDelivery, MenuItem, MenuKind, Menu
 
 const STRIP_ACCEL_KEEP: u8 = b'&';
 
-fn strip_accelerator(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b != STRIP_ACCEL_KEEP {
-            out.push(b as char);
-        }
-    }
-    if s.is_ascii() {
-        return out;
-    }
-    s.chars().filter(|c| *c != '&').collect()
-}
-
 #[derive(Clone)]
 pub struct JfnContextMenuHandlerBuilder {
     pub(super) inner: Arc<Inner>,
@@ -147,9 +134,18 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
                 });
             } else {
                 let raw_label = userfree_to_string(&model.label_at(i));
+                let mut label = String::with_capacity(raw_label.len());
+                for b in raw_label.bytes() {
+                    if b != STRIP_ACCEL_KEEP {
+                        label.push(b as char);
+                    }
+                }
+                if !raw_label.is_ascii() {
+                    label = raw_label.chars().filter(|c| *c != '&').collect();
+                }
                 items.push(MenuItem {
                     id: model.command_id_at(i),
-                    label: strip_accelerator(&raw_label),
+                    label,
                     enabled: model.is_enabled_at(i) != 0,
                     separator: false,
                 });

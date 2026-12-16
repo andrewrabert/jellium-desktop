@@ -120,7 +120,17 @@ impl WebOverlay {
 
         *STARTED.lock() = Arc::downgrade(&overlay.inner);
         *overlay.inner.window_subscription.lock() =
-            Some(jfn_platform_abi::subscribe_window_changed(sync_started));
+            Some(jfn_platform_abi::subscribe_window_changed(|| {
+                if let Some(inner) = STARTED.lock().upgrade()
+                    && let Err(e) = (Self { inner }).sync()
+                {
+                    jfn_logging::log(
+                        jfn_logging::Category::Cef,
+                        jfn_logging::Level::Error,
+                        &format!("web overlay sync: {e}"),
+                    );
+                }
+            }));
 
         overlay.sync()?;
         Ok(overlay)
@@ -307,7 +317,21 @@ impl WebOverlay {
         crate::ready::on_cef_ready(
             &self.inner.session,
             Box::new(move || match operation {
-                Operation::Probe { cycle, url } => probe(&overlay, cycle, &url),
+                Operation::Probe { cycle, url } => {
+                    cancel_probe_on_ui();
+                    let Some(handler) = overlay.inner.deferred_navigation.on_event.get().cloned()
+                    else {
+                        return;
+                    };
+                    let probe = crate::server_probe::Probe::start(
+                        &overlay.inner.session,
+                        &url,
+                        Box::new(move |base| {
+                            handler(crate::WebEvent::ProbeFinished { cycle, base });
+                        }),
+                    );
+                    *PROBE.lock() = Some(probe);
+                }
                 Operation::CancelProbe => cancel_probe_on_ui(),
                 Operation::Navigate { navigation, url } => overlay.navigate_on_ui(navigation, &url),
                 Operation::Abandon { navigation } => overlay.abandon_on_ui(navigation),
@@ -521,18 +545,6 @@ pub(crate) fn with_current_client<R>(f: impl FnOnce(&Inner) -> R) -> Option<R> {
         .flatten()
 }
 
-fn sync_started() {
-    if let Some(inner) = STARTED.lock().upgrade()
-        && let Err(e) = (WebOverlay { inner }).sync()
-    {
-        jfn_logging::log(
-            jfn_logging::Category::Cef,
-            jfn_logging::Level::Error,
-            &format!("web overlay sync: {e}"),
-        );
-    }
-}
-
 enum Operation {
     Probe {
         cycle: u64,
@@ -553,19 +565,6 @@ fn cancel_probe_on_ui() {
     if let Some(previous) = previous {
         previous.cancel_on_ui();
     }
-}
-
-fn probe(overlay: &WebOverlay, cycle: u64, url: &str) {
-    cancel_probe_on_ui();
-    let Some(handler) = overlay.inner.deferred_navigation.on_event.get().cloned() else {
-        return;
-    };
-    let probe = crate::server_probe::Probe::start(
-        &overlay.inner.session,
-        url,
-        Box::new(move |base| handler(crate::WebEvent::ProbeFinished { cycle, base })),
-    );
-    *PROBE.lock() = Some(probe);
 }
 
 /// The in-flight probe, kept alive for the length of the request it made.

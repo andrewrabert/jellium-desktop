@@ -5,20 +5,6 @@ use super::Inner;
 use crate::paint_scheduler::Verdict;
 use crate::platform_ops::{PaintFrame, PhysicalSize, Superseded};
 
-/// Borrow CEF's `OnPaint` buffer as pixels. `None` when the frame is unusable.
-fn software_pixels<'a>(buffer: *const u8, w: i32, h: i32) -> Option<&'a [u8]> {
-    if buffer.is_null() || w <= 0 || h <= 0 {
-        return None;
-    }
-    let len = usize::try_from(w)
-        .ok()?
-        .checked_mul(usize::try_from(h).ok()?)?
-        .checked_mul(4)?;
-    // SAFETY: CEF guarantees `buffer` covers `w * h * 4` bytes for the
-    // duration of this callback.
-    Some(unsafe { std::slice::from_raw_parts(buffer, len) })
-}
-
 impl Inner {
     pub(crate) fn view_size(&self) -> (i32, i32) {
         (
@@ -46,9 +32,17 @@ impl Inner {
         w: i32,
         h: i32,
     ) {
-        let Some(pixels) = software_pixels(buffer, w, h) else {
+        if buffer.is_null() || w <= 0 || h <= 0 {
+            return;
+        }
+        let Some(len) = usize::try_from(w)
+            .ok()
+            .and_then(|w| w.checked_mul(usize::try_from(h).ok()?))
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
             return;
         };
+        let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
         let size = PhysicalSize { w, h };
         if is_popup {
             if !matches!(
