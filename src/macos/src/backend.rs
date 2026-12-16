@@ -475,11 +475,11 @@ struct NowPlayingSink;
 
 impl jfn_platform_abi::MediaSink for NowPlayingSink {
     fn start(&self, _instance: &jfn_platform_abi::Instance) {
-        jfn_macos_sink::jfn_macos_sink_start();
+        crate::sink::jfn_macos_sink_start();
     }
 
     fn stop(&self) -> std::thread::Result<()> {
-        jfn_macos_sink::jfn_macos_sink_stop()
+        crate::sink::jfn_macos_sink_stop()
     }
 }
 

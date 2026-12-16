@@ -2402,21 +2402,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jfn-instance-ipc"
-version = "0.1.0-dev"
-dependencies = [
- "interprocess",
- "jfn-paths",
- "jfn-platform-abi",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "jfn-jellyfin"
 version = "0.1.0-dev"
 dependencies = [
@@ -2477,6 +2462,7 @@ dependencies = [
 name = "jfn-macos"
 version = "0.1.0-dev"
 dependencies = [
+ "block2",
  "cef",
  "dispatch2",
  "jfn-cef",
@@ -2484,36 +2470,23 @@ dependencies = [
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-logging",
- "jfn-macos-sink",
  "jfn-mpv",
  "jfn-platform-abi",
  "jfn-playback",
  "libc",
+ "libloading 0.9.1",
  "nix",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
  "objc2-io-kit",
+ "objc2-media-player",
  "objc2-metal",
  "objc2-quartz-core",
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "jfn-macos-sink"
-version = "0.1.0-dev"
-dependencies = [
- "block2",
- "jfn-playback",
- "libloading 0.9.1",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "objc2-media-player",
  "tracing",
 ]
 
@@ -2583,12 +2556,12 @@ dependencies = [
  "iced_runtime",
  "iced_wgpu",
  "iced_widget",
+ "interprocess",
  "jfn-cef",
  "jfn-color",
  "jfn-config",
  "jfn-gpu-paint",
  "jfn-input",
- "jfn-instance-ipc",
  "jfn-jellyfin",
  "jfn-linux-util",
  "jfn-logging",
@@ -2605,10 +2578,12 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "wgpu",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2647,7 +2622,6 @@ dependencies = [
  "jfn-input",
  "jfn-platform-abi",
  "jfn-playback",
- "jfn-windows-sink",
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
  "tokio",
@@ -2655,16 +2629,6 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "jfn-windows-sink"
-version = "0.1.0-dev"
-dependencies = [
- "jfn-playback",
- "tracing",
- "windows",
- "windows-core",
 ]
 
 [[package]]

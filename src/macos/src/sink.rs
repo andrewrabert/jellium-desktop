@@ -1,13 +1,11 @@
 //! macOS Now Playing / `MPRemoteCommandCenter` sink. The shared
 //! [`jfn_playback::sink_core`] harness owns the event queue and consumer
-//! thread; this crate supplies a [`MacosSink`] whose `deliver` drives
+//! thread; this module supplies a [`MacosSink`] whose `deliver` drives
 //! `MPNowPlayingInfoCenter`. Inbound `MPRemoteCommand` callbacks dispatch via
 //! [`sink_core::execute`] / [`sink_core::seek_to_ms`].
 //!
 //! All UI updates run on the consumer thread; `MPNowPlayingInfoCenter`
 //! mutations are performed there.
-
-#![cfg(target_os = "macos")]
 
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;

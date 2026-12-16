@@ -23,6 +23,8 @@ mod menu;
 mod mpv_host;
 #[cfg(target_os = "macos")]
 mod ns_menu;
+#[cfg(target_os = "macos")]
+mod sink;
 
 #[cfg(target_os = "macos")]
 pub use backend::*;
