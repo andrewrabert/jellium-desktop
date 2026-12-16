@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jfn_color::Rgb;
 use jfn_input::PointerFocus;
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
@@ -24,7 +25,8 @@ use jfn_platform_abi::{
 };
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot, watch};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
@@ -61,6 +63,7 @@ pub(crate) enum Command {
     SetFullscreen(bool),
     ToggleFullscreen,
     SetCursor(CursorShape),
+    SetCaptionColor(Rgb),
     OpenMenu {
         handle: MenuHandle,
         pending: Pending,
@@ -71,11 +74,23 @@ pub(crate) enum Command {
 }
 
 /// The window once its thread has created it.
+#[derive(Clone)]
 struct Live {
     /// The HWND, kept as an integer so [`HostWindow`] is `Send + Sync`.
     hwnd: isize,
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<Option<Sample>>,
+}
+
+impl Live {
+    fn post(&self, command: Command) -> Result<(), Command> {
+        self.commands.send(command).map_err(|e| e.0)?;
+        let hwnd = HWND(self.hwnd as *mut std::ffi::c_void);
+        if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_JFN_COMMAND, WPARAM(0), LPARAM(0)) } {
+            tracing::error!(target: "platform", "window command wake: {e}");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -143,17 +158,28 @@ impl HostWindow {
         self.live.get().map(|live| live.hwnd as i64)
     }
 
-    /// Queues `command` for the window thread and wakes it. A command the
-    /// thread can no longer take comes back in the error.
     pub(crate) fn post(&self, command: Command) -> Result<(), Command> {
-        let Some(live) = self.live.get() else {
-            return Err(command);
-        };
-        live.commands.send(command).map_err(|e| e.0)?;
-        let hwnd = HWND(live.hwnd as *mut std::ffi::c_void);
-        if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_JFN_COMMAND, WPARAM(0), LPARAM(0)) } {
-            tracing::error!(target: "platform", "window command wake: {e}");
+        match self.live.get() {
+            Some(live) => live.post(command),
+            None => Err(command),
         }
+    }
+
+    pub(crate) fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        mut theme_color: watch::Receiver<Rgb>,
+    ) -> Result<(), NoHostWindow> {
+        let live = self.live.get().ok_or(NoHostWindow)?.clone();
+        theme_color.mark_changed();
+        rt.spawn(async move {
+            while theme_color.changed().await.is_ok() {
+                let color = *theme_color.borrow_and_update();
+                if live.post(Command::SetCaptionColor(color)).is_err() {
+                    return;
+                }
+            }
+        });
         Ok(())
     }
 
@@ -293,6 +319,7 @@ impl WindowThreadState {
                     self.cursor.set(shape);
                     crate::input::set_cursor(shape);
                 }
+                Command::SetCaptionColor(color) => set_caption_color(hwnd, color),
                 Command::OpenMenu { handle, pending } => {
                     crate::menu::open(self, hwnd, handle, pending);
                 }
@@ -356,6 +383,19 @@ impl WindowThreadState {
         };
         unsafe { SetWindowPlacement(hwnd, &placement) }
     }
+}
+
+fn set_caption_color(hwnd: HWND, color: Rgb) {
+    let [_, r, g, b] = color.packed().to_be_bytes();
+    let colorref = COLORREF(u32::from_be_bytes([0, b, g, r]));
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&colorref).cast(),
+            size_of::<COLORREF>() as u32,
+        )
+    };
 }
 
 unsafe fn user_data<'a>(hwnd: HWND) -> Option<&'a WindowThreadState> {

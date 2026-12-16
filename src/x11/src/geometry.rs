@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use jfn_color::Rgb;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::shape::{ConnectionExt as _, SK as ShapeSk, SO as ShapeSo};
@@ -73,31 +74,6 @@ pub fn request_resync() {
 pub fn set_parent_fullscreen(fs: bool) {
     apply_toplevel_fullscreen(fs);
     request_resync();
-}
-
-/// Paints `rgb` behind the app window and the video plane and clears both, so
-/// the strip a resize exposes carries the theme colour rather than the stale
-/// texture beneath it.
-///
-/// Both windows are created at the root's depth, so `rgb` is the pixel value
-/// directly.
-pub fn set_theme_color(rgb: u32) {
-    let Some(conn) = crate::x11_state::x11rb_conn() else {
-        return;
-    };
-    let Some(host) = crate::x11_state::host() else {
-        return;
-    };
-    let aux = ChangeWindowAttributesAux::new().background_pixel(rgb & 0x00FF_FFFF);
-    for window in [host.toplevel, host.video_host] {
-        if window == 0 {
-            continue;
-        }
-        let _ = conn.change_window_attributes(window, &aux);
-        // A zero width/height clears to the window's far edge.
-        let _ = conn.clear_area(false, window, 0, 0, 0, 0);
-    }
-    let _ = conn.flush();
 }
 
 fn apply_toplevel_fullscreen(fs: bool) {
@@ -190,6 +166,7 @@ struct GeoWork {
     sync_counter: u32,
     sync_pending: Option<(i32, u32)>,
     sync_armed: bool,
+    theme_color: watch::Receiver<Rgb>,
 }
 
 impl GeoWork {
@@ -209,6 +186,7 @@ impl GeoWork {
             sync_counter: crate::x11_state::host().map_or(0, |h| h.sync_counter),
             sync_pending: None,
             sync_armed: false,
+            theme_color: watch::channel(Rgb::from_packed(0)).1,
         }
     }
 
@@ -483,6 +461,7 @@ fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
                     record.top_physical = top_physical;
                 }
             }
+            GeometryCommand::FollowThemeColor(theme_color) => work.theme_color = theme_color,
         }
     }
     work.publish_windows();
@@ -882,6 +861,15 @@ impl GeoLoop {
         self.raise_to(Pending::Restack);
     }
 
+    fn set_background(&self, color: Rgb) {
+        let aux = ChangeWindowAttributesAux::new().background_pixel(color.packed());
+        for window in [self.parent, self.video_host] {
+            let _ = self.conn.change_window_attributes(window, &aux);
+            let _ = self.conn.clear_area(false, window, 0, 0, 0, 0);
+        }
+        let _ = self.conn.flush();
+    }
+
     fn shutdown(&mut self) {
         if let Err(e) = self.conn.unmap_window(self.parent) {
             tracing::error!(target: "Platform", "geometry: unmap on shutdown: {e}");
@@ -1095,6 +1083,10 @@ fn geometry_thread_body(
                 () = shutdown_fanned_out(&mut shutdown) => state.shutdown(),
                 () = stop.notified() => state.shutdown(),
                 () = RESYNC.notified() => state.on_resync(),
+                Ok(()) = state.work.theme_color.changed() => {
+                    let color = *state.work.theme_color.borrow_and_update();
+                    state.set_background(color);
+                }
             }
             if matches!(state.phase, Phase::Stopping) {
                 break;

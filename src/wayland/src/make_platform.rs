@@ -281,30 +281,13 @@ impl Platform for WaylandPlatform {
         jfn_linux_util::idle_inhibit::set(level as u32);
     }
 
-    fn set_theme_color(&self, rgb: u32) {
-        let r = ((rgb >> 16) & 0xFF) as u8;
-        let g = ((rgb >> 8) & 0xFF) as u8;
-        let b = (rgb & 0xFF) as u8;
-
-        self.rt().root().set_background_color(r, g, b);
-
-        #[cfg(feature = "kde-palette")]
-        {
-            // hex string "#RRGGBB\0".
-            let mut hex: [u8; 8] = [0; 8];
-            hex[0] = b'#';
-            let hexdigit = |c: u8| if c < 10 { b'0' + c } else { b'a' + (c - 10) };
-            hex[1] = hexdigit((r >> 4) & 0xF);
-            hex[2] = hexdigit(r & 0xF);
-            hex[3] = hexdigit((g >> 4) & 0xF);
-            hex[4] = hexdigit(g & 0xF);
-            hex[5] = hexdigit((b >> 4) & 0xF);
-            hex[6] = hexdigit(b & 0xF);
-            hex[7] = 0;
-            if let Ok(hex) = std::ffi::CStr::from_bytes_with_nul(&hex) {
-                crate::kde_palette::set_color(self.rt(), r, g, b, hex);
-            }
-        }
+    fn follow_theme_color(
+        &self,
+        _rt: &tokio::runtime::Handle,
+        mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) {
+        theme_color.mark_changed();
+        self.rt().root().follow_theme_color(theme_color);
     }
 
     fn window_decorations_supported(&self) -> bool {

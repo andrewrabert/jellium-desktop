@@ -7,11 +7,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+use jfn_color::Rgb;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -217,8 +218,8 @@ impl RootShared {
         self.send(WindowCommand::Minimize);
     }
 
-    pub(crate) fn set_background_color(&self, r: u8, g: u8, b: u8) {
-        self.send(WindowCommand::SetBackground([r, g, b]));
+    pub(crate) fn follow_theme_color(&self, theme_color: watch::Receiver<Rgb>) {
+        self.send(WindowCommand::FollowThemeColor(theme_color));
     }
 
     pub(crate) fn request_present(&self) {
@@ -266,6 +267,7 @@ struct RootState {
     viewport: WpViewport,
     bg_buffer: Option<SlotBuffer>,
     bg: [u8; 3],
+    theme_color: watch::Receiver<Rgb>,
     // Held alive so the compositor keeps delivering preferred_scale.
     #[allow(dead_code)]
     frac_mgr: Option<WpFractionalScaleManagerV1>,
@@ -499,6 +501,20 @@ impl RootState {
         crate::wl_state::damage_all(self.surface());
     }
 
+    fn set_theme_color(&mut self, color: Rgb) {
+        let [_, r, g, b] = color.packed().to_be_bytes();
+        let bg = [r, g, b];
+        if bg != self.bg {
+            self.bg = bg;
+            if let (Some(size), Some(present)) = (self.current_size, self.present) {
+                self.rebuild_background(size.w(), size.h(), present);
+                self.rt.root().request_present();
+            }
+        }
+        #[cfg(feature = "kde-palette")]
+        crate::kde_palette::set_color(self.rt, color);
+    }
+
     fn attach_background(&self) {
         let Some(buf) = self.bg_buffer.as_ref() else {
             return;
@@ -554,9 +570,7 @@ enum WindowCommand {
     Fullscreen(ModeRequest),
     Maximized(ModeRequest),
     Minimize,
-    /// Applied on the root thread, which owns the surface, so the background
-    /// rebuild lands in the single owner commit.
-    SetBackground([u8; 3]),
+    FollowThemeColor(watch::Receiver<Rgb>),
     #[cfg(feature = "kde-palette")]
     SetTitlebarPalette(String),
 }
@@ -613,19 +627,7 @@ fn apply_command(state: &mut RootState, cmd: WindowCommand) {
             }
         }
         WindowCommand::Minimize => state.window.set_minimized(),
-        WindowCommand::SetBackground(bg) => {
-            if bg != state.bg {
-                state.bg = bg;
-                // current_size is only set once presented, so the capability
-                // is present too; requiring it keeps the buffer attach behind
-                // an ack.
-                if let (Some(size), Some(present)) = (state.current_size, state.present) {
-                    state.rebuild_background(size.w(), size.h(), present);
-                    // Apply via the single owner commit, not a standalone one.
-                    state.rt.root().request_present();
-                }
-            }
-        }
+        WindowCommand::FollowThemeColor(theme_color) => state.theme_color = theme_color,
         #[cfg(feature = "kde-palette")]
         WindowCommand::SetTitlebarPalette(path) => {
             if let Some(p) = &state.palette {
@@ -807,6 +809,7 @@ pub async fn ensure_started(rt: &'static WlRuntime) {
         viewport,
         bg_buffer: None,
         bg: BG,
+        theme_color: watch::channel(Rgb::from_packed(0)).1,
         frac_mgr,
         frac_scale,
         current_size: None,
@@ -1021,6 +1024,11 @@ async fn drive(
         };
         tokio::select! {
             () = root.wake.notified() => drop(guard),
+            Ok(()) = state.theme_color.changed() => {
+                drop(guard);
+                let color = *state.theme_color.borrow_and_update();
+                state.set_theme_color(color);
+            }
             ready = fd.readable() => {
                 let mut ready = ready.map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
                 match guard.read() {

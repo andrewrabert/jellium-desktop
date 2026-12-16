@@ -5,6 +5,8 @@
 
 use parking_lot::Mutex;
 
+use crate::types::{PlaybackEvent, PlaybackEventKind};
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct ChromeState {
     pub video_active: bool,
@@ -25,6 +27,16 @@ pub fn set_video_active(active: bool) {
 
 pub fn set_osd_visible(visible: bool) {
     update(|s| s.osd_visible = visible);
+}
+
+pub(crate) fn deliver(ev: &PlaybackEvent) {
+    match ev.kind {
+        PlaybackEventKind::Finished | PlaybackEventKind::Canceled | PlaybackEventKind::Error => {
+            set_video_active(false);
+            set_osd_visible(false);
+        }
+        _ => {}
+    }
 }
 
 pub fn chrome_state() -> ChromeState {

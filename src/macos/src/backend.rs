@@ -36,14 +36,6 @@ use crate::init::{jfn_macos_apply_theme_color_on_main, jfn_macos_get_window};
 use crate::screen::{DisplaySerialNumber, ScreenIdentity};
 use jfn_platform_abi::{PointsToPixelsError, points_to_pixels};
 
-/// Tint AppKit fills behind mpv's CAMetalLayer / NSWindow root so the
-/// resize-gap stale-texture window (which AGENTS.md explicitly accepts
-/// over stretching) matches mpv's own background — no visible flash.
-/// Hops to the main queue when called from another thread.
-pub fn macos_set_theme_color(rgb: u32) {
-    run_on_main_async(move || jfn_macos_apply_theme_color_on_main(rgb));
-}
-
 // =====================================================================
 // IOPMLib idle inhibit. Keeps an assertion alive across calls; level==0
 // releases it. Levels: 0=None, 1=System, 2=Display.
@@ -722,8 +714,18 @@ impl Platform for MacosPlatform {
         macos_set_idle_inhibit(level as c_int);
     }
 
-    fn set_theme_color(&self, rgb: u32) {
-        macos_set_theme_color(rgb);
+    fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) {
+        theme_color.mark_changed();
+        rt.spawn(async move {
+            while theme_color.changed().await.is_ok() {
+                let color = *theme_color.borrow_and_update();
+                run_on_main_async(move || jfn_macos_apply_theme_color_on_main(color.packed()));
+            }
+        });
     }
 
     fn clipboard_read_text_async(&self, on_done: OnText) {

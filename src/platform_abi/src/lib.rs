@@ -619,7 +619,11 @@ pub trait Platform: Send + Sync {
 
     fn set_cursor(&self, shape: cursor::CursorShape);
     fn set_idle_inhibit(&self, level: IdleInhibitLevel);
-    fn set_theme_color(&self, rgb: u32);
+    fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    );
 
     /// Whether the window-decorations setting (client-side vs server-side
     /// titlebar) applies on this platform. Gates the settings UI entry; the

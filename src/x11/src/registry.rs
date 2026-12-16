@@ -207,7 +207,9 @@ pub enum GeometryCommand {
         overlay: jfn_platform_abi::Overlay,
     },
     /// Destroy the window for a freed id (its actor is already stopped).
-    Destroy { id: SurfaceId },
+    Destroy {
+        id: SurfaceId,
+    },
     /// Set the surface's visibility (the FSM folds it into map/unmap).
     SetVisibility {
         id: SurfaceId,
@@ -215,9 +217,15 @@ pub enum GeometryCommand {
     },
     /// Reserve `top_physical` pixels at the top of the window for the shell
     /// overlay; the surface is placed and sized below them.
-    SetTopInset { id: SurfaceId, top_physical: c_int },
+    SetTopInset {
+        id: SurfaceId,
+        top_physical: c_int,
+    },
     /// Mark a surface externally presented: empty input region, no grab.
-    SetExternal { id: SurfaceId },
+    SetExternal {
+        id: SurfaceId,
+    },
+    FollowThemeColor(watch::Receiver<jfn_color::Rgb>),
 }
 
 static QUEUE: OnceLock<UnboundedSender<GeometryCommand>> = OnceLock::new();

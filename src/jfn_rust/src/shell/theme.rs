@@ -25,13 +25,8 @@ impl Default for Theme {
     }
 }
 
-/// The buffered theme colour jellyfin-web last reported, [`BACKGROUND`] until
-/// it unlocks. The titlebar and the modal backdrop both paint it.
-pub fn chrome_background() -> Color {
-    from_rgb(jfn_color::theme::jfn_theme_color_current())
-}
-
-pub(crate) const fn from_rgb(value: u32) -> Color {
+pub(crate) const fn from_rgb(color: jfn_color::Rgb) -> Color {
+    let value = color.packed();
     rgb(
         ((value >> 16) & 0xff) as u8,
         ((value >> 8) & 0xff) as u8,

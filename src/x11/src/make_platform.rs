@@ -225,8 +225,15 @@ impl Platform for X11Platform {
     // the geometry and input threads own their own loops
     fn pump(&self) {}
 
-    fn set_theme_color(&self, rgb: u32) {
-        crate::geometry::set_theme_color(rgb);
+    fn follow_theme_color(
+        &self,
+        _rt: &tokio::runtime::Handle,
+        mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) {
+        theme_color.mark_changed();
+        let _ = crate::registry::enqueue(crate::registry::GeometryCommand::FollowThemeColor(
+            theme_color,
+        ));
     }
 
     fn set_cursor(&self, shape: CursorShape) {

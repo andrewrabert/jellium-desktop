@@ -9,9 +9,11 @@ use std::sync::Arc;
 use crate::instance_ipc::jfn::{Request, Response};
 use crate::instance_ipc::{Listener, Start, Stream};
 use crate::shell::metadata::ApplicationMetadata;
+use crate::theme_color::ThemeColor;
 use clap::Parser;
 use jfn_cef::version::CefVersion;
 use jfn_cef::{APP_VERSION_FULL, BrowserCef, InitializedCef, LoadedCef, ProcessDispatch};
+use jfn_color::Rgb;
 use jfn_logging::{Category, Level};
 use jfn_platform_abi::{
     IdleInhibitLevel, Instance, MpvScreen, Platform, WindowGeometry, WindowStateError,
@@ -457,9 +459,6 @@ fn joined(thread: &'static str, result: std::thread::Result<()>) -> Result<(), C
 
 fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoordination {
     jfn_playback::idle_inhibit_sink::jfn_playback_set_idle_inhibit_handler(Some(h_idle_inhibit));
-    jfn_playback::theme_color_sink::jfn_playback_set_theme_video_mode_handler(Some(
-        h_theme_video_mode,
-    ));
     jfn_playback::exec_js::jfn_playback_set_web_exec_js_handler(Some(h_web_exec_js));
     jfn_playback::browser_sink::jfn_playback_set_browsers_refresh_rate_handler(Some(
         h_browsers_set_refresh_rate,
@@ -829,7 +828,6 @@ impl Services {
         if let Some(host) = plat().cef_host() {
             host.stop_frame_driver();
         }
-        jfn_color::theme::jfn_theme_color_shutdown();
         *stopped = self.playback.take().map(PlaybackCoordination::stop);
         if let Err(error) = joined(
             "config save worker",
@@ -904,12 +902,17 @@ struct RunningRuntime<'a> {
     _overlay: jfn_cef::WebOverlay,
 }
 impl RunningRuntime<'_> {
-    async fn run(mut self, instance: &Instance) -> c_int {
+    async fn run(
+        mut self,
+        rt: &tokio::runtime::Handle,
+        instance: &Instance,
+        theme_color: tokio::sync::watch::Receiver<Rgb>,
+    ) -> c_int {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
             plat().media_session().start(instance);
-            if jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread() {
+            if jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread(rt, theme_color) {
                 Ok(())
             } else {
                 Err(PlaybackStartError)
@@ -1009,23 +1012,8 @@ async fn start_web_overlay(
     rt: &tokio::runtime::Handle,
     rate: Option<jfn_gpu_paint::RefreshRate>,
     cef: &CefInit,
-    user_video_bg: u32,
+    page_color: tokio::sync::watch::Sender<Rgb>,
 ) -> Result<StartedOverlay, jfn_cef::web_overlay::OverlayStartError> {
-    // Must run before the browser is created: the pre-loaded page fires its
-    // initial theme-color IPC at DOMContentLoaded.
-    let titlebar_themed = jfn_config::titlebar_theme_color();
-    unsafe {
-        jfn_color::theme::jfn_theme_color_init(
-            if titlebar_themed {
-                Some(h_theme_set_titlebar)
-            } else {
-                None
-            },
-            Some(h_theme_set_mpv_bg),
-        );
-    }
-    jfn_color::theme::jfn_theme_color_set_video_bg(user_video_bg);
-
     let manager = crate::manager::jfn_manager_prepare(rt);
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         jfn_cef::WebOverlay::start(
@@ -1039,6 +1027,7 @@ async fn start_web_overlay(
                 frame_rate: rate,
                 shared_textures: cef.shared_textures,
                 application_menu: crate::app_menu::cef_menu(),
+                page_color,
             },
         )
         .inspect(|overlay| {
@@ -1442,11 +1431,16 @@ async fn start_initialized(
     tracing::info!(target: "Main", "Platform init ok");
     jfn_platform_abi::set_about_handler(crate::shell::shell_open_about);
     jfn_platform_abi::set_client_settings_handler(crate::shell::shell_open_client_settings);
+    let theme_color = ThemeColor::new();
     let shell_started = crate::shell::shell_start(
         platform,
         Arc::clone(gpu),
-        metadata,
-        crate::app_menu::shell_actions(),
+        crate::shell::Application {
+            metadata,
+            actions: crate::app_menu::shell_actions(),
+            theme_color: theme_color.subscribe(),
+            connect_screen: theme_color.connect_screen(),
+        },
     )
     .await;
     let shell_readiness = match shell_started {
@@ -1511,7 +1505,7 @@ async fn start_initialized(
         }
     }
     log_mpv_versions();
-    run_with_cef(rt, boot, deferred, resources, opts, instance).await
+    run_with_cef(rt, boot, theme_color, deferred, resources, opts, instance).await
 }
 
 // =====================================================================
@@ -1651,9 +1645,6 @@ extern "C" fn h_idle_inhibit(level: u32) {
     };
     plat().set_idle_inhibit(lvl);
 }
-extern "C" fn h_theme_video_mode(active: bool) {
-    jfn_color::theme::jfn_theme_color_set_video_mode(active);
-}
 extern "C" fn h_web_exec_js(js: *const c_char) {
     if js.is_null() {
         return;
@@ -1676,17 +1667,12 @@ extern "C" fn h_browsers_set_refresh_rate(hz: f64) {
         tracing::error!(target: "Main", "refresh rate {hz} Hz not applied: {e}");
     }
 }
-extern "C" fn h_theme_set_titlebar(rgb: u32) {
-    plat().set_theme_color(rgb);
-}
-extern "C" fn h_theme_set_mpv_bg(hex: *const c_char) {
-    unsafe { jfn_mpv::api::jfn_mpv_set_background_color_hex(hex) };
-}
 
 /// Owns the `run_with_cef` body — invoked once by `jfn_app_main`.
 async fn run_with_cef(
     rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
+    theme_color: ThemeColor,
     deferred: Option<BrowserCef>,
     resources: &mut StartupResources<InitializedNative>,
     opts: &StartupOptions,
@@ -1694,7 +1680,10 @@ async fn run_with_cef(
 ) -> c_int {
     let mpv_raw = resources.native.get().mpv.raw();
     if jfn_config::titlebar_theme_color() {
-        plat().set_theme_color(0x0010_1010);
+        let platform = &resources.native.get().platform;
+        platform
+            .platform()
+            .follow_theme_color(rt, theme_color.subscribe());
     }
     publish_device_profile(mpv_raw);
     if let Some(runtime) = deferred {
@@ -1719,6 +1708,13 @@ async fn run_with_cef(
         tracing::error!(target: "Main", "window mode reconcile: {e}");
         return EXIT_FAILURE;
     }
+    let mpv_theme_color = theme_color.subscribe();
+    let (page_color, reported) = tokio::sync::watch::channel(*mpv_theme_color.borrow());
+    rt.spawn(theme_color.publish(
+        reported,
+        Rgb::from_packed(boot.user_video_bg),
+        crate::shell::chrome::subscribe(),
+    ));
     let Some(cef) = resources.services.cef.as_ref() else {
         tracing::error!(target: "Main", "startup invariant violated: overlay acquisition requires initialized CEF");
         return EXIT_FAILURE;
@@ -1726,7 +1722,7 @@ async fn run_with_cef(
     let StartedOverlay {
         manager_task,
         overlay,
-    } = match start_web_overlay(rt, rate, cef, boot.user_video_bg).await {
+    } = match start_web_overlay(rt, rate, cef, page_color).await {
         Ok(started) => started,
         Err(error) => {
             tracing::error!(target: "Main", "overlay startup: {error}");
@@ -1739,7 +1735,7 @@ async fn run_with_cef(
         manager_task,
         _overlay: overlay,
     }
-    .run(instance)
+    .run(rt, instance, mpv_theme_color)
     .await
 }
 

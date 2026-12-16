@@ -1,6 +1,8 @@
 //! App connection state, owned and updated by the shell actor.
+use crate::theme_color::ConnectScreen;
 use jfn_cef::Navigation;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 pub const SPINNER_FLOOR: Duration = Duration::from_secs(1);
 pub const FADE: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
@@ -267,9 +269,13 @@ impl Connection {
             self.enter(Phase::Failed { url });
         }
     }
-    pub(crate) fn frame_presented(&mut self, presented: jfn_cef::NavigationPresented) {
+    pub(crate) fn frame_presented(
+        &mut self,
+        presented: jfn_cef::NavigationPresented,
+        connect_screen: &watch::Sender<ConnectScreen>,
+    ) {
         if self.finish_navigation(presented.navigation(), Instant::now()) {
-            jfn_color::theme::jfn_theme_color_on_connect_dismissed();
+            connect_screen.send_replace(ConnectScreen::Dismissed);
         }
     }
 

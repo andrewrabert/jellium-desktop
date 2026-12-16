@@ -27,7 +27,8 @@ use crate::shell::chrome::Titlebar;
 use crate::shell::modal::{Identity, Stack, Transition};
 use crate::shell::paint::Painter;
 use crate::shell::state::{self, ChromeInputs};
-use crate::shell::theme::Theme;
+use crate::shell::theme::{self, Theme};
+use crate::theme_color::ConnectScreen;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -138,7 +139,6 @@ pub struct Channel {
     pub(crate) web_event_tx: UnboundedSender<jfn_cef::WebEvent>,
     web_event_rx: parking_lot::Mutex<Option<UnboundedReceiver<jfn_cef::WebEvent>>>,
     pub(crate) window_tx: watch::Sender<Option<jfn_platform_abi::WindowState>>,
-    pub(crate) chrome_background_tx: watch::Sender<Option<iced_core::Color>>,
     pub(crate) frame_requested: Arc<Notify>,
 }
 
@@ -165,7 +165,6 @@ impl Channel {
             web_event_tx,
             web_event_rx: parking_lot::Mutex::new(Some(web_event_rx)),
             window_tx: watch::Sender::new(None),
-            chrome_background_tx: watch::Sender::new(None),
             frame_requested: Arc::new(Notify::new()),
         }
     }
@@ -212,8 +211,7 @@ impl Actor {
         surface: SurfaceHandle,
         channel: &'static Channel,
         gpu: Arc<jfn_gpu_paint::Surfaces>,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-        actions: crate::shell::ApplicationActions,
+        application: crate::shell::Application,
         platform: jfn_platform_abi::PlatformLease,
         on_ready: oneshot::Sender<Result<(), LoopStartError>>,
     ) -> Result<Self, crate::shell::StartError> {
@@ -234,8 +232,7 @@ impl Actor {
                     &gpu,
                     channel,
                     shutdown_rx,
-                    metadata,
-                    actions,
+                    application,
                     on_ready,
                 ));
             })?;
@@ -526,7 +523,8 @@ struct Loop {
     web_event_rx: UnboundedReceiver<jfn_cef::WebEvent>,
     window_rx: watch::Receiver<Option<jfn_platform_abi::WindowState>>,
     chrome_rx: watch::Receiver<ChromeInputs>,
-    chrome_background_rx: watch::Receiver<Option<iced_core::Color>>,
+    theme_color: watch::Receiver<jfn_color::Rgb>,
+    connect_screen: watch::Sender<ConnectScreen>,
     frame_requested: Arc<Notify>,
     painter: Painter,
     model: Model,
@@ -558,8 +556,7 @@ async fn run(
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
     channel: &'static Channel,
     mut shutdown_rx: oneshot::Receiver<()>,
-    metadata: crate::shell::metadata::ApplicationMetadata,
-    actions: crate::shell::ApplicationActions,
+    application: crate::shell::Application,
     on_ready: oneshot::Sender<Result<(), LoopStartError>>,
 ) {
     let target = match wait_for_target(surface, &channel.frame_requested, &mut shutdown_rx).await {
@@ -570,7 +567,7 @@ async fn run(
             return;
         }
     };
-    let mut state = match Loop::start(surface, gpu, channel, target, metadata, actions).await {
+    let mut state = match Loop::start(surface, gpu, channel, target, application).await {
         Ok(state) => state,
         Err(error) => {
             drop(on_ready.send(Err(error)));
@@ -616,9 +613,14 @@ impl Loop {
         gpu: &Arc<jfn_gpu_paint::Surfaces>,
         channel: &'static Channel,
         target: jfn_gpu_paint::WindowTarget,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-        actions: crate::shell::ApplicationActions,
+        application: crate::shell::Application,
     ) -> Result<Self, LoopStartError> {
+        let crate::shell::Application {
+            metadata,
+            actions,
+            mut theme_color,
+            connect_screen,
+        } = application;
         let input_rx = channel
             .input_rx
             .lock()
@@ -641,7 +643,7 @@ impl Loop {
             .ok_or(LoopStartError::ReceiverUnavailable)?;
         let window_rx = channel.window_tx.subscribe();
         let chrome_rx = crate::shell::chrome::subscribe();
-        let chrome_background_rx = channel.chrome_background_tx.subscribe();
+        let chrome_background = theme::from_rgb(*theme_color.borrow_and_update());
         let (extent, web_top, basis) = initial_window()?;
         let wake = {
             let frame_requested = Arc::clone(&channel.frame_requested);
@@ -661,7 +663,7 @@ impl Loop {
             web_top,
             basis,
             theme: Theme {
-                chrome_background: crate::shell::theme::chrome_background(),
+                chrome_background,
                 ..Theme::default()
             },
         };
@@ -681,7 +683,8 @@ impl Loop {
             web_event_rx,
             window_rx,
             chrome_rx,
-            chrome_background_rx,
+            theme_color,
+            connect_screen,
             frame_requested: Arc::clone(&channel.frame_requested),
             painter,
             model,
@@ -737,7 +740,7 @@ impl Loop {
                                 connection.navigation_failed(navigation);
                             }
                             jfn_cef::WebEvent::FramePresented(presented) => {
-                                connection.frame_presented(presented);
+                                connection.frame_presented(presented, &self.connect_screen);
                             }
                         }
                         connection.flush_requests();
@@ -756,11 +759,9 @@ impl Loop {
                     Ok(()) = self.chrome_rx.changed() => {
                         self.model.inputs = *self.chrome_rx.borrow_and_update();
                     }
-                    Ok(()) = self.chrome_background_rx.changed() => {
-                        let color = *self.chrome_background_rx.borrow_and_update();
-                        if let Some(color) = color {
-                            self.model.theme.chrome_background = color;
-                        }
+                    Ok(()) = self.theme_color.changed() => {
+                        let color = *self.theme_color.borrow_and_update();
+                        self.model.theme.chrome_background = theme::from_rgb(color);
                     }
                     () = self.frame_requested.notified() => {}
                     () = due => break,

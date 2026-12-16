@@ -75,23 +75,14 @@ pub fn init(rt: &crate::runtime::WlRuntime) -> bool {
     true
 }
 
-pub fn set_color(
-    rt: &'static crate::runtime::WlRuntime,
-    r: u8,
-    g: u8,
-    b: u8,
-    hex: &std::ffi::CStr,
-) {
-    let hex_str = match hex.to_str() {
-        Ok(s) if s.len() == 7 && s.starts_with('#') => &s[1..],
-        _ => return,
-    };
+pub fn set_color(rt: &'static crate::runtime::WlRuntime, color: jfn_color::Rgb) {
+    let [_, r, g, b] = color.packed().to_be_bytes();
 
     let mut guard = rt.palette().state.lock();
     let Some(state) = guard.as_mut() else { return };
 
     let mut new_path = state.colors_dir.clone();
-    new_path.push(format!("JelliumDesktop-{hex_str}.colors"));
+    new_path.push(format!("JelliumDesktop-{:06x}.colors", color.packed()));
 
     let Ok(new_path_c) = CString::new(new_path.as_os_str().as_encoded_bytes()) else {
         return;

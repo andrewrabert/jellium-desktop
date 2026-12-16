@@ -7,8 +7,7 @@ use cef::rc::Rc;
 use cef::rc::RcImpl;
 use cef::sys::{_cef_task_t, cef_base_ref_counted_t};
 use cef::{ImplTask, Task, ThreadId, WrapTask, post_task};
-use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HGLOBAL};
-use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -78,26 +77,6 @@ impl ImplTask for ExecutionStateTask {
     fn get_raw(&self) -> *mut _cef_task_t {
         self.cef.cast()
     }
-}
-
-/// Tint the DWM titlebar so it matches the current theme color.
-/// rgb is 0x00RRGGBB; DWMWA_CAPTION_COLOR wants 0x00BBGGRR (COLORREF).
-fn win_set_theme_color(window: &HostWindow, rgb: u32) {
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    let r = (rgb >> 16) & 0xFF;
-    let g = (rgb >> 8) & 0xFF;
-    let b = rgb & 0xFF;
-    let colorref = COLORREF(r | (g << 8) | (b << 16));
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            std::ptr::from_ref(&colorref).cast(),
-            size_of::<COLORREF>() as u32,
-        )
-    };
 }
 
 /// Map IdleInhibitLevel (None=0, System=1, Display=2) to execution-state
@@ -470,8 +449,14 @@ impl Platform for WindowsPlatform {
         win_set_idle_inhibit(level as c_int);
     }
 
-    fn set_theme_color(&self, rgb: u32) {
-        win_set_theme_color(&self.window, rgb);
+    fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) {
+        if let Err(e) = self.window.follow_theme_color(rt, theme_color) {
+            tracing::error!(target: "platform", "titlebar color: {e}");
+        }
     }
 
     fn clipboard_read_text_async(&self, on_done: OnText) {

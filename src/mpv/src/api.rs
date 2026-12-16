@@ -583,13 +583,6 @@ pub fn background_color_from_reply(value: &crate::PropertyValue) -> Option<u32> 
     }
 }
 
-pub unsafe fn jfn_mpv_set_background_color_hex(hex: *const c_char) {
-    let Some(h) = (unsafe { cstr(hex) }) else {
-        return;
-    };
-    unsafe { set_str(c"background-color", h) };
-}
-
 /// Reply id carried by the [`crate::Event::SetPropertyReply`] answering
 /// [`jfn_mpv_set_startup_background_color_hex`].
 pub const STARTUP_BACKGROUND_SET_REPLY: crate::event::ReplyUserdata = 2;

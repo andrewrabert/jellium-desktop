@@ -106,11 +106,6 @@ pub fn jfn_macos_query_logical_content_size(w: *mut c_int, h: *mut c_int) -> boo
     }
 }
 
-// =====================================================================
-// Theme color apply on main thread. Called from macos_set_theme_color
-// (lib.rs) either inline (already on main) or via dispatch_async_f.
-// =====================================================================
-
 pub fn jfn_macos_apply_theme_color_on_main(rgb: u32) {
     let win = INIT_STATE.lock().window;
     unsafe { apply_theme_color_to_window(win, rgb) };
@@ -811,7 +806,6 @@ pub fn macos_init(_mpv: *mut c_void) -> Result<(), jfn_platform_abi::PlatformIni
         }
 
         // Cover AppKit fill before CEF delivers its first frame.
-        // kBgColor = 0x101010 matches src/color/src/theme.rs.
         const K_BG_COLOR: u32 = 0x101010;
         // Apply directly — we're on the main thread here. Use the lock-free
         // helper since we already hold INIT_STATE.

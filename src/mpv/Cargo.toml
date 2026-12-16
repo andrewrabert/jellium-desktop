@@ -14,7 +14,7 @@ path = "src/lib.rs"
 parking_lot.workspace = true
 jfn-color = { path = "../color" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 
 [build-dependencies]

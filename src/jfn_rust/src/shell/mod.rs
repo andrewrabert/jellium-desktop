@@ -47,6 +47,13 @@ pub struct ApplicationActions {
     ) -> Result<(), jfn_platform_abi::MenuOpenError>,
 }
 
+pub struct Application {
+    pub metadata: metadata::ApplicationMetadata,
+    pub actions: ApplicationActions,
+    pub theme_color: watch::Receiver<jfn_color::Rgb>,
+    pub connect_screen: watch::Sender<crate::theme_color::ConnectScreen>,
+}
+
 /// Owns its surface and actor.
 ///
 /// [`Shell::shutdown`] stops the actor within a
@@ -170,8 +177,7 @@ pub(crate) fn publish_no_overlay() {
 pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
-    metadata: metadata::ApplicationMetadata,
-    actions: ApplicationActions,
+    application: Application,
 ) -> Result<(Shell, Readiness), StartError> {
     static CLAIMED: OnceLock<()> = OnceLock::new();
     CLAIMED
@@ -192,7 +198,7 @@ pub async fn shell_start(
     // The shell's teardown waits, so it is awaited here on every path that
     // does not hand the shell to the caller, an unwinding one included.
     let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        attach(&mut shell, platform, gpu, metadata, actions)
+        attach(&mut shell, platform, gpu, application)
     }));
     let failed = match attached {
         Ok(Ok(readiness)) => return Ok((shell, readiness)),
@@ -213,8 +219,7 @@ fn attach(
     shell: &mut Shell,
     platform: &jfn_platform_abi::PlatformRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
-    metadata: metadata::ApplicationMetadata,
-    actions: ApplicationActions,
+    application: Application,
 ) -> Result<Readiness, StartError> {
     let plat = platform.platform();
     let surface = shell.surface;
@@ -231,8 +236,7 @@ fn attach(
         surface,
         CHANNEL.get_or_init(Channel::new),
         gpu,
-        metadata,
-        actions,
+        application,
         platform.lease(),
         ready_tx,
     )?);
@@ -240,13 +244,6 @@ fn attach(
     let refresh = jfn_gpu_paint::refresh::subscribe(refresh_changed);
     jfn_input::install_shell(Box::new(router_sink::ShellSink));
     jfn_playback::chrome::subscribe_chrome(push_playback_chrome);
-    jfn_color::theme::jfn_theme_color_subscribe(|rgb| {
-        if let Some(channel) = channel() {
-            channel
-                .chrome_background_tx
-                .send_replace(Some(theme::from_rgb(rgb)));
-        }
-    });
     let window = jfn_platform_abi::subscribe_window_changed(push_window_state);
     push_window_state();
     push_playback_chrome();
