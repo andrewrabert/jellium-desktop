@@ -431,7 +431,6 @@ impl BrowserCef {
         gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
         rt: &tokio::runtime::Handle,
         shutdown: jfn_playback::Shutdown,
-        settings: jfn_config::CurrentSettings,
         options: &InitOptions,
     ) -> Result<InitializedCef, InitError> {
         let session = std::sync::Arc::new(Session::new(rt));
@@ -443,7 +442,6 @@ impl BrowserCef {
             gpu,
             &session,
             shutdown,
-            settings,
             options,
         );
         let lease = pin.0.take().ok_or(InitError::Native)?;

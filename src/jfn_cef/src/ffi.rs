@@ -10,8 +10,6 @@ use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jfn_config::CurrentSettings;
-use jfn_paths::Directories;
 use jfn_platform_abi::DisplayBackend;
 use jfn_playback::Shutdown;
 
@@ -46,10 +44,7 @@ pub fn jfn_cef_start(loaded: LoadedCef) -> Result<ProcessDispatch, LoadError> {
     }
     let args = args::Args::new();
     let mut app = cef::App::new(JfnAppBuilder {
-        inner: JfnApp::new(HostProcess::Subprocess {
-            // Chromium authored the command line, and it names no directories.
-            directories: Directories::new(None, None),
-        }),
+        inner: JfnApp::new(HostProcess::Subprocess),
         cef: CefObject::default(),
     });
     let executed = execute_process(
@@ -88,7 +83,6 @@ pub fn jfn_cef_initialize(
     gpu: &jfn_gpu_paint::Surfaces,
     session: &Arc<Session>,
     shutdown: Shutdown,
-    settings: CurrentSettings,
     options: &crate::InitOptions,
 ) -> Result<(), crate::InitError> {
     let platform = runtime.platform();
@@ -180,7 +174,6 @@ pub fn jfn_cef_initialize(
             platform: runtime.live().clone(),
             shutdown,
             switches: pending_switches,
-            settings,
         }),
         cef: CefObject::default(),
     });

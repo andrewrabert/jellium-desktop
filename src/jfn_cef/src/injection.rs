@@ -15,6 +15,7 @@ use cef::{
 
 use crate::cef_bool::{CefBool, Refused};
 use crate::cef_string::userfree_to_string;
+use jfn_config::{Settings, SettingsError};
 use jfn_platform_abi::{MenuKind, MenuScript, WindowDecorations};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +213,8 @@ const WEB_SCRIPTS: &[InjectedScript] = &[
 const FUNCTIONS_KEY: &str = "functions";
 const SCRIPTS_KEY: &str = "scripts";
 const DEVICE_PROFILE_JSON_KEY: &str = "device_profile_json";
+const SERVER_URL_KEY: &str = "server_url";
+const SETTINGS_JSON_KEY: &str = "settings_json";
 const SHARED_TEXTURES_ENABLED_KEY: &str = "shared_textures_enabled";
 const WINDOW_DECORATIONS_KEY: &str = "window_decorations";
 const WINDOW_DECORATION_OPTIONS_KEY: &str = "window_decoration_options";
@@ -240,6 +243,10 @@ pub(crate) struct ExtraInfo {
     functions: Vec<NativeFunction>,
     scripts: Vec<InjectedScript>,
     device_profile_json: String,
+    /// The server address when the browser was created; the page is told of each
+    /// change to it since.
+    server_url: String,
+    settings_json: String,
     shared_textures_enabled: bool,
     window_decorations: Option<WindowDecorations>,
     /// Decoration modes the user may choose between; empty when the setting
@@ -270,6 +277,8 @@ impl ExtraInfo {
             functions: read_typed_list(dict, FUNCTIONS_KEY, NativeFunction::from_name)?,
             scripts: read_typed_list(dict, SCRIPTS_KEY, InjectedScript::from_name)?,
             device_profile_json: read_string(dict, DEVICE_PROFILE_JSON_KEY)?,
+            server_url: read_string(dict, SERVER_URL_KEY)?,
+            settings_json: read_string(dict, SETTINGS_JSON_KEY)?,
             shared_textures_enabled: CefBool::from(dict.bool(Some(&shared_textures)))
                 == CefBool::True,
             window_decorations,
@@ -304,12 +313,18 @@ impl ExtraInfo {
         ))
         .accepted()
         .map_err(|Refused| ExtraInfoError::Rejected(SHARED_TEXTURES_ENABLED_KEY))?;
-        CefBool::from(dict.set_string(
-            Some(&CefString::from(DEVICE_PROFILE_JSON_KEY)),
-            Some(&CefString::from(self.device_profile_json.as_str())),
-        ))
-        .accepted()
-        .map_err(|Refused| ExtraInfoError::Rejected(DEVICE_PROFILE_JSON_KEY))?;
+        for (key, value) in [
+            (DEVICE_PROFILE_JSON_KEY, &self.device_profile_json),
+            (SERVER_URL_KEY, &self.server_url),
+            (SETTINGS_JSON_KEY, &self.settings_json),
+        ] {
+            CefBool::from(dict.set_string(
+                Some(&CefString::from(key)),
+                Some(&CefString::from(value.as_str())),
+            ))
+            .accepted()
+            .map_err(|Refused| ExtraInfoError::Rejected(key))?;
+        }
         if let Some(wd) = self.window_decorations {
             CefBool::from(dict.set_string(
                 Some(&CefString::from(WINDOW_DECORATIONS_KEY)),
@@ -331,6 +346,14 @@ impl ExtraInfo {
 
     pub(crate) fn device_profile_json(&self) -> &str {
         &self.device_profile_json
+    }
+
+    pub(crate) fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
+    pub(crate) fn settings_json(&self) -> &str {
+        &self.settings_json
     }
 
     pub(crate) const fn shared_textures_enabled(&self) -> bool {
@@ -392,14 +415,16 @@ pub(crate) fn build_web(
     platform: &dyn jfn_platform_abi::Platform,
     device_profile_json: &str,
     shared_textures_enabled: bool,
-    window_decorations: Option<WindowDecorations>,
-) -> ExtraInfo {
+    settings: &Settings,
+) -> Result<ExtraInfo, SettingsError> {
     let mut extra_info = ExtraInfo {
         functions: WEB_FUNCTIONS.to_vec(),
         scripts: WEB_SCRIPTS.to_vec(),
         device_profile_json: device_profile_json.to_owned(),
+        server_url: settings.server_url().to_owned(),
+        settings_json: settings.cli_json()?,
         shared_textures_enabled,
-        window_decorations,
+        window_decorations: settings.configured_window_decorations(),
         window_decoration_options: Vec::new(),
     };
     if platform.window_decorations_supported() {
@@ -412,7 +437,7 @@ pub(crate) fn build_web(
             .copied()
             .map(InjectedScript::from_menu),
     );
-    extra_info
+    Ok(extra_info)
 }
 
 #[cfg(test)]

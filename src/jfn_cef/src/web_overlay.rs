@@ -181,6 +181,7 @@ impl WebOverlay {
         }
         let platform = runtime.platform_lease();
         let playback = config.playback.clone();
+        let settings = config.settings.clone();
         let overlay = Self {
             inner: Arc::new_cyclic(|overlay: &Weak<Overlay>| {
                 let changed = overlay.clone();
@@ -224,6 +225,13 @@ impl WebOverlay {
 
         runtime.session.rt.spawn(
             crate::web_playback::WebPlayback::new(Arc::downgrade(&overlay.inner), &playback).run(),
+        );
+        runtime.session.rt.spawn(
+            crate::web_server_address::WebServerAddress::new(
+                Arc::downgrade(&overlay.inner),
+                &settings,
+            )
+            .run(),
         );
 
         overlay.sync(&platform)?;

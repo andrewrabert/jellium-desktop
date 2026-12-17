@@ -28,6 +28,7 @@ pub mod version;
 mod web_input;
 pub mod web_overlay;
 mod web_playback;
+mod web_server_address;
 
 pub use app_menu::{ApplicationMenu, MenuModelRefused};
 pub use client::{ContextBuilderFn, ContextDispatcherFn, CreatedFn};
