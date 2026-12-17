@@ -184,29 +184,6 @@ const EXIT_FAILURE: c_int = 1;
 
 pub(crate) const DEFAULT_LOG_FILTER: &str = "info";
 
-fn init_logging(
-    log_file: Option<&Path>,
-    log_level: &str,
-    version: &CefVersion,
-    shutdown: Shutdown,
-) -> Result<RunningLog, jfn_logging::LogInitError> {
-    let filter = if log_level.is_empty() {
-        DEFAULT_LOG_FILTER
-    } else {
-        log_level
-    };
-    let log = RunningLog::start(log_file, filter, move |error| {
-        shutdown.fail_log(PlatformError::new("logging", error));
-    })?;
-
-    tracing::info!(target: "Main", "jellium-desktop {APP_VERSION_FULL}");
-    tracing::info!(target: "Main", "CEF {}", version);
-    if let Some(log_file) = log_file {
-        tracing::info!(target: "Main", "Log file: {}", log_file.display());
-    }
-    Ok(log)
-}
-
 fn log_mpv_versions(mpv: &jfn_mpv::Handle) -> Result<(), jfn_mpv::ReadError> {
     for prop in ["mpv-version", "ffmpeg-version"] {
         let version = mpv.get_property_string(prop)?;
@@ -1298,7 +1275,6 @@ struct Launch {
     cli: cli::Cli,
     directories: Directories,
     settings: Settings,
-    log: RunningLog,
     opts: StartupOptions,
     version: CefVersion,
 }
@@ -1306,10 +1282,14 @@ struct Launch {
 impl Launch {
     fn start(
         shutdown: &Shutdown,
+        log: &mut Option<RunningLog>,
         #[cfg(not(target_os = "linux"))] playback: &PlaybackCoordinator,
         #[cfg(not(target_os = "linux"))] router: &Arc<jfn_input::Router>,
         #[cfg(target_os = "macos")] shell: &shell::actor::Channel,
     ) -> Result<ControlFlow<c_int, Self>, LaunchError> {
+        let log = log.insert(RunningLog::start()?);
+        tracing::info!(target: "Main", "jellium-desktop {APP_VERSION_FULL}");
+
         #[cfg(not(target_os = "linux"))]
         let backend = crate::platform_install::prepare_early(
             playback.handle(),
@@ -1318,7 +1298,9 @@ impl Launch {
             shell.handle(),
         )?;
 
-        let cef = match LoadedCef::load()?.dispatch()? {
+        let cef = LoadedCef::load()?;
+        tracing::info!(target: "Main", "CEF {}", cef.version());
+        let cef = match cef.dispatch()? {
             ProcessDispatch::Browser(runtime) => runtime,
             ProcessDispatch::SubprocessExit(code) => return Ok(ControlFlow::Break(code)),
         };
@@ -1339,12 +1321,18 @@ impl Launch {
         let settings = Settings::load(&directories)?;
 
         let opts = StartupOptions::resolve(&cli, &settings, &directories)?;
-        let log = init_logging(
-            opts.log_file.as_deref(),
-            &opts.log_level,
-            &version,
-            shutdown.clone(),
-        )?;
+        let filter = if opts.log_level.is_empty() {
+            DEFAULT_LOG_FILTER
+        } else {
+            &opts.log_level
+        };
+        let shutdown = shutdown.clone();
+        log.reload(opts.log_file.as_deref(), filter, move |error| {
+            shutdown.fail_log(PlatformError::new("logging", error));
+        })?;
+        if let Some(log_file) = &opts.log_file {
+            tracing::info!(target: "Main", "Log file: {}", log_file.display());
+        }
         Ok(ControlFlow::Continue(Self {
             #[cfg(not(target_os = "linux"))]
             backend,
@@ -1353,7 +1341,6 @@ impl Launch {
             cli,
             directories,
             settings,
-            log,
             opts,
             version,
         }))
@@ -1518,6 +1505,7 @@ fn launch(
 
     let launch = match Launch::start(
         &shutdown,
+        log,
         #[cfg(not(target_os = "linux"))]
         &playback,
         #[cfg(not(target_os = "linux"))]
@@ -1532,7 +1520,7 @@ fn launch(
             return Ok((EXIT_FAILURE, failures));
         }
     };
-    failures.console = Some(log.insert(launch.log).console());
+    failures.console = log.as_ref().and_then(RunningLog::console);
     #[cfg(target_os = "linux")]
     match jfn_linux_util::mesa::apply_compression_workarounds(launch.version.major) {
         Ok(applied) => {

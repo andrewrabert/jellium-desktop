@@ -11,8 +11,11 @@ use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
 
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
-use tracing_subscriber::{EnvFilter, Registry, filter::LevelFilter, fmt, layer::SubscriberExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry, filter::LevelFilter, fmt, layer::SubscriberExt, reload,
+};
 
 /// Subsystem a record is attributed to; each maps to one tracing target so
 /// filter directives such as `CEF=off` or `mpv=trace` address it by name.
@@ -65,6 +68,8 @@ pub enum LogInitError {
     StderrCapture(#[source] io::Error),
     #[error(transparent)]
     Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
+    #[error("log reload: {0}")]
+    Reload(#[source] reload::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -423,10 +428,34 @@ mod imp {
 /// The log from its start to its end.
 #[must_use = "the log runs until it is ended"]
 pub struct RunningLog {
-    console: Console,
-    console_records: WorkerGuard,
+    output: reload::Handle<Box<dyn Layer<Registry> + Send + Sync>, Registry>,
+    buffered: UnboundedReceiver<BufferedRecord>,
+    console: Option<Console>,
+    console_records: Option<WorkerGuard>,
     file_records: Option<WorkerGuard>,
     stderr_capture: Option<imp::StderrCapture>,
+}
+
+struct BufferedRecord {
+    metadata: &'static tracing::Metadata<'static>,
+    fields: String,
+}
+
+struct Buffer(UnboundedSender<BufferedRecord>);
+
+impl Layer<Registry> for Buffer {
+    fn on_event(&self, event: &Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+        let mut fields = String::new();
+        if fmt::format::DefaultFields::new()
+            .format_fields(Writer::new(&mut fields), event)
+            .is_ok()
+        {
+            let _ = self.0.send(BufferedRecord {
+                metadata: event.metadata(),
+                fields,
+            });
+        }
+    }
 }
 
 const ISO_FILE_FMT: &[FormatItem<'static>] =
@@ -489,25 +518,41 @@ fn emit(category: Category, level: Level, msg: &str) {
 }
 
 impl RunningLog {
+    pub fn start() -> Result<Self, LogInitError> {
+        if tracing::dispatcher::has_been_set() {
+            return Err(LogInitError::AlreadyStarted);
+        }
+        let (sender, receiver) = unbounded_channel();
+        let buffer: Box<dyn Layer<Registry> + Send + Sync> = Box::new(Buffer(sender));
+        let (layer, output) = reload::Layer::new(buffer);
+        tracing::dispatcher::set_global_default(tracing::Dispatch::new(
+            Registry::default().with(layer),
+        ))?;
+        Ok(Self {
+            output,
+            buffered: receiver,
+            console: None,
+            console_records: None,
+            file_records: None,
+            stderr_capture: None,
+        })
+    }
+
     /// `on_failure` takes every later logging failure, on the thread it happens on.
     /// It must not log; [`Self::console`] is where it can be printed.
     ///
     /// # Errors
-    /// Fails when logging has already started, the filter is malformed, or the
-    /// console or the file cannot be written to.
-    pub fn start(
+    pub fn reload(
+        &mut self,
         path: Option<&Path>,
         filter: &str,
         on_failure: impl Fn(LogFailure) + Send + Sync + 'static,
-    ) -> Result<Self, LogInitError> {
+    ) -> Result<(), LogInitError> {
         let filter = if filter.trim().is_empty() {
             "info"
         } else {
             filter
         };
-        if tracing::dispatcher::has_been_set() {
-            return Err(LogInitError::AlreadyStarted);
-        }
         let env_filter = EnvFilter::try_new(filter).map_err(|source| LogInitError::Filter {
             filter: filter.to_owned(),
             source,
@@ -562,13 +607,8 @@ impl RunningLog {
                 on_failure: Arc::clone(&on_failure),
             });
 
-        let subscriber = Registry::default().with(env_filter).with(console_layer);
-
-        // Add file layer conditionally without changing the subscriber type
-        // for the install call. SubscriberExt::with returns a new type each
-        // time, so we use boxed dispatch.
-        let dispatch: tracing::Dispatch = if let Some(file_nb) = file_nb {
-            let file_layer = fmt::layer()
+        let file_layer = file_nb.map(|file_nb| {
+            fmt::layer()
                 .event_format(FileFormat {
                     on_failure: Arc::clone(&on_failure),
                 })
@@ -576,28 +616,43 @@ impl RunningLog {
                     writer: LogQueue(file_nb),
                     failure: LogFailure::File,
                     on_failure: Arc::clone(&on_failure),
-                });
-            subscriber.with(file_layer).into()
-        } else {
-            subscriber.into()
-        };
+                })
+        });
 
-        tracing::dispatcher::set_global_default(dispatch)?;
+        self.output
+            .reload(
+                env_filter
+                    .and_then(console_layer)
+                    .and_then(file_layer)
+                    .boxed(),
+            )
+            .map_err(LogInitError::Reload)?;
+        while let Ok(record) = self.buffered.try_recv() {
+            let fields = record.metadata.fields();
+            if let Some(field) = fields.field("message")
+                && tracing::dispatcher::get_default(|dispatch| dispatch.enabled(record.metadata))
+            {
+                let message: &str = &record.fields;
+                tracing::Event::dispatch(
+                    record.metadata,
+                    &fields.value_set(&[(&field, Some(&message as &dyn tracing::Value))]),
+                );
+            }
+        }
 
         let stderr_capture =
             imp::StderrCapture::start(on_failure).map_err(LogInitError::StderrCapture)?;
 
-        Ok(Self {
-            console,
-            console_records: console_guard,
-            file_records: file_guard,
-            stderr_capture,
-        })
+        self.console = Some(console);
+        self.console_records = Some(console_guard);
+        self.file_records = file_guard;
+        self.stderr_capture = stderr_capture;
+        Ok(())
     }
 
     /// Where a failure the log cannot carry is printed. It outlives the log.
     #[must_use]
-    pub fn console(&self) -> Console {
+    pub fn console(&self) -> Option<Console> {
         self.console.clone()
     }
 

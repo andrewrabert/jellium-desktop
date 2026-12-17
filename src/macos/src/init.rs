@@ -944,11 +944,11 @@ pub(crate) fn macos_early_init(
         // Subprocesses (GPU, renderer): hide from Dock and skip menu setup.
         let subproc = std::env::var_os("JELLYFIN_CEF_SUBPROCESS").is_some();
         if subproc {
-            set_activation_policy(app_obj, NSApplicationActivationPolicy::Prohibited)?;
+            set_activation_policy(app_obj, NSApplicationActivationPolicy::Prohibited);
             return Ok(None);
         }
 
-        set_activation_policy(app_obj, NSApplicationActivationPolicy::Regular)?;
+        set_activation_policy(app_obj, NSApplicationActivationPolicy::Regular);
 
         // Disable AppKit's automatic Edit-menu inserts (Dictation,
         // Character Palette) so a plain "e" can't trigger them.
@@ -1111,18 +1111,10 @@ pub(crate) fn macos_early_init(
     }
 }
 
-unsafe fn set_activation_policy(
-    app: *mut AnyObject,
-    policy: NSApplicationActivationPolicy,
-) -> Result<(), PlatformInitError> {
+unsafe fn set_activation_policy(app: *mut AnyObject, policy: NSApplicationActivationPolicy) {
     let accepted: bool = unsafe { msg_send![app, setActivationPolicy: policy] };
-    if accepted {
-        Ok(())
-    } else {
-        Err(PlatformInitError::backend(
-            "macOS activation policy",
-            "AppKit refused it",
-        ))
+    if !accepted {
+        tracing::warn!(target: "Platform", "macOS activation policy {policy:?}: AppKit refused it");
     }
 }
 
