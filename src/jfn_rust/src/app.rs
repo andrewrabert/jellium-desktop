@@ -17,7 +17,9 @@ use clap::Parser;
 use jfn_cef::version::CefVersion;
 use jfn_cef::{APP_VERSION_FULL, BrowserCef, InitializedCef, LoadedCef, ProcessDispatch};
 use jfn_color::Rgb;
-use jfn_logging::{Category, Console, Level};
+use jfn_config::{CurrentSettings, Settings, SettingsWriter};
+use jfn_logging::{Category, Console, Level, RunningLog};
+use jfn_paths::Directories;
 use jfn_platform_abi::{
     DisplayBackend, IdleInhibitLevel, Instance, LivePlatform, MpvScreen, Platform, PlatformError,
     PlatformInitError, WindowChanges, WindowDecorations, WindowGeometry, WindowStateError,
@@ -99,8 +101,6 @@ enum LaunchError {
     VersionOutput(#[source] std::io::Error),
     #[error(transparent)]
     VersionInfo(#[from] jfn_mpv::probe::VersionInfoError),
-    #[error("config directory: {0}")]
-    ConfigDir(#[source] std::io::Error),
     #[error(transparent)]
     Settings(#[from] jfn_config::SettingsError),
     #[error(transparent)]
@@ -189,13 +189,13 @@ fn init_logging(
     log_level: &str,
     version: &CefVersion,
     shutdown: Shutdown,
-) -> Result<Console, jfn_logging::LogInitError> {
+) -> Result<RunningLog, jfn_logging::LogInitError> {
     let filter = if log_level.is_empty() {
         DEFAULT_LOG_FILTER
     } else {
         log_level
     };
-    let console = jfn_logging::jfn_log_init(log_file, filter, move |error| {
+    let log = RunningLog::start(log_file, filter, move |error| {
         shutdown.fail_log(PlatformError::new("logging", error));
     })?;
 
@@ -204,7 +204,7 @@ fn init_logging(
     if let Some(log_file) = log_file {
         tracing::info!(target: "Main", "Log file: {}", log_file.display());
     }
-    Ok(console)
+    Ok(log)
 }
 
 fn log_mpv_versions(mpv: &jfn_mpv::Handle) -> Result<(), jfn_mpv::ReadError> {
@@ -218,17 +218,17 @@ fn log_mpv_versions(mpv: &jfn_mpv::Handle) -> Result<(), jfn_mpv::ReadError> {
 async fn setup_mpv_environment(
     backend: &dyn Platform,
     gpu: &jfn_gpu_paint::Surfaces,
+    directories: &Directories,
+    decorations: Option<WindowDecorations>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-    let mpv_home = jfn_paths::mpv_home()
+    let mpv_home = directories
+        .mpv_home()
         .map_err(|e| jfn_platform_abi::PlatformInitError::backend("mpv config directory", e))?;
     unsafe {
         std::env::set_var("MPV_HOME", &mpv_home);
     }
 
-    backend
-        .mpv_host()
-        .prepare(jfn_config::configured_window_decorations(), gpu)
-        .await
+    backend.mpv_host().prepare(decorations, gpu).await
 }
 
 /// The boot wait's state: one turn drains mpv's queue into it.
@@ -368,8 +368,12 @@ enum DeviceProfileError {
     Json(#[from] serde_json::Error),
 }
 
-fn device_profile(mpv: &MpvRuntime) -> Result<String, DeviceProfileError> {
+fn device_profile(
+    mpv: &MpvRuntime,
+    settings: &CurrentSettings,
+) -> Result<String, DeviceProfileError> {
     let capabilities = jfn_mpv::capabilities::query(mpv.handle()?.as_ref())?;
+    let force_transcoding = settings.read(Settings::force_transcoding);
     let decoders: Vec<jfn_jellyfin::Codec> = capabilities
         .decoders
         .into_iter()
@@ -387,7 +391,7 @@ fn device_profile(mpv: &MpvRuntime) -> Result<String, DeviceProfileError> {
         &capabilities.demuxers,
         "Jellium Desktop",
         APP_VERSION_FULL,
-        jfn_config::force_transcoding(),
+        force_transcoding,
     )?;
     tracing::info!(target: "Main", "Device profile: {profile}");
     Ok(profile)
@@ -399,6 +403,8 @@ fn initialize_cef(
     runtime: BrowserCef,
     native: &InitializedNative,
     shutdown: Shutdown,
+    settings: CurrentSettings,
+    directories: &Directories,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
     let InitializedNative { platform, gpu, .. } = native;
@@ -411,10 +417,12 @@ fn initialize_cef(
         gpu,
         rt,
         shutdown,
+        settings,
         &jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
             remote_debugging_port: opts.remote_debugging_port,
             disable_gpu_compositing: !shared_textures,
+            root_cache_path: directories.cache_dir()?,
         },
     )?;
     tracing::info!(target: "Main",
@@ -914,7 +922,7 @@ struct Services {
     fonts: Option<crate::shell::FontWarmup>,
     cef: Option<CefInit>,
     shell: Option<crate::shell::Shell>,
-    settings: Option<jfn_config::SettingsWriter>,
+    settings: Option<SettingsWriter>,
     playback: Option<PlaybackCoordination>,
 }
 impl Services {
@@ -1054,6 +1062,7 @@ struct RunningRuntime<'a> {
     resources: &'a mut StartupResources<InitializedNative>,
     manager_task: ManagerTask,
     playback: CoordinatorHandle,
+    settings: CurrentSettings,
     _overlay: jfn_cef::WebOverlay,
 }
 impl RunningRuntime<'_> {
@@ -1074,12 +1083,21 @@ impl RunningRuntime<'_> {
             self.playback.shutdown().request();
         }
         backend.run_main_loop().await;
-        let geometry =
-            WindowGeometryController::new(backend).persist(self.playback.snapshot().screen);
+        let saved_geometry = self
+            .settings
+            .read(|settings| settings.window_geometry().clone());
+        let geometry = WindowGeometryController::new(backend)
+            .at_exit(saved_geometry, self.playback.snapshot().screen);
         if let Err(error) = &geometry {
             tracing::error!(target: "Main", "window geometry not persisted: {error}");
         }
-        let saved = jfn_config::settings_save();
+        let geometry_failed = geometry.is_err();
+        let saved = match geometry {
+            Ok(Some(geometry)) => self
+                .settings
+                .change(|settings| settings.set_window_geometry(geometry)),
+            Ok(None) | Err(_) => self.settings.save(),
+        };
         if let Err(error) = &saved {
             tracing::error!(target: "Main", "{error}");
         }
@@ -1098,7 +1116,7 @@ impl RunningRuntime<'_> {
         }
         if frame_driver.is_err()
             || ingestion.is_err()
-            || geometry.is_err()
+            || geometry_failed
             || saved.is_err()
             || manager.is_err()
             || cleanup.is_err()
@@ -1140,8 +1158,9 @@ fn boot_mpv_reconcile(
     backend: &'static dyn Platform,
     mpv: &jfn_mpv::Handle,
     hz: f64,
+    settings: &CurrentSettings,
 ) -> Result<(), MpvReconcileError> {
-    let saved = jfn_config::window_geometry();
+    let saved = settings.read(|settings| settings.window_geometry().clone());
     let window = backend.window_owner().source().window_state()?;
     let scale = backend.scale()?;
     tracing::info!(target: "Main",
@@ -1242,19 +1261,22 @@ async fn start_web_overlay(
 }
 
 fn application_metadata(
+    directories: &Directories,
     cef_version: &CefVersion,
     log_file: Option<&Path>,
 ) -> std::io::Result<ApplicationMetadata> {
     Ok(ApplicationMetadata {
         app_version: APP_VERSION_FULL.to_owned(),
         cef_version: cef_version.to_string(),
-        config_dir: std::path::absolute(jfn_paths::config_dir()?)?,
+        config_dir: std::path::absolute(directories.config_dir()?)?,
         log_file: log_file.map(std::path::absolute).transpose()?,
     })
 }
 
 struct Startup {
     opts: StartupOptions,
+    directories: Directories,
+    settings: Settings,
     cef: BrowserCef,
     metadata: ApplicationMetadata,
     live: LivePlatform,
@@ -1274,8 +1296,11 @@ struct Launch {
     #[cfg(not(target_os = "linux"))]
     backend: PreparedBackend,
     cef: BrowserCef,
+    #[cfg(target_os = "linux")]
     cli: cli::Cli,
-    console: Console,
+    directories: Directories,
+    settings: Settings,
+    log: RunningLog,
     opts: StartupOptions,
     version: CefVersion,
 }
@@ -1302,8 +1327,6 @@ impl Launch {
 
         let version = cef.version().clone();
 
-        // Path overrides must be applied before settings load and CEF
-        // root_cache_path construction below.
         let cli = cli::Cli::parse();
         if cli.version {
             println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
@@ -1311,21 +1334,14 @@ impl Launch {
             jfn_mpv::probe::jfn_mpv_print_version_info()?;
             return Ok(ControlFlow::Break(EXIT_SUCCESS));
         }
-        if let Some(path) = &cli.config_dir {
-            jfn_paths::set_config_dir_override(path.into());
-        }
-        if let Some(path) = &cli.cache_dir {
-            jfn_paths::set_cache_dir_override(path.into());
-        }
+        let directories = Directories::new(
+            cli.config_dir.as_ref().map(Into::into),
+            cli.cache_dir.as_ref().map(Into::into),
+        );
+        let settings = Settings::load(&directories)?;
 
-        let settings_path = jfn_paths::config_dir()
-            .map_err(LaunchError::ConfigDir)?
-            .join("settings.json");
-        jfn_config::settings_init(&settings_path);
-        jfn_config::settings_load()?;
-
-        let opts = StartupOptions::resolve(&cli)?;
-        let console = init_logging(
+        let opts = StartupOptions::resolve(&cli, &settings, &directories)?;
+        let log = init_logging(
             opts.log_file.as_deref(),
             &opts.log_level,
             &version,
@@ -1335,8 +1351,11 @@ impl Launch {
             #[cfg(not(target_os = "linux"))]
             backend,
             cef,
+            #[cfg(target_os = "linux")]
             cli,
-            console,
+            directories,
+            settings,
+            log,
             opts,
             version,
         }))
@@ -1448,9 +1467,11 @@ impl Drop for FailureLog {
 /// code a failure.
 #[must_use]
 pub fn jfn_app_main() -> c_int {
+    // Outlives everything the app builds, so a panic's unwinding is logged too.
+    let mut log = None;
     let (shutdown, arriving) = Shutdown::new();
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch(shutdown, FailureLog::new(arriving))
+        launch(shutdown, FailureLog::new(arriving), &mut log)
     }));
     let ended = ended.map(|launched| match launched {
         Ok((code, mut failures)) => {
@@ -1462,7 +1483,7 @@ pub fn jfn_app_main() -> c_int {
             (EXIT_FAILURE, None)
         }
     });
-    let log_closed = jfn_logging::jfn_log_shutdown();
+    let log_closed = log.map_or(Ok(()), RunningLog::end);
     if let Err(error) = &log_closed {
         eprintln!("{error}");
     }
@@ -1484,6 +1505,7 @@ pub fn jfn_app_main() -> c_int {
 fn launch(
     shutdown: Shutdown,
     mut failures: FailureLog,
+    log: &mut Option<RunningLog>,
 ) -> Result<(c_int, FailureLog), tokio::task::JoinError> {
     let live = LivePlatform::preparing();
     let (lifecycle, reported_lifecycle) = tokio::sync::mpsc::unbounded_channel();
@@ -1496,7 +1518,7 @@ fn launch(
     let router = Arc::new(jfn_input::Router::new(live.clone(), playback.handle()));
     let shell = shell::actor::Channel::new(shutdown.clone());
 
-    let launched = Launch::start(
+    let launch = match Launch::start(
         &shutdown,
         #[cfg(not(target_os = "linux"))]
         &playback,
@@ -1504,16 +1526,7 @@ fn launch(
         &router,
         #[cfg(target_os = "macos")]
         &shell,
-    );
-    let Launch {
-        #[cfg(not(target_os = "linux"))]
-        backend,
-        cef,
-        cli,
-        console,
-        opts,
-        version,
-    } = match launched {
+    ) {
         Ok(ControlFlow::Continue(launch)) => launch,
         Ok(ControlFlow::Break(code)) => return Ok((code, failures)),
         Err(error) => {
@@ -1521,12 +1534,12 @@ fn launch(
             return Ok((EXIT_FAILURE, failures));
         }
     };
-    failures.console = Some(console);
+    failures.console = Some(log.insert(launch.log).console());
     #[cfg(target_os = "linux")]
-    match jfn_linux_util::mesa::apply_compression_workarounds(version.major) {
+    match jfn_linux_util::mesa::apply_compression_workarounds(launch.version.major) {
         Ok(applied) => {
             for (var, value) in applied {
-                tracing::info!(target: "Main", "CEF {} on Linux: {var}={value}", version.major);
+                tracing::info!(target: "Main", "CEF {} on Linux: {var}={value}", launch.version.major);
             }
         }
         Err(error) => {
@@ -1534,7 +1547,11 @@ fn launch(
             return Ok((EXIT_FAILURE, failures));
         }
     }
-    let metadata = match application_metadata(&version, opts.log_file.as_deref()) {
+    let metadata = match application_metadata(
+        &launch.directories,
+        &launch.version,
+        launch.opts.log_file.as_deref(),
+    ) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::error!(target: "Main", "application metadata: {error}");
@@ -1559,8 +1576,9 @@ fn launch(
         let code = async {
             #[cfg(target_os = "linux")]
             let backend = match crate::platform_install::prepare_from_cli(
-                &cli,
+                &launch.cli,
                 runtime.handle(),
+                &launch.directories,
                 playback.handle(),
                 Arc::clone(&router),
                 display_refresh.clone(),
@@ -1573,9 +1591,13 @@ fn launch(
                     return EXIT_FAILURE;
                 }
             };
+            #[cfg(not(target_os = "linux"))]
+            let backend = launch.backend;
             let startup = Startup {
-                opts,
-                cef,
+                opts: launch.opts,
+                directories: launch.directories,
+                settings: launch.settings,
+                cef: launch.cef,
                 metadata,
                 live,
                 shutdown,
@@ -1609,7 +1631,9 @@ async fn run_process(
         return EXIT_FAILURE;
     }
 
-    let instance = match jfn_paths::config_dir()
+    let instance = match startup
+        .directories
+        .config_dir()
         .and_then(|config_dir| Instance::for_config_dir(&config_dir))
     {
         Ok(instance) => instance,
@@ -1621,6 +1645,7 @@ async fn run_process(
     // The accept loop lives on the runtime's workers while `run_app` keeps the
     // main thread in the native loop.
     let listening = Listener::try_start(
+        &startup.directories,
         &instance,
         crate::instance_ipc::jfn::handle,
         startup.shutdown.clone(),
@@ -1637,7 +1662,7 @@ async fn run_process(
                 }
             }
         }
-        Start::AlreadyRunning => notify_running(&instance).await,
+        Start::AlreadyRunning => notify_running(&startup.directories, &instance).await,
         Start::Failed(e) => {
             tracing::error!(target: "Main", "could not start instance IPC: {e}");
             EXIT_FAILURE
@@ -1663,9 +1688,9 @@ async fn caught<F: Future>(future: F) -> std::thread::Result<F::Output> {
     .await
 }
 
-async fn notify_running(instance: &Instance) -> c_int {
+async fn notify_running(directories: &Directories, instance: &Instance) -> c_int {
     let acked = async {
-        let mut stream = Stream::connect(instance).await?;
+        let mut stream = Stream::connect(directories, instance).await?;
         stream.send(&Request::Ping).await?;
         stream.recv::<Response>().await
     }
@@ -1749,7 +1774,8 @@ async fn start_prepared(
     let backend = resources.native.get().prepared.platform();
     // Boot geometry resolves before the host prepare so its display probes
     // hit the real server, not the mpv proxy the prepare may install.
-    let boot = WindowGeometryController::new(backend).boot()?;
+    let boot =
+        WindowGeometryController::new(backend).boot(startup.settings.window_geometry().clone())?;
     let mpv_boot = backend.window_owner().apply_boot_geometry(&boot);
 
     // The process's one GPU device, held from here for the life of the app.
@@ -1769,7 +1795,8 @@ async fn start_prepared(
         .await?,
     );
 
-    setup_mpv_environment(backend, &gpu)
+    let decorations = startup.settings.configured_window_decorations();
+    setup_mpv_environment(backend, &gpu, &startup.directories, decorations)
         .await
         .map_err(StartupError::MpvEnvironment)?;
 
@@ -1792,8 +1819,7 @@ async fn start_prepared(
     let mpv = jfn_mpv::boot::MpvBoot {
         display_backend: match backend.display() {
             DisplayBackend::Wayland => jfn_mpv::boot::DisplayBackend::Wayland {
-                client_side_decorations: backend
-                    .resolve_window_decorations(jfn_config::configured_window_decorations())
+                client_side_decorations: backend.resolve_window_decorations(decorations)
                     == WindowDecorations::Csd,
             },
             DisplayBackend::X11 => jfn_mpv::boot::DisplayBackend::X11,
@@ -1882,6 +1908,8 @@ async fn start_initialized(
 ) -> Result<c_int, StartupError> {
     let Startup {
         opts,
+        directories,
+        settings,
         cef,
         metadata,
         live,
@@ -1891,12 +1919,12 @@ async fn start_initialized(
         router,
         shell: channel,
     } = startup;
-    let settings = jfn_config::SettingsWriter::start({
+    let writer = SettingsWriter::start(settings, {
         let shutdown = shutdown.clone();
-        move || shutdown.request()
+        move |error| shutdown.fail(PlatformError::new("settings", error))
     })?;
-    let save_settings = settings.requests();
-    resources.services.settings = Some(settings);
+    let settings = writer.current();
+    resources.services.settings = Some(writer);
     let playback = resources
         .services
         .playback
@@ -1922,7 +1950,8 @@ async fn start_initialized(
             chrome: playback.chrome().subscribe(),
             router: Arc::clone(&router),
             window_changes: playback.window_changes().clone(),
-            save_settings: save_settings.clone(),
+            settings: settings.clone(),
+            directories: directories.clone(),
             fonts,
         },
     )?;
@@ -1942,6 +1971,8 @@ async fn start_initialized(
             cef,
             resources.native.get(),
             shutdown.clone(),
+            settings.clone(),
+            &directories,
             &opts,
         )?);
         CefStart::Started
@@ -1972,7 +2003,8 @@ async fn start_initialized(
         router,
         shell: shell_handle,
         menu,
-        save_settings,
+        settings,
+        directories,
     };
     run_with_cef(rt, boot, cef, overlay, resources, &opts, instance).await
 }
@@ -2050,7 +2082,8 @@ struct OverlayStart {
     router: Arc<jfn_input::Router>,
     shell: ShellHandle,
     menu: AppMenu,
-    save_settings: jfn_config::SaveRequests,
+    settings: CurrentSettings,
+    directories: Directories,
 }
 
 /// Owns the `run_with_cef` body — invoked once by `jfn_app_main`.
@@ -2058,19 +2091,11 @@ async fn run_with_cef(
     rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
     cef: CefStart,
-    overlay: OverlayStart,
+    start: OverlayStart,
     resources: &mut StartupResources<InitializedNative>,
     opts: &StartupOptions,
     instance: &Instance,
 ) -> Result<c_int, StartupError> {
-    let OverlayStart {
-        lifecycle,
-        theme_color,
-        router,
-        shell,
-        menu,
-        save_settings,
-    } = overlay;
     let StartupResources { services, native } = &mut *resources;
     let native = native.get();
     let InitializedNative {
@@ -2079,39 +2104,45 @@ async fn run_with_cef(
         mpv,
         gpu,
     } = native;
-    if backend.resolve_window_decorations(jfn_config::configured_window_decorations())
-        == WindowDecorations::ServerThemed
-    {
+    let decorations = start.settings.read(Settings::configured_window_decorations);
+    if backend.resolve_window_decorations(decorations) == WindowDecorations::ServerThemed {
         backend
-            .follow_theme_color(rt, theme_color.subscribe())
+            .follow_theme_color(rt, start.theme_color.subscribe())
             .map_err(StartupError::ThemeColor)?;
     }
-    let device_profile_json = device_profile(mpv)?;
+    let device_profile_json = device_profile(mpv, &start.settings)?;
     if let CefStart::AfterWindow(runtime) = cef {
-        let shutdown = services.shutdown.clone();
-        services.cef = Some(initialize_cef(rt, runtime, native, shutdown, opts)?);
+        services.cef = Some(initialize_cef(
+            rt,
+            runtime,
+            native,
+            services.shutdown.clone(),
+            start.settings.clone(),
+            &start.directories,
+            opts,
+        )?);
     }
     let playback = services
         .playback
         .as_mut()
         .ok_or(StartupError::PlaybackMissing)?;
-    let display = gpu.refresh();
     let (hz, rate) = mpv
         .handle()
-        .and_then(|mpv| boot_display_hz(&mpv, &playback.handle(), display))
+        .and_then(|mpv| boot_display_hz(&mpv, &playback.handle(), gpu.refresh()))
         .map_err(StartupError::DisplayRefreshRate)?;
     boot_mpv_reconcile(
         *backend,
         &*mpv.handle().map_err(MpvReconcileError::from)?,
         hz,
+        &start.settings,
     )?;
     playback
         .connect(rt)
         .map_err(StartupError::PlaybackCoordinator)?;
     playback.handle().reconcile_window_mode()?;
-    let mpv_theme_color = theme_color.subscribe();
+    let mpv_theme_color = start.theme_color.subscribe();
     let (page_color, reported) = tokio::sync::watch::channel(*mpv_theme_color.borrow());
-    rt.spawn(theme_color.publish(
+    rt.spawn(start.theme_color.publish(
         reported,
         boot.user_video_bg,
         playback.handle().chrome().subscribe(),
@@ -2125,26 +2156,27 @@ async fn run_with_cef(
         rt,
         cef,
         platform,
-        &shell,
-        lifecycle,
+        &start.shell,
+        start.lifecycle,
         jfn_cef::WebOverlayConfig {
             on_event: Arc::new({
-                let shell = shell.clone();
+                let shell = start.shell.clone();
                 move |event| shell.web_event(event)
             }),
             frame_rate: rate,
             shared_textures: cef.shared_textures,
             device_profile_json,
-            application_menu: menu.cef_menu(),
+            application_menu: start.menu.cef_menu(),
             open_client_settings: Arc::new({
-                let shell = shell.clone();
+                let shell = start.shell.clone();
                 move || shell.open_client_settings()
             }),
             page_color,
             playback: playback.handle(),
-            save_settings,
-            display: display.clone(),
-            input: router,
+            settings: start.settings.clone(),
+            directories: start.directories,
+            display: gpu.refresh().clone(),
+            input: start.router,
         },
     )
     .await?;
@@ -2155,6 +2187,7 @@ async fn run_with_cef(
     };
     Ok(RunningRuntime {
         playback: playback.handle(),
+        settings: start.settings,
         resources,
         manager_task,
         _overlay: overlay,

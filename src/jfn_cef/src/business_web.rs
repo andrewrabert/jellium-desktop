@@ -14,8 +14,9 @@ use crate::business_common::{SettingValueError, apply_setting_value};
 use crate::client::Inner;
 use crate::ipc::{ArgumentError, BrowserMessage, list_bool, list_double, list_int, list_string};
 use jfn_color::{MalformedColor, Rgb};
-use jfn_config::SaveRequests;
+use jfn_config::CurrentSettings;
 use jfn_mpv::api::{AudioSelection, TRACK_DISABLE, TrackSelection};
+use jfn_paths::Directories;
 use jfn_platform_abi::{PlatformError, PlatformLease};
 use jfn_playback::{CoordinatorHandle, Input, MediaMetadata, MediaType};
 
@@ -67,7 +68,8 @@ struct WebMessages {
     open_client_settings: Arc<dyn Fn() + Send + Sync>,
     page_color: watch::Sender<Rgb>,
     playback: CoordinatorHandle,
-    save_settings: SaveRequests,
+    settings: CurrentSettings,
+    directories: Directories,
     fullscreen_before_osd: Mutex<bool>,
 }
 
@@ -77,7 +79,8 @@ pub(crate) fn install(
     open_client_settings: Arc<dyn Fn() + Send + Sync>,
     page_color: watch::Sender<Rgb>,
     playback: CoordinatorHandle,
-    save_settings: SaveRequests,
+    settings: CurrentSettings,
+    directories: Directories,
 ) {
     let input = Arc::clone(client.input());
     client.set_created_callback(Some(Arc::new(move || {
@@ -91,7 +94,8 @@ pub(crate) fn install(
         open_client_settings,
         page_color,
         playback,
-        save_settings,
+        settings,
+        directories,
         fullscreen_before_osd: Mutex::new(false),
     };
     client.set_message_handler(Some(Box::new(move |message| {
@@ -221,8 +225,10 @@ impl WebMessages {
                 Ok(())
             }
             "saveServerUrl" => with_args(args, |a| {
-                jfn_config::set_server_url(&list_string(a, 0)?);
-                Ok(self.save_settings.request()?)
+                let server_url = list_string(a, 0)?;
+                Ok(self
+                    .settings
+                    .change(|settings| settings.set_server_url(&server_url))?)
             }),
             "setSettingValue" => with_args(args, |a| {
                 let section = list_string(a, 0)?;
@@ -236,7 +242,7 @@ impl WebMessages {
                     &section,
                     &key,
                     value.as_deref(),
-                    &self.save_settings,
+                    &self.settings,
                 )?)
             }),
             "themeColor" => with_args(args, |a| {
@@ -286,7 +292,9 @@ impl WebMessages {
                     jfn_logging::Level::Info,
                     "Opening mpv home directory",
                 );
-                let mpv_home = jfn_paths::mpv_home()
+                let mpv_home = self
+                    .directories
+                    .mpv_home()
                     .map_err(|e| PlatformError::new("mpv config directory", e))?;
                 self.platform.open_path(&mpv_home)?;
                 Ok(())

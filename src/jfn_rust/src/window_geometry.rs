@@ -25,30 +25,31 @@ impl WindowGeometryController {
 
     /// Resolve saved config into typed boot geometry, sourcing the display
     /// scale + clamp from the platform.
-    pub fn boot(&self) -> Result<BootGeometry, BootGeometryError> {
-        let g = jfn_config::window_geometry();
+    pub fn boot(&self, g: JfnWindowGeometry) -> Result<BootGeometry, BootGeometryError> {
         let scale = self
             .platform
             .display_scale(g.placement.as_ref().map(WindowPlacement::position))?;
         resolve_boot(g, scale, |w| self.platform.clamp_window_geometry(w))
     }
 
-    /// Read live state and write it back to config. Called at teardown before
-    /// any thread-join that could hang.
-    pub fn persist(&self, screen: ScreenMode) -> Result<(), WindowStateError> {
-        if let Some(g) = geometry_to_persist(
+    /// Reads live state into the geometry to save in place of `saved`; `None`
+    /// leaves `saved` as it is. Called at teardown before any thread-join that
+    /// could hang.
+    pub fn at_exit(
+        &self,
+        saved: JfnWindowGeometry,
+        screen: ScreenMode,
+    ) -> Result<Option<JfnWindowGeometry>, WindowStateError> {
+        geometry_to_persist(
             self.platform.window_owner().source(),
-            jfn_config::window_geometry(),
+            saved,
             matches!(
                 screen,
                 ScreenMode::Fullscreen {
                     was_maximized: true
                 }
             ),
-        )? {
-            jfn_config::set_window_geometry(g);
-        }
-        Ok(())
+        )
     }
 }
 

@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::thread;
 use std::time::Duration;
 
+use jfn_paths::Directories;
 use jfn_platform_abi::Instance;
 use jfn_playback::Shutdown;
 use jfn_rust::instance_ipc::{Listener, Start, Stream};
@@ -41,18 +42,29 @@ fn rt() -> Runtime {
     Runtime::new().unwrap()
 }
 
-fn scratch_instance() -> (TempDir, Instance) {
+fn scratch_instance() -> (TempDir, Directories, Instance) {
     let dir = tempfile::tempdir().unwrap();
-    let instance = Instance::for_config_dir(dir.path()).unwrap();
-    (dir, instance)
+    let directories = Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+    let instance = Instance::for_config_dir(&directories.config_dir().unwrap()).unwrap();
+    (dir, directories, instance)
 }
 
-fn serving<Req, Resp>(rt: &Runtime, instance: &Instance, handle: fn(&Req) -> Resp) -> Listener
+fn serving<Req, Resp>(
+    rt: &Runtime,
+    directories: &Directories,
+    instance: &Instance,
+    handle: fn(&Req) -> Resp,
+) -> Listener
 where
     Req: DeserializeOwned + Debug + Send + 'static,
     Resp: Serialize + Send + Sync + 'static,
 {
-    match rt.block_on(Listener::try_start(instance, handle, Shutdown::new().0)) {
+    match rt.block_on(Listener::try_start(
+        directories,
+        instance,
+        handle,
+        Shutdown::new().0,
+    )) {
         Start::Started(listener) => listener,
         Start::AlreadyRunning => panic!("unexpected AlreadyRunning"),
         Start::Failed(e) => panic!("start failed: {e}"),
@@ -62,10 +74,10 @@ where
 #[test]
 fn round_trip_no_truncation() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let _listener = serving(&rt, &instance, echo_len);
+    let (_dir, directories, instance) = scratch_instance();
+    let _listener = serving(&rt, &directories, &instance, echo_len);
     let len = rt.block_on(async {
-        let mut stream = Stream::connect(&instance).await.unwrap();
+        let mut stream = Stream::connect(&directories, &instance).await.unwrap();
         stream
             .send(&Req {
                 payload: "x".repeat(4096),
@@ -80,10 +92,10 @@ fn round_trip_no_truncation() {
 #[test]
 fn many_frames_one_connection() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let _listener = serving(&rt, &instance, echo_len);
+    let (_dir, directories, instance) = scratch_instance();
+    let _listener = serving(&rt, &directories, &instance, echo_len);
     rt.block_on(async {
-        let mut stream = Stream::connect(&instance).await.unwrap();
+        let mut stream = Stream::connect(&directories, &instance).await.unwrap();
         stream
             .send(&Req {
                 payload: "abc".into(),
@@ -104,9 +116,14 @@ fn many_frames_one_connection() {
 #[test]
 fn second_bind_reports_already_running() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let _first = serving(&rt, &instance, echo_len);
-    match rt.block_on(Listener::try_start(&instance, echo_len, Shutdown::new().0)) {
+    let (_dir, directories, instance) = scratch_instance();
+    let _first = serving(&rt, &directories, &instance, echo_len);
+    match rt.block_on(Listener::try_start(
+        &directories,
+        &instance,
+        echo_len,
+        Shutdown::new().0,
+    )) {
         Start::AlreadyRunning => {}
         Start::Started(_) => panic!("expected AlreadyRunning, got Started"),
         Start::Failed(e) => panic!("expected AlreadyRunning, got Failed: {e}"),
@@ -117,8 +134,8 @@ fn second_bind_reports_already_running() {
 #[test]
 fn stale_socket_is_reclaimed() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let path = jfn_rust::instance_ipc::Name::for_instance(&instance)
+    let (_dir, directories, instance) = scratch_instance();
+    let path = jfn_rust::instance_ipc::Name::for_instance(&directories, &instance)
         .unwrap()
         .path()
         .to_path_buf();
@@ -128,9 +145,9 @@ fn stale_socket_is_reclaimed() {
     drop(dead);
     assert!(path.exists());
 
-    let _listener = serving(&rt, &instance, echo_len);
+    let _listener = serving(&rt, &directories, &instance, echo_len);
     let len = rt.block_on(async {
-        let mut stream = Stream::connect(&instance).await.unwrap();
+        let mut stream = Stream::connect(&directories, &instance).await.unwrap();
         stream
             .send(&Req {
                 payload: "zz".into(),
@@ -146,26 +163,28 @@ fn stale_socket_is_reclaimed() {
 #[test]
 fn clean_drop_frees_name() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let path = jfn_rust::instance_ipc::Name::for_instance(&instance)
+    let (_dir, directories, instance) = scratch_instance();
+    let path = jfn_rust::instance_ipc::Name::for_instance(&directories, &instance)
         .unwrap()
         .path()
         .to_path_buf();
 
-    let listener = serving(&rt, &instance, echo_len);
+    let listener = serving(&rt, &directories, &instance, echo_len);
     assert!(path.exists());
     rt.block_on(listener.shutdown()).unwrap();
     assert!(!path.exists());
 
-    let _again = serving(&rt, &instance, echo_len);
+    let _again = serving(&rt, &directories, &instance, echo_len);
 }
 
 #[test]
 fn drop_with_open_connection_does_not_hang() {
     let rt = rt();
-    let (_dir, instance) = scratch_instance();
-    let listener = serving(&rt, &instance, echo_len);
-    let _client = rt.block_on(Stream::connect(&instance)).unwrap();
+    let (_dir, directories, instance) = scratch_instance();
+    let listener = serving(&rt, &directories, &instance, echo_len);
+    let _client = rt
+        .block_on(Stream::connect(&directories, &instance))
+        .unwrap();
 
     // The drop is the blocking call under test, so it keeps its own thread.
     let (tx, rx) = oneshot::channel();
@@ -182,13 +201,13 @@ fn drop_with_open_connection_does_not_hang() {
 #[test]
 fn distinct_instances_are_isolated() {
     let rt = rt();
-    let (_dir_a, a) = scratch_instance();
-    let (_dir_b, b) = scratch_instance();
-    let _la = serving(&rt, &a, tag_a);
-    let _lb = serving(&rt, &b, tag_b);
+    let (_dir_a, directories_a, a) = scratch_instance();
+    let (_dir_b, directories_b, b) = scratch_instance();
+    let _la = serving(&rt, &directories_a, &a, tag_a);
+    let _lb = serving(&rt, &directories_b, &b, tag_b);
 
     let (ra, rb) = rt.block_on(async {
-        let mut sa = Stream::connect(&a).await.unwrap();
+        let mut sa = Stream::connect(&directories_a, &a).await.unwrap();
         sa.send(&Req {
             payload: String::new(),
         })
@@ -196,7 +215,7 @@ fn distinct_instances_are_isolated() {
         .unwrap();
         let ra = sa.recv::<Resp>().await.unwrap().unwrap().len;
 
-        let mut sb = Stream::connect(&b).await.unwrap();
+        let mut sb = Stream::connect(&directories_b, &b).await.unwrap();
         sb.send(&Req {
             payload: String::new(),
         })

@@ -91,18 +91,18 @@ pub struct Connection {
     navigations: u64,
     requests: Vec<Request>,
     overlay: Option<jfn_cef::WebOverlay>,
-    save_settings: jfn_config::SaveRequests,
+    settings: jfn_config::CurrentSettings,
 }
 
 impl Connection {
-    pub(crate) fn new(address: String, save_settings: jfn_config::SaveRequests) -> Self {
+    pub(crate) fn new(address: String, settings: jfn_config::CurrentSettings) -> Self {
         let mut connection = Self {
             phase: Phase::Editing { address },
             cycles: 0,
             navigations: 0,
             requests: Vec::new(),
             overlay: None,
-            save_settings,
+            settings,
         };
         connection.connect();
         connection
@@ -155,7 +155,9 @@ impl Connection {
             Phase::Editing { address }
             | Phase::Probing { address, .. }
             | Phase::Failed { address } => address.clone(),
-            Phase::Retiring { .. } | Phase::Connected { .. } => jfn_config::server_url(),
+            Phase::Retiring { .. } | Phase::Connected { .. } => self
+                .settings
+                .read(|settings| settings.server_url().to_owned()),
         };
         if address.trim().is_empty() {
             self.enter(Phase::Editing { address });
@@ -179,8 +181,8 @@ impl Connection {
     /// The resolved base URL is saved before the navigation is issued: the URL
     /// the next boot probes is the one this one reached.
     fn navigate(&mut self, base: Url) -> Result<(), jfn_config::SettingsError> {
-        jfn_config::set_server_url(base.as_str());
-        self.save_settings.request()?;
+        self.settings
+            .change(|settings| settings.set_server_url(base.as_str()))?;
         self.navigations += 1;
         let navigation = Navigation::new(self.navigations);
         let since = match self.phase {
@@ -349,8 +351,12 @@ mod tests {
     use super::*;
 
     fn probing() -> (Connection, u64, Instant) {
-        let writer = jfn_config::SettingsWriter::start(|| {}).unwrap();
-        let connection = Connection::new("https://server/jellyfin".into(), writer.requests());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        let connection = Connection::new("https://server/jellyfin".into(), writer.current());
         let Phase::Probing { cycle, since, .. } = connection.phase else {
             unreachable!()
         };
@@ -358,8 +364,12 @@ mod tests {
     }
 
     fn loading(navigation: Navigation) -> Connection {
-        let writer = jfn_config::SettingsWriter::start(|| {}).unwrap();
-        let mut connection = Connection::new(String::new(), writer.requests());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        let mut connection = Connection::new(String::new(), writer.current());
         connection.phase = Phase::Loading {
             base: Url::parse("https://server/jellyfin").unwrap(),
             navigation,

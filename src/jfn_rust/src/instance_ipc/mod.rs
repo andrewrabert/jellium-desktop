@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::tokio::{Listener as SocketListener, Stream as SocketStream};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name as SocketName, ToFsName};
+use jfn_paths::Directories;
 use jfn_platform_abi::Instance;
 use jfn_playback::Shutdown;
 use serde::Serialize;
@@ -27,9 +28,9 @@ pub struct Name {
 impl Name {
     /// # Errors
     /// Fails when the listener path cannot be resolved.
-    pub fn for_instance(instance: &Instance) -> io::Result<Self> {
+    pub fn for_instance(directories: &Directories, instance: &Instance) -> io::Result<Self> {
         Ok(Self {
-            path: jfn_paths::instance_listener_path(instance.id())?,
+            path: directories.instance_listener_path(instance.id())?,
         })
     }
 
@@ -51,8 +52,8 @@ impl Stream {
     /// # Errors
     /// Fails when the listener path cannot be resolved or no listener accepts
     /// the connection.
-    pub async fn connect(instance: &Instance) -> io::Result<Self> {
-        let name = Name::for_instance(instance)?;
+    pub async fn connect(directories: &Directories, instance: &Instance) -> io::Result<Self> {
+        let name = Name::for_instance(directories, instance)?;
         let stream = SocketStream::connect(name.to_socket()?).await?;
         Ok(Self::wrap(stream))
     }
@@ -101,6 +102,7 @@ pub struct Listener {
 
 impl Listener {
     pub async fn try_start<Req, Resp>(
+        directories: &Directories,
         instance: &Instance,
         handle: fn(&Req) -> Resp,
         shutdown: Shutdown,
@@ -109,7 +111,7 @@ impl Listener {
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
     {
-        match Name::for_instance(instance) {
+        match Name::for_instance(directories, instance) {
             Ok(name) => Self::create(&name, handle, shutdown).await,
             Err(e) => Start::Failed(e),
         }

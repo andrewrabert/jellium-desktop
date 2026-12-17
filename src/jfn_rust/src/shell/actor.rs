@@ -671,7 +671,8 @@ impl Loop {
             mut chrome,
             router,
             window_changes: _,
-            save_settings,
+            settings,
+            directories,
             fonts,
         } = application;
         let Channel {
@@ -694,8 +695,8 @@ impl Loop {
         };
         let painter = Painter::new(gpu, target, extent, Arc::clone(&wake))
             .map_err(LoopStartError::Painter)?;
-        let connection =
-            crate::connection::Connection::new(jfn_config::server_url(), save_settings.clone());
+        let server_url = settings.read(|settings| settings.server_url().to_owned());
+        let connection = crate::connection::Connection::new(server_url, settings.clone());
         let model = Model {
             platform: platform.clone(),
             shutdown: shell.shutdown.clone(),
@@ -704,7 +705,8 @@ impl Loop {
                 platform.clone(),
                 strings,
                 gpu.refresh().clone(),
-                save_settings,
+                settings,
+                directories,
             ),
             strings,
             screen: connection.screen(),
@@ -1555,6 +1557,11 @@ mod tests {
         let (_theme_color, theme_color) = watch::channel(jfn_color::Rgb::from_packed(0));
         let (_chrome, chrome) = watch::channel(ChromeInputs::default());
         let warmup = crate::shell::FontWarmup::start().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let application = crate::shell::Application {
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             actions: crate::shell::ApplicationActions {
@@ -1568,7 +1575,8 @@ mod tests {
                 playback.handle(),
             )),
             window_changes,
-            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            settings: writer.current(),
+            directories,
             fonts: warmup.fonts(),
         };
         let (stop, stopped) = super::oneshot::channel();
@@ -1672,16 +1680,18 @@ mod tests {
         ));
 
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
             platform: platform.clone(),
             shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(
-                String::new(),
-                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
-            ),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
             titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
@@ -1754,16 +1764,18 @@ mod tests {
         ));
 
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
             platform: platform.clone(),
             shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(
-                String::new(),
-                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
-            ),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
             titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
@@ -1789,16 +1801,18 @@ mod tests {
     #[test]
     fn about_selection_retains_pre_event_settings_focus_and_scroll() {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
             platform: platform.clone(),
             shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(
-                String::new(),
-                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
-            ),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
             titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
@@ -1888,16 +1902,18 @@ mod tests {
     #[test]
     fn tab_directions_are_forward_and_backward_in_settings() {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let model = Model {
             platform: platform.clone(),
             shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(
-                String::new(),
-                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
-            ),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
             titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,

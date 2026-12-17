@@ -61,7 +61,8 @@ pub enum Outcome {
 
 pub struct Settings {
     platform: PlatformLease,
-    save: jfn_config::SaveRequests,
+    current: jfn_config::CurrentSettings,
+    directories: jfn_paths::Directories,
     pub audio_passthrough: String,
     pub device_name: String,
     pub device_name_default: String,
@@ -76,20 +77,29 @@ impl Settings {
     /// name cannot be read.
     pub fn new(
         platform: PlatformLease,
-        save: jfn_config::SaveRequests,
+        current: jfn_config::CurrentSettings,
+        directories: jfn_paths::Directories,
     ) -> Result<Self, jfn_config::DeviceNameError> {
         let device_name_default = jfn_config::default_device_name()?;
         let decoration_options = decoration_options(
             platform.platform().window_decorations_supported(),
             platform.platform().window_decoration_options().iter(),
         );
+        let (audio_passthrough, device_name, server_available) = current.read(|settings| {
+            (
+                settings.audio_passthrough().to_owned(),
+                settings.device_name().to_owned(),
+                !settings.server_url().is_empty(),
+            )
+        });
         Ok(Self {
             platform,
-            save,
-            audio_passthrough: jfn_config::audio_passthrough(),
-            device_name: jfn_config::device_name(),
+            current,
+            directories,
+            audio_passthrough,
+            device_name,
             device_name_default,
-            server_available: !jfn_config::server_url().is_empty(),
+            server_available,
             decoration_options,
         })
     }
@@ -102,7 +112,8 @@ impl Settings {
                 "Window Decorations",
                 controls::select(
                     WINDOW_DECORATION_CONTROL,
-                    jfn_config::configured_window_decorations(),
+                    self.current
+                        .read(jfn_config::Settings::configured_window_decorations),
                     self.decoration_options.clone(),
                     |value| decoration_label(*value),
                     Message::WindowDecorationsChanged,
@@ -115,7 +126,7 @@ impl Settings {
             advanced = advanced.push(Self::toggle(
                 TRANSPARENT_TITLEBAR_CONTROL,
                 "Transparent Titlebar",
-                jfn_config::transparent_titlebar(),
+                self.current.read(jfn_config::Settings::transparent_titlebar),
                 Message::TransparentTitlebarChanged,
                 "Overlay traffic light buttons on the window content instead of a separate titlebar. Requires restart.",
             ));
@@ -124,7 +135,7 @@ impl Settings {
             .push(Self::toggle(
                 HIDE_SCROLLBAR_CONTROL,
                 "Hide Scrollbar",
-                jfn_config::hide_scrollbar(),
+                self.current.read(jfn_config::Settings::hide_scrollbar),
                 Message::HideScrollbarChanged,
                 "Hide scrollbars throughout the app. Scrolling with the wheel, trackpad, and keyboard still works. Requires restart.",
             ))
@@ -142,7 +153,7 @@ impl Settings {
                 "Log Level",
                 controls::select(
                     LOG_LEVEL_CONTROL,
-                    jfn_config::log_level(),
+                    self.current.read(|settings| settings.log_level().to_owned()),
                     ["", "verbose", "debug", "warn", "error"]
                         .map(str::to_owned)
                         .to_vec(),
@@ -155,8 +166,12 @@ impl Settings {
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let hwdec_selected = jfn_config::hwdec().as_str().to_owned();
-        let audio_channels = jfn_config::audio_channels();
+        let hwdec_selected = self
+            .current
+            .read(|settings| settings.hwdec().as_str().to_owned());
+        let audio_channels = self
+            .current
+            .read(|settings| settings.audio_channels().to_owned());
 
         let mut controls = column![
             text("Changes take effect after restarting the application.").class(Some(theme::MUTED)),
@@ -185,7 +200,7 @@ impl Settings {
                 Self::toggle(
                     EXCLUSIVE_AUDIO_CONTROL,
                     "Exclusive Audio Output",
-                    jfn_config::audio_exclusive(),
+                    self.current.read(jfn_config::Settings::audio_exclusive),
                     Message::ExclusiveAudioOutputChanged,
                     "Take exclusive control of the audio device during playback. May reduce latency but prevents other apps from playing audio.",
                 ),
@@ -204,7 +219,7 @@ impl Settings {
             Self::group(SECTION_TITLES[2], column![Self::toggle(
                 FORCE_TRANSCODE_CONTROL,
                 "Force Transcoding",
-                jfn_config::force_transcoding(),
+                self.current.read(jfn_config::Settings::force_transcoding),
                 Message::ForceTranscodingChanged,
                 "Always request a transcoded stream from the server, even when direct play would work.",
             )]),
@@ -252,14 +267,12 @@ impl Settings {
     /// requested.
     pub fn commit_text(&mut self, message: &Message) -> Result<(), jfn_config::SettingsError> {
         match message {
-            Message::CommitAudioPassthrough => {
-                jfn_config::set_audio_passthrough(&self.audio_passthrough);
-                self.save.request()
-            }
-            Message::CommitDeviceName => {
-                jfn_config::set_device_name(&self.device_name, &self.device_name_default);
-                self.save.request()
-            }
+            Message::CommitAudioPassthrough => self
+                .current
+                .change(|settings| settings.set_audio_passthrough(&self.audio_passthrough)),
+            Message::CommitDeviceName => self.current.change(|settings| {
+                settings.set_device_name(&self.device_name, &self.device_name_default);
+            }),
             _ => Ok(()),
         }
     }
@@ -282,7 +295,7 @@ impl Settings {
     pub fn update(&mut self, message: Message) -> Result<Outcome, jfn_config::SettingsError> {
         match message {
             Message::HardwareDecodingChanged(value) => match value.parse::<jfn_config::Hwdec>() {
-                Ok(hwdec) => jfn_config::set_hwdec(hwdec),
+                Ok(hwdec) => self.current.change(|settings| settings.set_hwdec(hwdec))?,
                 Err(error) => {
                     self.platform
                         .failed(PlatformError::new("hardware decoding setting", error));
@@ -297,16 +310,26 @@ impl Settings {
                 self.commit_text(&Message::CommitAudioPassthrough)?;
                 return Ok(Outcome::None);
             }
-            Message::ExclusiveAudioOutputChanged(value) => jfn_config::set_audio_exclusive(value),
-            Message::AudioChannelLayoutChanged(value) => jfn_config::set_audio_channels(&value),
-            Message::ForceTranscodingChanged(value) => jfn_config::set_force_transcoding(value),
+            Message::ExclusiveAudioOutputChanged(value) => self
+                .current
+                .change(|settings| settings.set_audio_exclusive(value))?,
+            Message::AudioChannelLayoutChanged(value) => self
+                .current
+                .change(|settings| settings.set_audio_channels(&value))?,
+            Message::ForceTranscodingChanged(value) => self
+                .current
+                .change(|settings| settings.set_force_transcoding(value))?,
             Message::WindowDecorationsChanged(value) => {
-                jfn_config::set_window_decorations(value);
+                self.current
+                    .change(|settings| settings.set_window_decorations(value))?;
             }
             Message::TransparentTitlebarChanged(value) => {
-                jfn_config::set_transparent_titlebar(value);
+                self.current
+                    .change(|settings| settings.set_transparent_titlebar(value))?;
             }
-            Message::HideScrollbarChanged(value) => jfn_config::set_hide_scrollbar(value),
+            Message::HideScrollbarChanged(value) => self
+                .current
+                .change(|settings| settings.set_hide_scrollbar(value))?,
             Message::DeviceNameEdited(value) => {
                 self.device_name = value;
                 return Ok(Outcome::None);
@@ -315,9 +338,13 @@ impl Settings {
                 self.commit_text(&Message::CommitDeviceName)?;
                 return Ok(Outcome::None);
             }
-            Message::LogLevelChanged(value) => jfn_config::set_log_level(&value),
+            Message::LogLevelChanged(value) => self
+                .current
+                .change(|settings| settings.set_log_level(&value))?,
             Message::OpenMpvConfigDirectory => {
-                let opened = jfn_paths::mpv_home()
+                let opened = self
+                    .directories
+                    .mpv_home()
                     .map_err(|error| PlatformError::new("mpv config directory", error))
                     .and_then(|mpv_home| self.platform.platform().open_path(&mpv_home));
                 if let Err(error) = opened {
@@ -328,12 +355,11 @@ impl Settings {
             Message::ResetSavedServer => {
                 self.commit_text(&Message::CommitAudioPassthrough)?;
                 self.commit_text(&Message::CommitDeviceName)?;
-                jfn_config::set_server_url("");
-                self.save.request()?;
+                self.current
+                    .change(|settings| settings.set_server_url(""))?;
                 return Ok(Outcome::ResetSavedServer);
             }
         }
-        self.save.request()?;
         Ok(Outcome::None)
     }
 
@@ -344,12 +370,15 @@ impl Settings {
 
     #[cfg(test)]
     pub(crate) fn testing(platform: PlatformLease) -> Self {
-        jfn_config::settings_init(
-            &std::env::temp_dir().join(format!("jfn-rust-tests-{}.json", std::process::id())),
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         Self {
             platform,
-            save: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            current: writer.current(),
+            directories,
             audio_passthrough: String::new(),
             device_name: String::new(),
             device_name_default: "host".to_owned(),

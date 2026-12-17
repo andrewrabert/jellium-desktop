@@ -42,13 +42,14 @@ pub fn prepare_early(
 /// Prepare the backend on Linux, where Wayland vs X11 is chosen at
 /// runtime from `--platform` / session env, with the display server
 /// that choice names. Runs after logging init so the backend choice is
-/// logged. `rt` is the shared runtime, which the X11 backend is constructed
-/// with. `playback` is the coordinator the backend reports to, `router`
+/// logged. `rt` is the shared runtime and `directories` where the process
+/// keeps its files, which the X11 backend is constructed with. `playback` is the coordinator the backend reports to, `router`
 /// takes the input it receives, and `display_refresh` the output's rate.
 #[cfg(target_os = "linux")]
 pub async fn prepare_from_cli(
     cli: &crate::cli::Cli,
     rt: &tokio::runtime::Handle,
+    directories: &jfn_paths::Directories,
     playback: CoordinatorHandle,
     router: Arc<jfn_input::Router>,
     display_refresh: jfn_gpu_paint::DisplayRefresh,
@@ -95,7 +96,13 @@ pub async fn prepare_from_cli(
                 jfn_linux_util::cli::Paint::Shm => jfn_x11::X11PaintOverride::Shm,
             });
             (
-                jfn_x11::make_platform::make_x11_platform(rt, paint, playback, router),
+                jfn_x11::make_platform::make_x11_platform(
+                    rt,
+                    directories.clone(),
+                    paint,
+                    playback,
+                    router,
+                ),
                 None,
                 jfn_gpu_paint::DisplayServer::X11,
             )

@@ -60,6 +60,7 @@ use x11rb::reexports::x11rb_protocol::x11_utils::{
 };
 use x11rb::reexports::x11rb_protocol::xauth::{Family, get_auth};
 
+use jfn_paths::Directories;
 use jfn_platform_abi::{DetachError, PlatformError};
 use jfn_playback::Shutdown;
 
@@ -213,6 +214,7 @@ impl MpvProxy {
     /// thread.
     pub fn start(
         rt: &tokio::runtime::Handle,
+        directories: &Directories,
         embed: Arc<SharedEmbed>,
         shutdown: Shutdown,
     ) -> Result<Self, ProxyError> {
@@ -239,8 +241,8 @@ impl MpvProxy {
         });
 
         let xauthority = std::env::var_os("XAUTHORITY");
-        let xauth_temp =
-            provision_auth(parsed.display, bound.number).map_err(ProxyError::Authority)?;
+        let xauth_temp = provision_auth(directories, parsed.display, bound.number)
+            .map_err(ProxyError::Authority)?;
 
         let BoundListeners {
             abstract_l,
@@ -922,7 +924,11 @@ fn send_with_fds(fd: RawFd, buf: &[u8], fds: Vec<OwnedFd>) -> io::Result<()> {
 /// is accepted. Reads the real display's cookie via x11rb and writes a single
 /// re-keyed entry into a private, jellium-owned runtime dir. Returns `None` when
 /// the server has no cookie (e.g. an unauthenticated `xhost +local:` session).
-fn provision_auth(display: u16, proxy_number: u32) -> io::Result<Option<PathBuf>> {
+fn provision_auth(
+    directories: &Directories,
+    display: u16,
+    proxy_number: u32,
+) -> io::Result<Option<PathBuf>> {
     let host = gethostname::gethostname().into_encoded_bytes();
     let (name, data) = match get_auth(Family::LOCAL, &host, display) {
         Ok(Some(auth)) => auth,
@@ -954,7 +960,7 @@ fn provision_auth(display: u16, proxy_number: u32) -> io::Result<Option<PathBuf>
         &data,
     );
 
-    let dir = jfn_paths::runtime_dir()?;
+    let dir = directories.runtime_dir()?;
     let mut file = tempfile::Builder::new()
         .prefix("xauth-")
         .tempfile_in(&dir)?;

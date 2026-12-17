@@ -1,4 +1,4 @@
-use jfn_config::SaveRequests;
+use jfn_config::CurrentSettings;
 use jfn_platform_abi::WindowDecorations;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,7 +38,7 @@ pub fn apply_setting_value(
     section: &str,
     key: &str,
     value: Option<&str>,
-    save: &SaveRequests,
+    settings: &CurrentSettings,
 ) -> Result<(), SettingValueError> {
     if key == "windowDecorations" {
         let decorations = value
@@ -50,8 +50,7 @@ pub fn apply_setting_value(
                 })
             })
             .transpose()?;
-        jfn_config::set_window_decorations(decorations);
-        return Ok(save.request()?);
+        return Ok(settings.change(|settings| settings.set_window_decorations(decorations))?);
     }
     let Some(value) = value else {
         return Err(SettingValueError::Null {
@@ -68,23 +67,39 @@ pub fn apply_setting_value(
                 source,
             })
     };
-    match key {
-        "hwdec" => jfn_config::set_hwdec(value.parse().map_err(|source| {
-            SettingValueError::HardwareDecode {
-                section: section.to_owned(),
-                key: key.to_owned(),
-                source,
-            }
-        })?),
-        "audioPassthrough" => jfn_config::set_audio_passthrough(value),
-        "audioExclusive" => jfn_config::set_audio_exclusive(flag()?),
-        "audioChannels" => jfn_config::set_audio_channels(value),
-        "transparentTitlebar" => jfn_config::set_transparent_titlebar(flag()?),
-        "hideScrollbar" => jfn_config::set_hide_scrollbar(flag()?),
-        "logLevel" => jfn_config::set_log_level(value),
-        "forceTranscoding" => jfn_config::set_force_transcoding(flag()?),
+    let changed = match key {
+        "hwdec" => {
+            let hwdec = value
+                .parse()
+                .map_err(|source| SettingValueError::HardwareDecode {
+                    section: section.to_owned(),
+                    key: key.to_owned(),
+                    source,
+                })?;
+            settings.change(|settings| settings.set_hwdec(hwdec))
+        }
+        "audioPassthrough" => settings.change(|settings| settings.set_audio_passthrough(value)),
+        "audioExclusive" => {
+            let exclusive = flag()?;
+            settings.change(|settings| settings.set_audio_exclusive(exclusive))
+        }
+        "audioChannels" => settings.change(|settings| settings.set_audio_channels(value)),
+        "transparentTitlebar" => {
+            let transparent = flag()?;
+            settings.change(|settings| settings.set_transparent_titlebar(transparent))
+        }
+        "hideScrollbar" => {
+            let hidden = flag()?;
+            settings.change(|settings| settings.set_hide_scrollbar(hidden))
+        }
+        "logLevel" => settings.change(|settings| settings.set_log_level(value)),
+        "forceTranscoding" => {
+            let forced = flag()?;
+            settings.change(|settings| settings.set_force_transcoding(forced))
+        }
         "deviceName" => {
-            jfn_config::set_device_name(value, &jfn_config::default_device_name()?);
+            let platform_default = jfn_config::default_device_name()?;
+            settings.change(|settings| settings.set_device_name(value, &platform_default))
         }
         _ => {
             return Err(SettingValueError::Unknown {
@@ -92,6 +107,6 @@ pub fn apply_setting_value(
                 key: key.to_owned(),
             });
         }
-    }
-    Ok(save.request()?)
+    };
+    Ok(changed?)
 }

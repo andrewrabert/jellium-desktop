@@ -1,13 +1,13 @@
+use jfn_paths::Directories;
 use jfn_platform_abi::{
     LogicalSize, PhysicalSize, ScreenName, WindowDecorations, WindowPlacement, WindowPos,
 };
-use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 use std::thread::JoinHandle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 mod hardware_decode;
 pub use hardware_decode::{Hwdec, UnknownHwdec, hwdec_options};
@@ -296,136 +296,144 @@ impl SettingsData {
     }
 }
 
-struct State {
+/// The settings read from their file, with every change made since.
+pub struct Settings {
     data: SettingsData,
+    /// The file they were read from and are saved to.
     path: PathBuf,
 }
 
-fn state() -> &'static Mutex<State> {
-    STATE.get_or_init(|| {
-        Mutex::new(State {
-            data: SettingsData::default(),
-            path: PathBuf::new(),
-        })
-    })
+/// The settings as they are now, shared by everything that reads or changes
+/// them. Every clone names the same settings.
+#[derive(Clone)]
+pub struct CurrentSettings {
+    values: watch::Sender<Settings>,
+    saves: UnboundedSender<SaveRequest>,
 }
 
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
+impl CurrentSettings {
+    /// Reads the settings as they are now. They cannot change until `read`
+    /// returns, and nothing it returns can hold them.
+    pub fn read<T>(&self, read: impl FnOnce(&Settings) -> T) -> T {
+        read(&self.values.borrow())
+    }
 
-/// The settings as they were when a save was requested, and the file they go to.
-struct Snapshot {
-    data: SettingsData,
-    path: PathBuf,
+    /// Changes the settings and saves them.
+    ///
+    /// # Errors
+    /// Fails once the writer has ended.
+    pub fn change(&self, change: impl FnOnce(&mut Settings)) -> Result<(), SettingsError> {
+        self.values.send_modify(change);
+        self.save()
+    }
+
+    /// Saves the settings as they are now.
+    ///
+    /// # Errors
+    /// Fails once the writer has ended.
+    pub fn save(&self) -> Result<(), SettingsError> {
+        self.saves
+            .send(SaveRequest::Save)
+            .map_err(|_ended| SettingsError::WorkerStopped)
+    }
 }
 
 enum SaveRequest {
-    Save(Box<Snapshot>),
+    Save,
     Stop,
 }
 
-/// Writes the settings to disk on a thread of its own. Saves requested while a
-/// write runs are written as one, the newest.
+/// Owns the settings file: the only writer of it, on a thread of its own. Saves
+/// requested while a write runs are written as one, the newest.
 pub struct SettingsWriter {
-    requests: SaveRequests,
-    worker: JoinHandle<Result<(), SettingsError>>,
+    current: CurrentSettings,
+    worker: JoinHandle<()>,
 }
 
-/// Asks the [`SettingsWriter`] it came from for saves.
-#[derive(Clone)]
-pub struct SaveRequests(UnboundedSender<SaveRequest>);
-
 impl SettingsWriter {
-    /// `on_failure` runs on the writer's thread when a failed save ends it;
-    /// [`SettingsWriter::stop`] returns that failure.
+    /// `on_failure` takes each failed save, on the writer's thread. The writer
+    /// goes on to the saves requested after it.
     ///
     /// # Errors
     /// Fails when the writer's runtime or thread cannot be created.
-    pub fn start(on_failure: impl FnOnce() + Send + 'static) -> Result<Self, SettingsError> {
+    pub fn start(
+        settings: Settings,
+        on_failure: impl Fn(SettingsError) + Send + 'static,
+    ) -> Result<Self, SettingsError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .map_err(SettingsError::WorkerRuntime)?;
-        let (requests, requested) = unbounded_channel();
+        let (values, newest) = watch::channel(settings);
+        let (saves, requested) = unbounded_channel();
         let worker = std::thread::Builder::new()
             .name("settings-writer".into())
-            .spawn(move || {
-                let written = runtime.block_on(write_requested(requested));
-                if written.is_err() {
-                    on_failure();
-                }
-                written
-            })
+            .spawn(move || runtime.block_on(write_requested(requested, newest, on_failure)))
             .map_err(SettingsError::WorkerThread)?;
         Ok(Self {
-            requests: SaveRequests(requests),
+            current: CurrentSettings { values, saves },
             worker,
         })
     }
 
     #[must_use]
-    pub fn requests(&self) -> SaveRequests {
-        self.requests.clone()
+    pub fn current(&self) -> CurrentSettings {
+        self.current.clone()
     }
 
     /// Writes the saves requested so far, then ends the writer. Later requests
     /// fail.
     ///
     /// # Errors
-    /// Fails with the failed save that ended the writer, or when its thread
-    /// panicked.
+    /// Fails when the writer's thread panicked.
     pub fn stop(self) -> Result<(), SettingsError> {
-        let stopping = self.requests.0.send(SaveRequest::Stop);
+        let stopping = self.current.saves.send(SaveRequest::Stop);
         self.worker
             .join()
-            .map_err(|_panic| SettingsError::WorkerPanicked)??;
+            .map_err(|_panic| SettingsError::WorkerPanicked)?;
         stopping.map_err(|_ended| SettingsError::WorkerStopped)
-    }
-}
-
-impl SaveRequests {
-    /// Saves the settings as they are now.
-    ///
-    /// # Errors
-    /// Fails once the writer has ended.
-    pub fn request(&self) -> Result<(), SettingsError> {
-        let snapshot = {
-            let state = state().lock();
-            Snapshot {
-                data: state.data.clone(),
-                path: state.path.clone(),
-            }
-        };
-        self.0
-            .send(SaveRequest::Save(Box::new(snapshot)))
-            .map_err(|_ended| SettingsError::WorkerStopped)
     }
 }
 
 async fn write_requested(
     mut requested: UnboundedReceiver<SaveRequest>,
-) -> Result<(), SettingsError> {
-    let mut newest = None;
+    newest: watch::Receiver<Settings>,
+    on_failure: impl Fn(SettingsError),
+) {
+    let mut unsaved = false;
     loop {
         // Waits only with nothing left to write.
-        let request = if newest.is_some() {
+        let request = if unsaved {
             requested.try_recv().ok()
         } else {
             match requested.recv().await {
                 Some(request) => Some(request),
-                None => return Ok(()),
+                None => return,
             }
         };
         match request {
-            Some(SaveRequest::Save(snapshot)) => newest = Some(snapshot),
+            Some(SaveRequest::Save) => unsaved = true,
             // What was requested before the close is still received.
             Some(SaveRequest::Stop) => requested.close(),
             None => {
-                if let Some(snapshot) = newest.take() {
-                    save_data(&snapshot.path, &snapshot.data)?;
+                unsaved = false;
+                if let Err(error) = write_newest(&newest) {
+                    on_failure(error);
                 }
             }
         }
     }
+}
+
+fn write_newest(newest: &watch::Receiver<Settings>) -> Result<(), SettingsError> {
+    // Released before the write, so no change waits for the disk.
+    let (path, file) = {
+        let settings = newest.borrow();
+        (settings.path.clone(), settings.data.to_file())
+    };
+    let mut text = serde_json::to_string_pretty(&file).map_err(SettingsError::Encode)?;
+    text.push('\n');
+    jfn_paths::write_atomic(&path, text.as_bytes())
+        .map_err(|source| SettingsError::Write { path, source })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -446,6 +454,8 @@ pub struct DeviceNameError(#[from] std::env::VarError);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
+    #[error("config directory: {0}")]
+    Directory(#[source] std::io::Error),
     #[error("settings read from {}: {source}", path.display())]
     Read {
         path: PathBuf,
@@ -480,105 +490,126 @@ pub enum SettingsError {
     WorkerPanicked,
 }
 
-fn save_data(path: &Path, data: &SettingsData) -> Result<(), SettingsError> {
-    let mut text = serde_json::to_string_pretty(&data.to_file()).map_err(SettingsError::Encode)?;
-    text.push('\n');
-    let _guard = SAVE_LOCK.lock();
-    jfn_paths::write_atomic(path, text.as_bytes()).map_err(|source| SettingsError::Write {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-// =====================================================================
-// Public Rust API
-// =====================================================================
-
-/// Initialize the settings store with the on-disk path. Idempotent: only the
-/// first call sets the path; subsequent calls are ignored.
-pub fn settings_init(path: &Path) {
-    let mut st = state().lock();
-    if st.path.as_os_str().is_empty() {
-        st.path = path.to_path_buf();
-    }
-}
-
-/// Load settings from the configured path. Missing keys keep their defaults, and
-/// so does every key when the file does not exist yet.
-///
-/// # Errors
-/// Fails when the file cannot be read, contains invalid JSON, or holds a key
-/// whose value is not one the setting takes.
-pub fn settings_load() -> Result<(), SettingsError> {
-    let mut st = state().lock();
-    let path = st.path.clone();
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(SettingsError::Read { path, source }),
-    };
-    let file = serde_json::from_str::<SettingsFile>(&contents).map_err(|source| {
-        SettingsError::Malformed {
-            path: path.clone(),
-            source,
-        }
-    })?;
-    st.data
-        .overlay(file)
-        .map_err(|source| SettingsError::Geometry { path, source })
-}
-
-/// Serialize current state and atomically write to the configured path.
-///
-/// # Errors
-/// Fails when the settings cannot be encoded or written.
-pub fn settings_save() -> Result<(), SettingsError> {
-    let (path, snap) = {
-        let st = state().lock();
-        (st.path.clone(), st.data.clone())
-    };
-    save_data(&path, &snap)
-}
-
 macro_rules! string_accessors {
-    ($getter:ident, $setter:ident, $field:ident) => {
-        pub fn $getter() -> String {
-            state().lock().data.$field.clone()
+    ($getter:ident, $setter:ident) => {
+        #[must_use]
+        pub fn $getter(&self) -> &str {
+            &self.data.$getter
         }
-        pub fn $setter(v: &str) {
-            state().lock().data.$field = v.to_string();
+        pub fn $setter(&mut self, v: &str) {
+            self.data.$getter = v.to_string();
         }
     };
 }
 
 macro_rules! bool_accessors {
-    ($getter:ident, $setter:ident, $field:ident) => {
-        pub fn $getter() -> bool {
-            state().lock().data.$field
+    ($getter:ident, $setter:ident, $($field:ident).+) => {
+        #[must_use]
+        pub const fn $getter(&self) -> bool {
+            self.data.$($field).+
         }
-        pub fn $setter(v: bool) {
-            state().lock().data.$field = v;
+        pub const fn $setter(&mut self, v: bool) {
+            self.data.$($field).+ = v;
         }
     };
 }
 
-string_accessors!(server_url, set_server_url, server_url);
+impl Settings {
+    /// Reads the settings file in the config directory. Missing keys keep their
+    /// defaults, and so does every key when the file does not exist yet.
+    ///
+    /// # Errors
+    /// Fails when there is no config directory, or when the file cannot be read,
+    /// contains invalid JSON, or holds a key whose value is not one the setting
+    /// takes.
+    pub fn load(directories: &Directories) -> Result<Self, SettingsError> {
+        let path = directories
+            .config_dir()
+            .map_err(SettingsError::Directory)?
+            .join("settings.json");
+        let mut data = SettingsData::default();
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { data, path });
+            }
+            Err(source) => return Err(SettingsError::Read { path, source }),
+        };
+        let file = match serde_json::from_str::<SettingsFile>(&contents) {
+            Ok(file) => file,
+            Err(source) => return Err(SettingsError::Malformed { path, source }),
+        };
+        match data.overlay(file) {
+            Ok(()) => Ok(Self { data, path }),
+            Err(source) => Err(SettingsError::Geometry { path, source }),
+        }
+    }
 
-#[must_use]
-pub fn hwdec() -> Hwdec {
-    state().lock().data.hwdec
-}
+    string_accessors!(server_url, set_server_url);
 
-pub fn set_hwdec(v: Hwdec) {
-    state().lock().data.hwdec = v;
-}
-string_accessors!(audio_passthrough, set_audio_passthrough, audio_passthrough);
-string_accessors!(audio_channels, set_audio_channels, audio_channels);
-string_accessors!(log_level, set_log_level, log_level);
+    #[must_use]
+    pub const fn hwdec(&self) -> Hwdec {
+        self.data.hwdec
+    }
 
-#[must_use]
-pub fn device_name() -> String {
-    state().lock().data.device_name.clone()
+    pub const fn set_hwdec(&mut self, v: Hwdec) {
+        self.data.hwdec = v;
+    }
+
+    string_accessors!(audio_passthrough, set_audio_passthrough);
+    string_accessors!(audio_channels, set_audio_channels);
+    string_accessors!(log_level, set_log_level);
+
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.data.device_name
+    }
+
+    /// Setter for `device_name`.
+    ///
+    /// Trims and collapses whitespace, truncates to the
+    /// server's 64-char `DeviceName` column limit, and clears the override when the
+    /// result matches `platform_default` (so hostname changes propagate
+    /// automatically on the next launch).
+    pub fn set_device_name(&mut self, raw: &str, platform_default: &str) {
+        self.data.device_name = normalize_device_name(raw, platform_default);
+    }
+
+    bool_accessors!(audio_exclusive, set_audio_exclusive, audio_exclusive);
+    bool_accessors!(
+        transparent_titlebar,
+        set_transparent_titlebar,
+        chrome.transparent_titlebar
+    );
+    bool_accessors!(force_transcoding, set_force_transcoding, force_transcoding);
+
+    /// The user's explicit decoration choice, unresolved; `None` when unset.
+    #[must_use]
+    pub const fn configured_window_decorations(&self) -> Option<WindowDecorations> {
+        self.data.chrome.decorations
+    }
+
+    pub const fn set_window_decorations(&mut self, v: Option<WindowDecorations>) {
+        self.data.chrome.decorations = v;
+    }
+
+    bool_accessors!(hide_scrollbar, set_hide_scrollbar, chrome.hide_scrollbar);
+
+    #[must_use]
+    pub const fn window_geometry(&self) -> &JfnWindowGeometry {
+        &self.data.window
+    }
+
+    pub fn set_window_geometry(&mut self, g: JfnWindowGeometry) {
+        self.data.window = g;
+    }
+
+    /// # Errors
+    /// Fails when this machine's name cannot be read or the settings cannot be
+    /// encoded.
+    pub fn cli_json(&self) -> Result<String, SettingsError> {
+        self.data.cli_json()
+    }
 }
 
 /// Clamp to the server's 64-byte `DeviceName` column, never splitting a
@@ -610,68 +641,6 @@ pub fn default_device_name() -> Result<String, DeviceNameError> {
     let mut s = std::env::var("COMPUTERNAME")?;
     truncate_device_name(&mut s);
     Ok(s)
-}
-
-/// Setter for `device_name`.
-///
-/// Trims and collapses whitespace, truncates to the
-/// server's 64-char `DeviceName` column limit, and clears the override when the
-/// result matches `platform_default` (so hostname changes propagate
-/// automatically on the next launch).
-pub fn set_device_name(raw: &str, platform_default: &str) {
-    let cleaned = normalize_device_name(raw, platform_default);
-    state().lock().data.device_name = cleaned;
-}
-
-bool_accessors!(audio_exclusive, set_audio_exclusive, audio_exclusive);
-bool_accessors!(
-    disable_gpu_compositing,
-    set_disable_gpu_compositing,
-    disable_gpu_compositing
-);
-#[must_use]
-pub fn transparent_titlebar() -> bool {
-    state().lock().data.chrome.transparent_titlebar
-}
-
-pub fn set_transparent_titlebar(v: bool) {
-    state().lock().data.chrome.transparent_titlebar = v;
-}
-bool_accessors!(force_transcoding, set_force_transcoding, force_transcoding);
-/// The user's explicit decoration choice, unresolved; `None` when unset.
-#[must_use]
-pub fn configured_window_decorations() -> Option<WindowDecorations> {
-    state().lock().data.chrome.decorations
-}
-
-pub fn set_window_decorations(v: Option<WindowDecorations>) {
-    state().lock().data.chrome.decorations = v;
-}
-
-#[must_use]
-pub fn hide_scrollbar() -> bool {
-    state().lock().data.chrome.hide_scrollbar
-}
-
-pub fn set_hide_scrollbar(v: bool) {
-    state().lock().data.chrome.hide_scrollbar = v;
-}
-
-#[must_use]
-pub fn window_geometry() -> JfnWindowGeometry {
-    state().lock().data.window.clone()
-}
-
-pub fn set_window_geometry(g: JfnWindowGeometry) {
-    state().lock().data.window = g;
-}
-
-/// # Errors
-/// Fails when this machine's name cannot be read or the settings cannot be
-/// encoded.
-pub fn cli_json() -> Result<String, SettingsError> {
-    let snap = state().lock().data.clone();
-    snap.cli_json()
 }
 
 fn normalize_device_name(raw: &str, platform_default: &str) -> String {

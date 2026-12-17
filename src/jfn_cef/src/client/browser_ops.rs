@@ -133,10 +133,14 @@ impl Inner {
             ),
         );
 
+        let window_decorations = self
+            .settings
+            .read(jfn_config::Settings::configured_window_decorations);
         let mut extra = crate::injection::build_web(
             self.surface().platform().platform(),
             &self.device_profile_json,
             shared,
+            window_decorations,
         )
         .into_dictionary()?;
 

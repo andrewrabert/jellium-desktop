@@ -2365,7 +2365,6 @@ dependencies = [
  "gethostname",
  "jfn-paths",
  "jfn-platform-abi",
- "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2515,7 +2514,6 @@ version = "0.1.0-dev"
 dependencies = [
  "dirs",
  "nix",
- "parking_lot 0.13.0",
  "tempfile",
 ]
 

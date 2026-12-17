@@ -210,6 +210,8 @@ pub struct InitOptions {
     pub log_severity: LogSeverity,
     pub remote_debugging_port: DebuggingPort,
     pub disable_gpu_compositing: bool,
+    /// Where Chromium keeps its profile and caches.
+    pub root_cache_path: std::path::PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -429,6 +431,7 @@ impl BrowserCef {
         gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
         rt: &tokio::runtime::Handle,
         shutdown: jfn_playback::Shutdown,
+        settings: jfn_config::CurrentSettings,
         options: &InitOptions,
     ) -> Result<InitializedCef, InitError> {
         let session = std::sync::Arc::new(Session::new(rt));
@@ -440,6 +443,7 @@ impl BrowserCef {
             gpu,
             &session,
             shutdown,
+            settings,
             options,
         );
         let lease = pin.0.take().ok_or(InitError::Native)?;

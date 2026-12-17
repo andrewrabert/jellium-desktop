@@ -8,8 +8,9 @@ use cef::ThreadId;
 use parking_lot::Mutex;
 
 use jfn_color::Rgb;
-use jfn_config::SaveRequests;
+use jfn_config::CurrentSettings;
 use jfn_gpu_paint::{DisplayRefresh, RefreshRate};
+use jfn_paths::Directories;
 use jfn_platform_abi::Visibility;
 use jfn_playback::CoordinatorHandle;
 
@@ -33,7 +34,8 @@ pub struct WebOverlayConfig {
     pub open_client_settings: Arc<dyn Fn() + Send + Sync>,
     pub page_color: tokio::sync::watch::Sender<Rgb>,
     pub playback: CoordinatorHandle,
-    pub save_settings: SaveRequests,
+    pub settings: CurrentSettings,
+    pub directories: Directories,
     pub display: DisplayRefresh,
     pub input: Arc<jfn_input::Router>,
     pub frame_rate: Option<RefreshRate>,
@@ -57,7 +59,8 @@ pub(crate) struct Overlay {
     open_client_settings: Arc<dyn Fn() + Send + Sync>,
     page_color: tokio::sync::watch::Sender<Rgb>,
     playback: CoordinatorHandle,
-    save_settings: SaveRequests,
+    settings: CurrentSettings,
+    directories: Directories,
     pub(crate) display: DisplayRefresh,
     input: Arc<jfn_input::Router>,
     session: Arc<crate::runtime::Session>,
@@ -198,7 +201,8 @@ impl WebOverlay {
                     open_client_settings: config.open_client_settings,
                     page_color: config.page_color,
                     playback: config.playback,
-                    save_settings: config.save_settings,
+                    settings: config.settings,
+                    directories: config.directories,
                     display: config.display,
                     input: Arc::clone(&config.input),
                     session: Arc::clone(&runtime.session),
@@ -284,6 +288,7 @@ impl WebOverlay {
             input: Arc::clone(&self.inner.input),
             deferred_navigation: Arc::clone(&self.inner.deferred_navigation),
             device_profile_json: Arc::clone(&self.inner.device_profile_json),
+            settings: self.inner.settings.clone(),
             paint_mode: self.inner.paint_mode,
             frame_rate,
             display: self.inner.display.clone(),
@@ -296,7 +301,8 @@ impl WebOverlay {
             Arc::clone(&self.inner.open_client_settings),
             self.inner.page_color.clone(),
             self.inner.playback.clone(),
-            self.inner.save_settings.clone(),
+            self.inner.settings.clone(),
+            self.inner.directories.clone(),
         );
         self.inner
             .client
