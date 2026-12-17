@@ -1,93 +1,58 @@
-//! Resolved X11 paint tier (dmabuf → gpu → shm).
-//!
-//! [`resolve_and_store`] probes the X display's EGL, so it must run before
-//! [`crate::mpv_proxy::start`] repoints `DISPLAY`: the probe has to reach the
-//! real server, not the proxy. The result is stashed in [`RESOLVED`] and read
-//! by the platform from then on.
-
-use std::sync::OnceLock;
+//! The X11 paint tier: how overlay frames reach their windows.
 
 use jfn_gpu_paint::Surfaces;
 
 use crate::paint_override::X11PaintOverride;
+use crate::x11_state::AlreadyInitialized;
 
-/// The paint tier, resolved once at startup by [`resolve_and_store`].
-static RESOLVED: OnceLock<PaintTier> = OnceLock::new();
+#[derive(Debug, thiserror::Error)]
+pub enum PaintTierError {
+    #[error("dmabuf probe: {0}")]
+    Probe(String),
+    #[error("--platform-paint=dmabuf is not available on this display")]
+    DmabufUnavailable,
+    #[error("paint tier: {0}")]
+    Stored(#[from] AlreadyInitialized),
+}
 
-/// The app's compositor tier, resolved down the dmabuf → gpu → shm chain.
-pub struct PaintTier {
-    /// Whether CEF should produce shared textures: both halves of the question
-    /// answered yes.
-    pub use_dmabuf: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintTier {
+    Dmabuf,
+    Gpu,
+    Shm,
 }
 
 impl PaintTier {
-    /// The SHM tier: software presents only.
-    const SHM: Self = Self { use_dmabuf: false };
-
-    /// Resolves the paint tier. `--platform-paint` picks the entry tier, and an
-    /// unusable tier degrades to the next: dmabuf → gpu → shm.
-    fn resolve(gpu: &Surfaces) -> Self {
-        use X11PaintOverride as Req;
-        let requested = crate::paint_override::paint_override();
-        let want_gpu = !matches!(requested, Some(Req::Shm));
-        let want_dmabuf = matches!(requested, None | Some(Req::Dmabuf));
-
-        let (tier, resolved) = if want_gpu {
+    /// The tier the display supports, or the one `--platform-paint` requests.
+    ///
+    /// Probes the EGL of the X display `DISPLAY` names, so it runs while that
+    /// is still the real server.
+    pub fn resolve(
+        gpu: &Surfaces,
+        requested: Option<X11PaintOverride>,
+    ) -> Result<Self, PaintTierError> {
+        let tier = match requested {
+            Some(X11PaintOverride::Shm) => Self::Shm,
             // `can_import_shared` covers only our device; CEF's producer is
             // broken on NVIDIA proprietary X11.
-            let use_dmabuf = want_dmabuf && gpu.can_import_shared() && cef_dmabuf_producer_ok();
-            if use_dmabuf {
-                tracing::info!("paint: dmabuf import");
-            } else {
-                tracing::info!("paint: GPU pixel-upload");
+            None | Some(X11PaintOverride::Dmabuf)
+                if gpu.can_import_shared() && cef_dmabuf_producer_ok()? =>
+            {
+                Self::Dmabuf
             }
-            let entry = if use_dmabuf { Req::Dmabuf } else { Req::Gpu };
-            (Self { use_dmabuf }, entry)
-        } else {
-            tracing::info!("paint: using SHM");
-            (Self::SHM, Req::Shm)
+            Some(X11PaintOverride::Dmabuf) => return Err(PaintTierError::DmabufUnavailable),
+            Some(X11PaintOverride::Gpu) | None => Self::Gpu,
         };
-
-        if let Some(req) = requested
-            && req != resolved
-        {
-            tracing::warn!(
-                "--platform-paint={} unavailable; using {}",
-                paint_name(req),
-                paint_name(resolved)
-            );
+        match tier {
+            Self::Dmabuf => tracing::info!("paint: dmabuf import"),
+            Self::Gpu => tracing::info!("paint: GPU pixel-upload"),
+            Self::Shm => tracing::info!("paint: using SHM"),
         }
-        tier
+        Ok(tier)
     }
 }
 
-/// Resolve the paint tier and store it. Must run before the mpv proxy repoints
-/// `DISPLAY` — see module docs. Idempotent.
-pub fn resolve_and_store(gpu: &Surfaces) {
-    let _ = RESOLVED.set(PaintTier::resolve(gpu));
-}
-
-/// The resolved paint tier, set once and never replaced.
-pub fn resolved() -> Option<&'static PaintTier> {
-    RESOLVED.get()
-}
-
-/// Whether the paint tier has been resolved. Used as an ordering tripwire.
-pub fn is_resolved() -> bool {
-    RESOLVED.get().is_some()
-}
-
-const fn paint_name(mode: X11PaintOverride) -> &'static str {
-    match mode {
-        X11PaintOverride::Dmabuf => "dmabuf",
-        X11PaintOverride::Gpu => "gpu",
-        X11PaintOverride::Shm => "shm",
-    }
-}
-
-fn cef_dmabuf_producer_ok() -> bool {
-    unsafe {
-        jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe(c"x11".as_ptr(), std::ptr::null_mut())
-    }
+fn cef_dmabuf_producer_ok() -> Result<bool, PaintTierError> {
+    unsafe { jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe("x11", std::ptr::null_mut()) }
+        .map_err(PaintTierError::Probe)
 }

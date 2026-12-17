@@ -1,36 +1,37 @@
 //! Process entry point. [`jfn_app_main`] owns the full main loop and
 //! returns the exit code.
 
-use std::ffi::{CStr, CString, c_char, c_int};
-use std::path::{Path, PathBuf};
-use std::ptr;
+use std::ffi::c_int;
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::instance_ipc::jfn::{Request, Response};
 use crate::instance_ipc::{Listener, Start, Stream};
+use crate::platform_install::PreparedBackend;
 use crate::shell::metadata::ApplicationMetadata;
 use crate::theme_color::ThemeColor;
+use crate::window_geometry::WindowGeometryController;
 use clap::Parser;
 use jfn_cef::version::CefVersion;
 use jfn_cef::{APP_VERSION_FULL, BrowserCef, InitializedCef, LoadedCef, ProcessDispatch};
 use jfn_color::Rgb;
 use jfn_logging::{Category, Level};
 use jfn_platform_abi::{
-    IdleInhibitLevel, Instance, MpvScreen, Platform, WindowGeometry, WindowStateError,
+    DisplayBackend, IdleInhibitLevel, Instance, LivePlatform, MpvScreen, Platform, PlatformError,
+    PlatformInitError, WindowChanges, WindowDecorations, WindowGeometry, WindowStateError,
 };
+use jfn_playback::ingest_driver::{IngestError, IngestionError, IngestionStartError};
+use jfn_playback::lifecycle::{Lifecycle, LifecycleEvent};
+use jfn_playback::{
+    CoordinatorError, CoordinatorHandle, MpvIngestion, PlaybackCoordinator, Shutdown,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::app_menu::AppMenu;
 use crate::cli;
-
-// Shorthand for the installed Platform backend. `install()` happens before
-// any of the call sites here run.
-fn plat() -> &'static dyn Platform {
-    // SAFETY: process wiring owns the prepared/runtime native phase until all producers stop.
-    unsafe { jfn_platform_abi::get() }
-}
-
-/// The started web overlay, for the C handler thunks the playback coordinator
-/// still calls through.
-static WEB_OVERLAY: parking_lot::Mutex<Option<jfn_cef::WebOverlay>> = parking_lot::Mutex::new(None);
+use crate::shell::{self, ShellHandle};
+use crate::startup_options::StartupOptions;
 
 #[derive(Debug, thiserror::Error)]
 enum RuntimeShutdownError {
@@ -42,16 +43,16 @@ enum RuntimeShutdownError {
 
 /// mpv background applied over the user's mpv.conf color for the app's
 /// lifetime before the theme rotator takes over.
-const STARTUP_BG_HEX: &str = "#101010";
+const STARTUP_BACKGROUND: Rgb = Rgb::from_packed(0x0010_1010);
 
 enum BackgroundCapture {
     Pending,
-    Applying { user_video_bg: u32 },
-    Applied { user_video_bg: u32 },
+    Applying { user_video_bg: Rgb },
+    Applied { user_video_bg: Rgb },
 }
 
 struct ReadyBoot {
-    user_video_bg: u32,
+    user_video_bg: Rgb,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,7 +62,17 @@ enum BootError {
     #[error("mpv terminated before its window became ready")]
     MpvTerminated,
     #[error("mpv event during startup: {0}")]
-    Ingest(#[from] jfn_playback::ingest_driver::IngestError),
+    Ingest(#[from] IngestError),
+    #[error("mpv during startup: {0}")]
+    Mpv(#[from] jfn_mpv::Error),
+    #[error("mpv during startup: {0}")]
+    Read(#[from] jfn_mpv::ReadError),
+    #[error(transparent)]
+    BackgroundColor(#[from] jfn_mpv::api::BackgroundColorError),
+    #[error("waiting for the mpv window: {0}")]
+    Window(#[from] PlatformInitError),
+    #[error("window state during startup: {0}")]
+    WindowState(#[from] WindowStateError),
 }
 
 impl BootError {
@@ -74,6 +85,88 @@ impl BootError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum LaunchError {
+    #[cfg(not(target_os = "linux"))]
+    #[error("platform startup: {0}")]
+    Platform(#[from] PlatformInitError),
+    #[error("CEF startup: {0}")]
+    Cef(#[from] jfn_cef::LoadError),
+    #[error("version output: {0}")]
+    VersionOutput(#[source] std::io::Error),
+    #[error(transparent)]
+    VersionInfo(#[from] jfn_mpv::probe::VersionInfoError),
+    #[error("config directory: {0}")]
+    ConfigDir(#[source] std::io::Error),
+    #[error(transparent)]
+    Settings(#[from] jfn_config::SettingsError),
+    #[error(transparent)]
+    Options(#[from] crate::startup_options::StartupOptionsError),
+    #[error("logging: {0}")]
+    Logging(#[from] jfn_logging::LogInitError),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StartupError {
+    #[error(transparent)]
+    Fonts(#[from] shell::FontWarmupError),
+    #[error("boot geometry: {0}")]
+    BootGeometry(#[from] crate::window_geometry::BootGeometryError),
+    #[error("GPU device: {0}")]
+    Gpu(#[from] jfn_gpu_paint::SurfaceLost),
+    #[error(transparent)]
+    MpvEnvironment(PlatformInitError),
+    #[error("host window: {0}")]
+    HostWindow(#[source] PlatformInitError),
+    #[error(transparent)]
+    MpvInit(#[from] jfn_mpv::boot::BootError),
+    #[error(transparent)]
+    Settings(#[from] jfn_config::SettingsError),
+    #[error("startup invariant violated: the playback coordinator outlives startup")]
+    PlaybackMissing,
+    #[error("startup invariant violated: overlay acquisition requires initialized CEF")]
+    CefMissing,
+    #[error("shell overlay unavailable: {0}")]
+    Shell(#[from] shell::StartError),
+    #[error(transparent)]
+    Cef(#[from] jfn_cef::InitError),
+    #[error(transparent)]
+    MpvWindow(#[from] BootError),
+    #[error("shell startup: {0}")]
+    ShellReadiness(#[from] shell::ReadinessError),
+    #[error("mpv versions: {0}")]
+    MpvVersions(#[from] jfn_mpv::ReadError),
+    #[error("titlebar theme color: {0}")]
+    ThemeColor(#[source] PlatformError),
+    #[error("device profile: {0}")]
+    DeviceProfile(#[from] DeviceProfileError),
+    #[error("display refresh rate: {0}")]
+    DisplayRefreshRate(#[source] jfn_mpv::Error),
+    #[error("[FLOW] mpv size reconcile: {0}")]
+    MpvSize(#[from] MpvReconcileError),
+    #[error("playback coordinator: {0}")]
+    PlaybackCoordinator(#[source] std::io::Error),
+    #[error("window mode reconcile: {0}")]
+    WindowMode(#[from] jfn_playback::ingest_driver::WindowModeError),
+    #[error("overlay startup: {0}")]
+    WebOverlay(#[from] jfn_cef::web_overlay::OverlayStartError),
+}
+
+impl StartupError {
+    fn report(&self) -> c_int {
+        let code = match self {
+            Self::MpvWindow(error) => error.exit_code(),
+            _ => EXIT_FAILURE,
+        };
+        if code == EXIT_SUCCESS {
+            tracing::info!(target: "Main", "{self}");
+        } else {
+            tracing::error!(target: "Main", "{self}");
+        }
+        code
+    }
+}
+
 /// What `CefInitialize` was given.
 struct CefInit {
     runtime: InitializedCef,
@@ -82,232 +175,134 @@ struct CefInit {
 }
 
 const EXIT_SUCCESS: c_int = 0;
-const EXIT_FAILURE: c_int = 1;
+pub const EXIT_FAILURE: c_int = 1;
 
 pub(crate) const DEFAULT_LOG_FILTER: &str = "info";
 
-fn cs(s: &str) -> CString {
-    CString::new(s).unwrap_or_default()
-}
-
-/// Normalize the audio-passthrough list: if `dts-hd` is present, drop
-/// bare `dts` (the HD variant subsumes it).
-fn normalize_passthrough(s: &str) -> String {
-    if !s.contains("dts-hd") {
-        return s.to_string();
-    }
-    s.split(',')
-        .filter(|c| *c != "dts")
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn init_logging(log_file: Option<&Path>, log_level: &str, version: &CefVersion) {
-    let log_path = log_file.map_or_default(|p| p.to_string_lossy().into_owned());
-
+fn init_logging(
+    log_file: Option<&Path>,
+    log_level: &str,
+    version: &CefVersion,
+) -> Result<UnboundedReceiver<jfn_logging::LogFailure>, jfn_logging::LogInitError> {
     let filter = if log_level.is_empty() {
-        DEFAULT_LOG_FILTER.to_string()
+        DEFAULT_LOG_FILTER
     } else {
-        log_level.to_string()
+        log_level
     };
-    jfn_logging::jfn_log_init(&log_path, &filter);
+    let failures = jfn_logging::jfn_log_init(log_file, filter)?;
 
     tracing::info!(target: "Main", "jellium-desktop {APP_VERSION_FULL}");
     tracing::info!(target: "Main", "CEF {}", version);
-    if !log_path.is_empty() {
-        tracing::info!(target: "Main", "Log file: {log_path}");
+    if let Some(log_file) = log_file {
+        tracing::info!(target: "Main", "Log file: {}", log_file.display());
     }
+    Ok(failures)
 }
 
-fn log_mpv_versions() {
+fn log_mpv_versions(mpv: &jfn_mpv::Handle) -> Result<(), jfn_mpv::ReadError> {
     for prop in ["mpv-version", "ffmpeg-version"] {
-        let pc = cs(prop);
-        let v = unsafe { jfn_mpv::api::jfn_mpv_get_property_string(pc.as_ptr()) };
-        let s = if v.is_null() {
-            String::new()
-        } else {
-            let s = unsafe { CStr::from_ptr(v) }.to_string_lossy().into_owned();
-            unsafe { jfn_mpv::api::jfn_mpv_free_string(v) };
-            s
-        };
-        tracing::info!(target: "Main", "{prop} {s}");
+        let version = mpv.get_property_string(prop)?;
+        tracing::info!(target: "Main", "{prop} {version}");
     }
+    Ok(())
 }
 
 async fn setup_mpv_environment(
+    backend: &dyn Platform,
     gpu: &jfn_gpu_paint::Surfaces,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-    let mpv_home = jfn_paths::mpv_home();
+    let mpv_home = jfn_paths::mpv_home()
+        .map_err(|e| jfn_platform_abi::PlatformInitError::backend("mpv config directory", e))?;
     unsafe {
         std::env::set_var("MPV_HOME", &mpv_home);
     }
 
-    plat()
+    backend
         .mpv_host()
         .prepare(jfn_config::configured_window_decorations(), gpu)
         .await
 }
 
-struct StartupOptions {
-    hwdec: jfn_config::Hwdec,
-    audio_passthrough: String,
-    audio_exclusive: bool,
-    audio_channels: String,
-    log_level: String,
-    /// The file logs are written to; `None` disables file logging.
-    log_file: Option<PathBuf>,
-    disable_gpu_compositing: bool,
-    remote_debugging_port: jfn_cef::DebuggingPort,
-}
-
-fn resolve_startup_options(cli: &cli::Cli) -> StartupOptions {
-    let saved_hwdec = jfn_config::hwdec();
-    let saved_pass = jfn_config::audio_passthrough();
-    let saved_chans = jfn_config::audio_channels();
-    let saved_log_level = jfn_config::log_level();
-    let saved_audio_exclusive = jfn_config::audio_exclusive();
-
-    // An unknown CLI value falls back to the mpv default.
-    let hwdec = cli.hwdec.as_deref().map_or(saved_hwdec, |value| {
-        value.parse::<jfn_config::Hwdec>().unwrap_or_default()
-    });
-    let mut audio_passthrough = saved_pass;
-    let mut audio_exclusive = saved_audio_exclusive;
-    let mut audio_channels = saved_chans;
-    let mut log_level = saved_log_level;
-
-    let log_file = match cli.log_file.as_deref() {
-        Some("") => None,
-        Some(path) => Some(PathBuf::from(path)),
-        None => jfn_paths::default_log_file(),
-    };
-    let mut disable_gpu_compositing = false;
-    let remote_debugging_port = cli.remote_debug_port.unwrap_or_default();
-
-    if let Some(v) = cli.audio_passthrough.clone() {
-        audio_passthrough = v;
-    }
-    if let Some(v) = cli.audio_channels.clone() {
-        audio_channels = v;
-    }
-    if let Some(v) = cli.log_level.clone() {
-        log_level = v;
-    }
-    if cli.audio_exclusive {
-        audio_exclusive = true;
-    }
-    if cli.disable_gpu_compositing {
-        disable_gpu_compositing = true;
-    }
-
-    if !audio_passthrough.is_empty() {
-        audio_passthrough = normalize_passthrough(&audio_passthrough);
-    }
-
-    StartupOptions {
-        hwdec,
-        audio_passthrough,
-        audio_exclusive,
-        audio_channels,
-        log_level,
-        log_file,
-        disable_gpu_compositing,
-        remote_debugging_port,
-    }
-}
-
-struct MpvInitOptions<'a> {
-    backend_byte: u8,
-    boot_geometry: Option<&'a str>,
-    boot_force_position: bool,
-    boot_screen: Option<&'a MpvScreen>,
-    boot_window_max: bool,
-    embed_wid: Option<i64>,
-    hwdec: jfn_config::Hwdec,
-    audio_passthrough: &'a str,
-    audio_exclusive: bool,
-    audio_channels: &'a str,
-    mpv_log_level: &'a str,
-}
-
-fn init_mpv_handle(opts: &MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
-    let geometry_c = opts.boot_geometry.map(cs);
-    let screen = match opts.boot_screen {
-        Some(MpvScreen::Index(index)) => jfn_mpv::boot::BootScreen::Index(*index),
-        Some(MpvScreen::Name(name)) => jfn_mpv::boot::BootScreen::Name(name.as_str().to_owned()),
-        None => jfn_mpv::boot::BootScreen::Default,
-    };
-    let hwdec_c = cs(opts.hwdec.as_str());
-    let user_agent_c = cs(&format!("JelliumDesktop/{APP_VERSION_FULL}"));
-    let passthrough_c = cs(opts.audio_passthrough);
-    let channels_c = cs(opts.audio_channels);
-    let mpv_log_level_c = cs(opts.mpv_log_level);
-    let boot = jfn_mpv::boot::JfnMpvBoot {
-        display_backend: opts.backend_byte,
-        hwdec: hwdec_c.as_ptr(),
-        user_agent: user_agent_c.as_ptr(),
-        audio_passthrough: if opts.audio_passthrough.is_empty() {
-            ptr::null()
-        } else {
-            passthrough_c.as_ptr()
-        },
-        audio_exclusive: opts.audio_exclusive,
-        audio_channels: if opts.audio_channels.is_empty() {
-            ptr::null()
-        } else {
-            channels_c.as_ptr()
-        },
-        geometry: geometry_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-        wid: opts.embed_wid.unwrap_or(0),
-        force_window_position: opts.boot_force_position,
-        screen,
-        window_maximized_at_boot: opts.boot_window_max,
-        mpv_log_level: mpv_log_level_c.as_ptr(),
-        client_side_decorations: jfn_config::client_side_decorations(),
-    };
-    unsafe { jfn_mpv::boot::jfn_mpv_handle_init(&raw const boot) }
-}
-
 /// The boot wait's state: one turn drains mpv's queue into it.
 struct BootPump {
+    mpv: Arc<jfn_mpv::Handle>,
+    backend: &'static dyn Platform,
     boot: BackgroundCapture,
+    playback: CoordinatorHandle,
     outcome: Result<ReadyBoot, BootError>,
 }
 impl BootPump {
     async fn drain(&mut self, wait: jfn_platform_abi::VoWait) -> std::ops::ControlFlow<()> {
         use std::ops::ControlFlow::{Break, Continue};
-        if jfn_playback::shutdown::jfn_shutting_down() {
-            self.outcome = Err(BootError::Canceled);
-            return Break(());
+        self.outcome = match self.advance(wait).await {
+            Ok(Some(ready)) => Ok(ready),
+            Ok(None) => return Continue(()),
+            Err(error) => Err(error),
+        };
+        Break(())
+    }
+
+    async fn advance(
+        &mut self,
+        wait: jfn_platform_abi::VoWait,
+    ) -> Result<Option<ReadyBoot>, BootError> {
+        if self.playback.shutdown().is_requested() {
+            return Err(BootError::Canceled);
         }
         loop {
-            let event = jfn_mpv::api::wait_event_owned(jfn_mpv::api::NO_WAIT);
-            match consume_boot_event(&mut self.boot, event).await {
+            let event = self.mpv.wait_event_owned(jfn_mpv::api::NO_WAIT)?;
+            match self.consume(event).await? {
                 BootEvent::Idle => break,
-                BootEvent::Fatal => return Break(()),
-                BootEvent::Ingest(error) => {
-                    self.outcome = Err(error.into());
-                    return Break(());
-                }
                 BootEvent::Consumed => {}
             }
         }
-        if let Some(ready) = boot_progress(&self.boot) {
-            self.outcome = Ok(ready);
-            return Break(());
+        if let Some(ready) = boot_progress(self.backend, &self.boot)? {
+            return Ok(Some(ready));
         }
         if wait == jfn_platform_abi::VoWait::Event {
-            let event = jfn_mpv::api::wait_event_owned(jfn_mpv::api::WAIT_FOREVER);
-            match consume_boot_event(&mut self.boot, event).await {
-                BootEvent::Fatal => return Break(()),
-                BootEvent::Ingest(error) => {
-                    self.outcome = Err(error.into());
-                    return Break(());
+            let event = self.mpv.wait_event_owned(jfn_mpv::api::WAIT_FOREVER)?;
+            self.consume(event).await?;
+        }
+        Ok(None)
+    }
+
+    /// Handles one mpv event during boot.
+    async fn consume(&mut self, event: jfn_mpv::api::WaitEvent) -> Result<BootEvent, BootError> {
+        match event {
+            jfn_mpv::api::WaitEvent::None => return Ok(BootEvent::Idle),
+            jfn_mpv::api::WaitEvent::LogMessage(m) => jfn_mpv::forward_log_to_tracing(&m),
+            jfn_mpv::api::WaitEvent::Event(
+                jfn_mpv::Event::Shutdown | jfn_mpv::Event::EndFile(_),
+            ) => {
+                return Err(BootError::MpvTerminated);
+            }
+            jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::GetPropertyReply {
+                reply: jfn_mpv::api::BACKGROUND_COLOR_REPLY,
+                error,
+                ref value,
+                ..
+            }) => {
+                let user_video_bg = jfn_mpv::api::background_color_from_reply(error, value)?;
+                self.mpv.set_startup_background_color(STARTUP_BACKGROUND)?;
+                self.boot = BackgroundCapture::Applying { user_video_bg };
+            }
+            jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::SetPropertyReply {
+                reply: jfn_mpv::api::STARTUP_BACKGROUND_SET_REPLY,
+                error,
+            }) => {
+                jfn_mpv::check(error)?;
+                if let BackgroundCapture::Applying { user_video_bg } = self.boot {
+                    self.boot = BackgroundCapture::Applied { user_video_bg };
                 }
-                BootEvent::Idle | BootEvent::Consumed => {}
+            }
+            jfn_mpv::api::WaitEvent::Event(event) => {
+                let flow = self.playback.ingest_mpv_event(&event, self.backend).await?;
+                if flow.is_break() {
+                    return Err(BootError::MpvTerminated);
+                }
             }
         }
-        Continue(())
+        Ok(BootEvent::Consumed)
     }
 }
 impl jfn_platform_abi::VoPump for BootPump {
@@ -322,31 +317,52 @@ impl jfn_platform_abi::VoPump for BootPump {
 /// Returns the completed boot state or the reason startup stopped.
 async fn wait_for_vo_window(
     rt: &tokio::runtime::Handle,
-    boot: BackgroundCapture,
+    mpv: &MpvRuntime,
+    playback: CoordinatorHandle,
+    backend: &'static dyn Platform,
 ) -> Result<ReadyBoot, BootError> {
-    let shutdown_wake = crate::manager::BootShutdownWake::start(rt);
+    let mpv = mpv.handle()?;
+    let shutdown_wake = crate::manager::BootShutdownWake::start(
+        rt,
+        Arc::downgrade(&mpv),
+        playback.shutdown().clone(),
+    );
     tracing::info!(target: "Main", "Waiting for mpv window...");
     let started = std::time::Instant::now();
     let mut pump = BootPump {
-        boot,
+        mpv,
+        backend,
+        boot: BackgroundCapture::Pending,
+        playback,
         outcome: Err(BootError::MpvTerminated),
     };
-    let waited = caught(plat().mpv_host().run_vo_wait(&mut pump)).await;
-    if waited.is_ok() && pump.outcome.is_ok() {
+    let waited = caught(backend.mpv_host().run_vo_wait(&mut pump)).await;
+    if matches!(waited, Ok(Ok(()))) && pump.outcome.is_ok() {
         tracing::info!(target: "Main", "mpv window ready in {} ms", started.elapsed().as_millis());
     }
     // The wake task has ended on every path out of the wait, an unwinding one
     // included.
     shutdown_wake.stop().await;
     match waited {
-        Ok(()) => pump.outcome,
+        Ok(Ok(())) => pump.outcome,
+        Ok(Err(error)) => Err(error.into()),
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 
-fn publish_device_profile(mpv_raw: *mut jfn_mpv::sys::mpv_handle) {
-    let caps = unsafe { jfn_mpv::capabilities::query_raw(mpv_raw) };
-    let decoders: Vec<jfn_jellyfin::Codec> = caps
+#[derive(Debug, thiserror::Error)]
+enum DeviceProfileError {
+    #[error("mpv handle: {0}")]
+    Mpv(#[from] jfn_mpv::Error),
+    #[error("mpv capabilities: {0}")]
+    Capabilities(#[from] jfn_mpv::ReadError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+fn device_profile(mpv: &MpvRuntime) -> Result<String, DeviceProfileError> {
+    let capabilities = jfn_mpv::capabilities::query(mpv.handle()?.as_ref())?;
+    let decoders: Vec<jfn_jellyfin::Codec> = capabilities
         .decoders
         .into_iter()
         .map(|c| jfn_jellyfin::Codec {
@@ -358,18 +374,15 @@ fn publish_device_profile(mpv_raw: *mut jfn_mpv::sys::mpv_handle) {
             },
         })
         .collect();
-    let force = jfn_config::force_transcoding();
     let profile = jfn_jellyfin::build_device_profile(
         &decoders,
-        &caps.demuxers,
+        &capabilities.demuxers,
         "Jellium Desktop",
         APP_VERSION_FULL,
-        force,
-    );
+        jfn_config::force_transcoding(),
+    )?;
     tracing::info!(target: "Main", "Device profile: {profile}");
-    unsafe {
-        jfn_cef::injection::jfn_cef_set_device_profile_json(profile.as_ptr().cast(), profile.len());
-    }
+    Ok(profile)
 }
 
 /// Consumes the browser bootstrap and returns its initialized session.
@@ -380,7 +393,8 @@ fn initialize_cef(
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
-    let shared_textures = plat().shared_texture_supported() && !opts.disable_gpu_compositing;
+    let shared_textures =
+        platform.platform().shared_texture_supported() && !opts.disable_gpu_compositing;
     tracing::info!(target: "Main", "[FLOW] calling CefInitialize...");
     let started = std::time::Instant::now();
     let runtime = runtime.initialize(
@@ -402,79 +416,84 @@ fn initialize_cef(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("failed to start mpv event thread")]
-struct PlaybackStartError;
-
-struct PlaybackCoordination {
-    stopped: bool,
+enum PlaybackStartError {
+    #[error("mpv handle: {0}")]
+    Mpv(#[from] jfn_mpv::Error),
+    #[error(transparent)]
+    Ingestion(#[from] IngestionStartError),
+    #[error(transparent)]
+    MediaSession(#[from] PlatformError),
 }
 
-/// How the producers' threads ended when they were joined.
-struct StoppedPlayback {
-    media: std::thread::Result<()>,
-    ingest: std::thread::Result<()>,
+struct PlaybackCoordination {
+    backend: &'static dyn Platform,
+    coordinator: PlaybackCoordinator,
+    ingestion: Option<MpvIngestion>,
 }
 
 impl PlaybackCoordination {
-    fn stop(mut self) -> StoppedPlayback {
-        self.stopped = true;
-        StoppedPlayback {
-            media: plat().media_session().stop(),
-            ingest: jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread(),
+    const fn new(coordinator: PlaybackCoordinator, backend: &'static dyn Platform) -> Self {
+        Self {
+            backend,
+            coordinator,
+            ingestion: None,
         }
+    }
+
+    fn handle(&self) -> CoordinatorHandle {
+        self.coordinator.handle()
+    }
+
+    fn connect(&mut self, rt: &tokio::runtime::Handle) -> std::io::Result<()> {
+        self.coordinator.connect(rt)
+    }
+
+    fn start_producers(
+        &mut self,
+        instance: &Instance,
+        mpv: &MpvRuntime,
+        theme_color: tokio::sync::watch::Receiver<Rgb>,
+    ) -> Result<(), PlaybackStartError> {
+        self.backend.media_session().start(instance)?;
+        self.ingestion = Some(MpvIngestion::start(
+            mpv.handle()?,
+            self.handle(),
+            theme_color,
+        )?);
+        Ok(())
+    }
+
+    fn stop_producers(&mut self) -> Vec<CleanupError> {
+        let media = self
+            .backend
+            .media_session()
+            .stop()
+            .map_err(CleanupError::from);
+        let ingestion = self.ingestion.take().map_or(Ok(()), |ingestion| {
+            ingestion.stop().map_err(CleanupError::from)
+        });
+        [media, ingestion]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect()
+    }
+
+    async fn shutdown(mut self) -> Vec<CleanupError> {
+        let mut failures = self.stop_producers();
+        failures.extend(self.coordinator.stop().await.err().map(CleanupError::from));
+        failures
     }
 }
 
 /// Drop cannot wait for the coordinator: it stops the producers only.
 impl Drop for PlaybackCoordination {
     fn drop(&mut self) {
-        if !self.stopped {
-            let media = plat().media_session().stop();
-            let ingest = jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
-            if media.is_err() || ingest.is_err() {
-                tracing::error!(target: "Main", "a playback producer thread panicked");
-            }
+        let failures = self.stop_producers();
+        if !failures.is_empty() {
+            tracing::error!(target: "Main", "playback: {}", CleanupErrors(failures));
+            std::process::exit(EXIT_FAILURE);
         }
     }
-}
-impl StoppedPlayback {
-    /// Every thread of playback that panicked, the coordinator's included.
-    async fn shutdown(self) -> Vec<CleanupError> {
-        let coordinator = jfn_playback::ffi::jfn_playback_shutdown().await;
-        [
-            joined("media sink", self.media),
-            joined("mpv ingest", self.ingest),
-            joined("playback coordinator", coordinator),
-        ]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect()
-    }
-}
-
-/// A thread joined during cleanup: a failure when it panicked.
-fn joined(thread: &'static str, result: std::thread::Result<()>) -> Result<(), CleanupError> {
-    result.map_err(|_panic| CleanupError::ThreadPanicked(thread))
-}
-
-fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoordination {
-    jfn_playback::idle_inhibit_sink::jfn_playback_set_idle_inhibit_handler(Some(h_idle_inhibit));
-    jfn_playback::exec_js::jfn_playback_set_web_exec_js_handler(Some(h_web_exec_js));
-    jfn_playback::browser_sink::jfn_playback_set_browsers_refresh_rate_handler(Some(
-        h_browsers_set_refresh_rate,
-    ));
-
-    jfn_playback::ingest_driver::jfn_playback_set_fullscreen_handler(|fs| {
-        plat().set_fullscreen(fs);
-    });
-    jfn_playback::ingest_driver::jfn_playback_set_shutdown_handler(|| {
-        tracing::info!(target: "Main", "MPV_EVENT_SHUTDOWN received");
-        jfn_playback::jfn_shutdown_initiate();
-    });
-
-    // The coordinator reconciles immediately, so install every sink first.
-    jfn_playback::ffi::jfn_playback_init(rt);
-    PlaybackCoordination { stopped: false }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -483,8 +502,10 @@ enum CleanupError {
     Termination(String),
     #[error(transparent)]
     Fonts(#[from] crate::shell::FontWarmupError),
-    #[error("{0} thread panicked")]
-    ThreadPanicked(&'static str),
+    #[error(transparent)]
+    Coordinator(#[from] CoordinatorError),
+    #[error("mpv ingestion: {0}")]
+    Ingestion(#[from] IngestionError),
     #[error(transparent)]
     Shell(#[from] crate::shell::ShellShutdownError),
     #[error(transparent)]
@@ -495,6 +516,12 @@ enum CleanupError {
     HostRelease(#[from] jfn_platform_abi::HostReleaseError),
     #[error(transparent)]
     Detach(#[from] jfn_platform_abi::DetachError),
+    #[error(transparent)]
+    PlatformOperation(#[from] PlatformError),
+    #[error("platform failures: {0}")]
+    PlatformFailures(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Settings(#[from] jfn_config::SettingsError),
 }
 #[derive(Debug)]
 struct CleanupErrors(Vec<CleanupError>);
@@ -511,40 +538,107 @@ impl std::fmt::Display for CleanupErrors {
 }
 impl std::error::Error for CleanupErrors {}
 
-/// Owns the process mpv handle and its ingestion dependency. A runtime can only
-/// be terminated after ingestion has stopped, including startup rollback.
+#[derive(Debug, thiserror::Error)]
+enum MpvStopError {
+    #[error(transparent)]
+    Blocking(#[from] jfn_platform_abi::BlockingError),
+    #[error(transparent)]
+    Terminate(#[from] jfn_mpv::boot::BootError),
+    #[error("the termination did not run to its end")]
+    Unanswered,
+}
+
+enum MpvPhase {
+    Live {
+        mpv: Arc<jfn_mpv::Handle>,
+        window_wake: Option<jfn_platform_abi::WindowSubscription>,
+    },
+    Terminated,
+}
+
+/// Owns mpv from its start to its termination.
 struct MpvRuntime {
-    raw: std::ptr::NonNull<jfn_mpv::sys::mpv_handle>,
-    window_wake: Option<jfn_platform_abi::WindowSubscription>,
-    armed: bool,
+    phase: MpvPhase,
+    raw: *mut jfn_mpv::sys::mpv_handle,
+    window_changes: WindowChanges,
+    backend: &'static dyn Platform,
 }
 impl MpvRuntime {
-    fn new(raw: *mut jfn_mpv::sys::mpv_handle) -> Option<Self> {
-        Some(Self {
-            raw: std::ptr::NonNull::new(raw)?,
-            window_wake: None,
-            armed: true,
-        })
+    fn new(
+        mpv: jfn_mpv::Handle,
+        playback: &CoordinatorHandle,
+        backend: &'static dyn Platform,
+    ) -> Self {
+        let raw = mpv.raw();
+        let mpv = Arc::new(mpv);
+        playback.player().attach(&mpv);
+        Self {
+            phase: MpvPhase::Live {
+                mpv,
+                window_wake: None,
+            },
+            raw,
+            window_changes: playback.window_changes().clone(),
+            backend,
+        }
     }
     const fn raw(&self) -> *mut jfn_mpv::sys::mpv_handle {
-        self.raw.as_ptr()
+        self.raw
     }
-    async fn stop(&mut self) -> Result<(), jfn_platform_abi::BlockingError> {
-        if !self.disarm() {
-            return Ok(());
+    fn handle(&self) -> jfn_mpv::Result<Arc<jfn_mpv::Handle>> {
+        match &self.phase {
+            MpvPhase::Live { mpv, .. } => Ok(Arc::clone(mpv)),
+            MpvPhase::Terminated => Err(jfn_mpv::Error::uninitialized()),
         }
-        plat()
-            .run_blocking(Box::pin(async {
-                jfn_mpv::boot::jfn_mpv_handle_terminate();
+    }
+    fn prepare_boot_wait(&mut self) -> jfn_mpv::Result<()> {
+        let MpvPhase::Live { mpv, window_wake } = &mut self.phase else {
+            return Err(jfn_mpv::Error::uninitialized());
+        };
+        jfn_playback::ingest_driver::observe_mpv_properties(mpv, self.backend.display())?;
+
+        // force-window=yes keeps VO creation on mpv's core thread. The user's
+        // mpv.conf color is only known after mpv_initialize parsed the config, so
+        // the capture is async: the reply lands in the boot pump, which writes the
+        // override and gates boot readiness on it.
+        mpv.request_background_color()?;
+
+        // input-default-bindings=no drops the builtin CLOSE_WIN -> quit binding;
+        // the WM close button needs it back.
+        mpv.quit_on_window_close()?;
+
+        let woken = Arc::downgrade(mpv);
+        *window_wake = Some(self.window_changes.subscribe(move || {
+            if let Some(mpv) = woken.upgrade() {
+                mpv.wakeup();
+            }
+        }));
+        Ok(())
+    }
+    async fn stop(&mut self) -> Result<(), MpvStopError> {
+        let MpvPhase::Live { mpv, window_wake } =
+            std::mem::replace(&mut self.phase, MpvPhase::Terminated)
+        else {
+            return Ok(());
+        };
+        drop(window_wake);
+        let (ended, termination) = tokio::sync::oneshot::channel();
+        self.backend
+            .run_blocking(Box::pin(async move {
+                if let Err(Err(unheard)) = ended.send(jfn_mpv::boot::terminate(mpv)) {
+                    tracing::error!(target: "Main", "mpv termination: {unheard}");
+                    std::process::exit(EXIT_FAILURE);
+                }
             }))
-            .await
+            .await?;
+        Ok(termination.await.map_err(|_| MpvStopError::Unanswered)??)
     }
     /// The end of the cleanup that owns the runtime: `cleaned` is how that
     /// cleanup ended, under [`caught`].
     async fn leave<T>(mut self, cleaned: std::thread::Result<T>) -> T {
         match cleaned {
             Ok(value) => {
-                if self.armed {
+                if matches!(self.phase, MpvPhase::Live { .. }) {
                     let _ = Box::leak(Box::new(self));
                 }
                 value
@@ -552,30 +646,20 @@ impl MpvRuntime {
             Err(panic) => {
                 if let Err(error) = self.stop().await {
                     tracing::error!(target: "Main", "mpv termination retained: {error}");
-                    error.abandon();
+                    if let MpvStopError::Blocking(error) = error {
+                        error.abandon();
+                    }
                 }
                 std::panic::resume_unwind(panic)
             }
         }
     }
-    /// Stops what feeds the handle; `false` once that already happened.
-    fn disarm(&mut self) -> bool {
-        if !std::mem::replace(&mut self.armed, false) {
-            return false;
-        }
-        self.window_wake.take();
-        // [`PlaybackCoordination::stop`] joins these threads first on the
-        // ordinary path, and reports their panic through cleanup.
-        if jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread().is_err() {
-            tracing::error!(target: "Main", "an mpv event thread panicked");
-        }
-        true
-    }
 }
 impl Drop for MpvRuntime {
     fn drop(&mut self) {
-        if self.disarm() {
+        if matches!(self.phase, MpvPhase::Live { .. }) {
             tracing::error!(target: "Main", "mpv termination skipped: dropped without teardown");
+            std::process::exit(EXIT_FAILURE);
         }
     }
 }
@@ -591,9 +675,43 @@ struct MpvNative {
     gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 struct InitializedNative {
+    backend: &'static dyn Platform,
     platform: jfn_platform_abi::PlatformRuntime,
+    failures: PlatformFailures,
     mpv: MpvRuntime,
     gpu: Arc<jfn_gpu_paint::Surfaces>,
+}
+
+struct PlatformFailures {
+    collected: tokio::task::JoinHandle<Vec<PlatformError>>,
+    open: tokio::sync::oneshot::Sender<std::convert::Infallible>,
+}
+impl PlatformFailures {
+    fn collect(
+        rt: &tokio::runtime::Handle,
+        mut failures: tokio::sync::mpsc::UnboundedReceiver<PlatformError>,
+        shutdown: Shutdown,
+    ) -> Self {
+        let (open, mut closed) = tokio::sync::oneshot::channel();
+        let collected = rt.spawn(async move {
+            let mut failed = Vec::new();
+            loop {
+                let error = tokio::select! {
+                    biased;
+                    received = failures.recv() => match received {
+                        Some(error) => error,
+                        None => break,
+                    },
+                    _ = &mut closed => break,
+                };
+                tracing::error!(target: "Main", "platform: {error}");
+                shutdown.request();
+                failed.push(error);
+            }
+            failed
+        });
+        Self { collected, open }
+    }
 }
 trait NativePhase {
     async fn cleanup(self) -> Result<(), CleanupErrors>;
@@ -603,13 +721,13 @@ fn detached(error: jfn_platform_abi::DetachError, rest: Result<(), CleanupError>
     failures.extend(rest.err());
     CleanupErrors(failures)
 }
-fn post_window_failure(
-    failure: jfn_platform_abi::PostWindowError<jfn_platform_abi::BlockingError>,
-) -> CleanupError {
+fn post_window_failure(failure: jfn_platform_abi::PostWindowError<MpvStopError>) -> CleanupError {
     match failure {
         jfn_platform_abi::PostWindowError::Termination { error, post_window } => {
             let detail = error.to_string();
-            error.abandon();
+            if let MpvStopError::Blocking(error) = error {
+                error.abandon();
+            }
             post_window.abandon();
             CleanupError::Termination(detail)
         }
@@ -663,30 +781,51 @@ impl NativePhase for MpvNative {
 impl NativePhase for InitializedNative {
     async fn cleanup(self) -> Result<(), CleanupErrors> {
         let Self {
-            platform, mut mpv, ..
+            platform,
+            failures: PlatformFailures { collected, open },
+            mut mpv,
+            ..
         } = self;
-        platform.platform().set_idle_inhibit(IdleInhibitLevel::None);
         let cleaned = caught(async {
-            let failure = match platform.cleanup(mpv.stop()).await {
-                Ok(()) => return Ok(()),
-                Err(jfn_platform_abi::PlatformCleanupError::Busy { runtime, .. }) => {
+            let mut errors: Vec<CleanupError> = platform
+                .platform()
+                .set_idle_inhibit(IdleInhibitLevel::None)
+                .err()
+                .map(CleanupError::from)
+                .into_iter()
+                .collect();
+            match platform.cleanup(mpv.stop()).await {
+                Ok(()) => {}
+                Err(jfn_platform_abi::PlatformCleanupError::Busy {
+                    runtime, reason, ..
+                }) => {
                     // The termination only borrows mpv, which
                     // [`MpvRuntime::leave`] retains beside the runtime.
                     let _ = Box::leak(Box::new(runtime));
-                    jfn_platform_abi::PlatformBusy.into()
+                    drop(open);
+                    errors.push(reason.into());
                 }
                 Err(jfn_platform_abi::PlatformCleanupError::Termination { error, post_window }) => {
-                    post_window_failure(jfn_platform_abi::PostWindowError::Termination {
-                        error,
-                        post_window,
-                    })
+                    errors.push(post_window_failure(
+                        jfn_platform_abi::PostWindowError::Termination { error, post_window },
+                    ));
                 }
-                Err(jfn_platform_abi::PlatformCleanupError::HostRelease(error)) => error.into(),
+                Err(jfn_platform_abi::PlatformCleanupError::HostRelease(error)) => {
+                    errors.push(error.into());
+                }
                 Err(jfn_platform_abi::PlatformCleanupError::Detach { error, rest }) => {
-                    return Err(detached(error, rest.map_err(post_window_failure)));
+                    errors.extend(detached(error, rest.map_err(post_window_failure)).0);
                 }
-            };
-            Err(CleanupErrors(vec![failure]))
+            }
+            match collected.await {
+                Ok(failed) => errors.extend(failed.into_iter().map(CleanupError::from)),
+                Err(error) => errors.push(error.into()),
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(CleanupErrors(errors))
+            }
         })
         .await;
         mpv.leave(cleaned).await
@@ -724,6 +863,7 @@ impl<P: NativePhase> Drop for NativeOwner<P> {
     fn drop(&mut self) {
         if self.0.is_some() {
             tracing::error!(target: "Main", "native cleanup skipped: dropped without teardown");
+            std::process::exit(EXIT_FAILURE);
         }
     }
 }
@@ -751,14 +891,23 @@ impl StartupResources<MpvNative> {
     /// A failure leaves this phase in place for the scope that owns it.
     async fn initialize(
         &mut self,
+        live: &LivePlatform,
         rt: &tokio::runtime::Handle,
+        shutdown: Shutdown,
     ) -> Result<StartupResources<InitializedNative>, jfn_platform_abi::PlatformInitError> {
         let MpvNative { prepared, mpv, gpu } = self.native.take();
-        let initialized = prepared.initialize(rt, Arc::clone(&gpu), mpv.raw().cast());
+        let backend = prepared.platform();
+        let initialized = prepared.initialize(live, rt, Arc::clone(&gpu), mpv.raw().cast());
         match initialized.await {
-            Ok(platform) => Ok(StartupResources {
+            Ok((platform, failures)) => Ok(StartupResources {
                 services: self.services.advance(),
-                native: NativeOwner(Some(InitializedNative { platform, mpv, gpu })),
+                native: NativeOwner(Some(InitializedNative {
+                    backend,
+                    platform,
+                    failures: PlatformFailures::collect(rt, failures, shutdown),
+                    mpv,
+                    gpu,
+                })),
             }),
             Err((error, prepared)) => {
                 self.native.0 = Some(MpvNative { prepared, mpv, gpu });
@@ -770,9 +919,11 @@ impl StartupResources<MpvNative> {
 #[derive(Default)]
 struct Services {
     cleaned: bool,
+    backend: Option<&'static dyn Platform>,
     fonts: Option<crate::shell::FontWarmup>,
     cef: Option<CefInit>,
     shell: Option<crate::shell::Shell>,
+    settings: Option<jfn_config::SettingsWriter>,
     playback: Option<PlaybackCoordination>,
 }
 impl Services {
@@ -780,9 +931,11 @@ impl Services {
     const fn spent() -> Self {
         Self {
             cleaned: true,
+            backend: None,
             fonts: None,
             cef: None,
             shell: None,
+            settings: None,
             playback: None,
         }
     }
@@ -796,10 +949,8 @@ impl Services {
         if std::mem::replace(&mut self.cleaned, true) {
             return Ok(());
         }
-        let mut stopped = None;
-        let drained = caught(self.drain(&mut stopped)).await;
-        let stopped = stopped.or_else(|| self.playback.take().map(PlaybackCoordination::stop));
-        let playback = match stopped {
+        let drained = caught(self.drain()).await;
+        let playback = match self.playback.take() {
             Some(playback) => playback.shutdown().await,
             None => Vec::new(),
         };
@@ -816,31 +967,32 @@ impl Services {
     }
 
     /// Everything [`Self::cleanup`] does ahead of the coordinator's shutdown.
-    /// Playback, once stopped, is left in `stopped` for the caller.
-    async fn drain(&mut self, stopped: &mut Option<StoppedPlayback>) -> Vec<CleanupError> {
+    async fn drain(&mut self) -> Vec<CleanupError> {
         let mut failures = Vec::new();
         if let Some(fonts) = self.fonts.take()
             && let Err(error) = fonts.join()
         {
             failures.push(error.into());
         }
-        plat().mpv_host().detach();
-        if let Some(host) = plat().cef_host() {
-            host.stop_frame_driver();
+        if let Some(backend) = self.backend {
+            backend.mpv_host().detach();
+            if let Some(host) = backend.cef_host() {
+                host.stop_frame_driver();
+            }
         }
-        *stopped = self.playback.take().map(PlaybackCoordination::stop);
-        if let Err(error) = joined(
-            "config save worker",
-            jfn_config::settings_shutdown_save_worker(),
-        ) {
-            failures.push(error);
+        if let Some(playback) = &mut self.playback {
+            failures.extend(playback.stop_producers());
+        }
+        if let Some(settings) = self.settings.take()
+            && let Err(error) = settings.stop()
+        {
+            failures.push(error.into());
         }
         if let Some(shell) = self.shell.take()
             && let Err(error) = shell.shutdown().await
         {
             failures.push(error.into());
         }
-        WEB_OVERLAY.lock().take();
         if let Some(mut cef) = self.cef.take()
             && let Err(error) = cef.runtime.try_shutdown().await
         {
@@ -854,6 +1006,7 @@ impl Drop for Services {
     fn drop(&mut self) {
         if !self.cleaned {
             tracing::error!(target: "Main", "startup/runtime cleanup skipped: dropped without teardown");
+            std::process::exit(EXIT_FAILURE);
         }
     }
 }
@@ -878,12 +1031,12 @@ impl<P: NativePhase> StartupResources<P> {
 
     /// The end of the scope that owns these resources: `outcome` is how the
     /// scope's body ended, under [`caught`].
-    async fn leave<T>(&mut self, outcome: std::thread::Result<T>) -> T {
-        if let Err(error) = self.cleanup().await {
+    async fn leave<T>(&mut self, outcome: std::thread::Result<T>) -> Result<T, CleanupErrors> {
+        let cleaned = self.cleanup().await.inspect_err(|error| {
             tracing::error!(target: "Main", "startup/runtime cleanup: {error}");
-        }
+        });
         match outcome {
-            Ok(value) => value,
+            Ok(value) => cleaned.map(|()| value),
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -894,41 +1047,42 @@ type ManagerTask = tokio::task::JoinHandle<Result<(), crate::manager::ManagerErr
 struct StartedOverlay {
     manager_task: ManagerTask,
     overlay: jfn_cef::WebOverlay,
+    frame_driver: Result<(), PlatformError>,
 }
 
 struct RunningRuntime<'a> {
     resources: &'a mut StartupResources<InitializedNative>,
     manager_task: ManagerTask,
+    playback: CoordinatorHandle,
     _overlay: jfn_cef::WebOverlay,
 }
 impl RunningRuntime<'_> {
     async fn run(
         mut self,
-        rt: &tokio::runtime::Handle,
-        instance: &Instance,
-        theme_color: tokio::sync::watch::Receiver<Rgb>,
+        frame_driver: Result<(), PlatformError>,
+        ingestion: Result<(), PlaybackStartError>,
     ) -> c_int {
-        let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
-            Ok(())
-        } else {
-            plat().media_session().start(instance);
-            if jfn_playback::ingest_driver::jfn_playback_start_mpv_event_thread(rt, theme_color) {
-                Ok(())
-            } else {
-                Err(PlaybackStartError)
-            }
-        };
+        let backend = self.resources.native.get().backend;
+        if let Err(error) = &frame_driver {
+            tracing::error!(target: "Main", "{error}");
+            self.playback.shutdown().request();
+        }
         if let Err(error) = &ingestion {
             tracing::error!(target: "Main", "{error}");
             // The manager already exists, so startup failure can drain browsers
             // through the normal main-loop path instead of abandoning them.
-            jfn_playback::jfn_shutdown_initiate();
+            self.playback.shutdown().request();
         }
-        plat().run_main_loop().await;
-        if let Err(e) = crate::window_geometry::controller().persist() {
-            tracing::error!(target: "Main", "window geometry not persisted: {e}; the saved geometry stands");
+        backend.run_main_loop().await;
+        let geometry =
+            WindowGeometryController::new(backend).persist(self.playback.snapshot().screen);
+        if let Err(error) = &geometry {
+            tracing::error!(target: "Main", "window geometry not persisted: {error}");
         }
-        let _ = jfn_config::settings_save();
+        let saved = jfn_config::settings_save();
+        if let Err(error) = &saved {
+            tracing::error!(target: "Main", "{error}");
+        }
         let manager = (&mut self.manager_task)
             .await
             .map_err(|_| RuntimeShutdownError::ManagerJoinFailed)
@@ -942,7 +1096,13 @@ impl RunningRuntime<'_> {
         if let Err(error) = &cleanup {
             tracing::error!(target: "Main", "shutdown: {error}");
         }
-        if ingestion.is_err() || manager.is_err() || cleanup.is_err() {
+        if frame_driver.is_err()
+            || ingestion.is_err()
+            || geometry.is_err()
+            || saved.is_err()
+            || manager.is_err()
+            || cleanup.is_err()
+        {
             EXIT_FAILURE
         } else {
             EXIT_SUCCESS
@@ -950,14 +1110,18 @@ impl RunningRuntime<'_> {
     }
 }
 
-fn boot_display_hz() -> (f64, Option<jfn_gpu_paint::RefreshRate>) {
-    jfn_playback::ingest_driver::jfn_playback_seed_display_hz_sync();
-    let hz = jfn_playback::ingest_driver::jfn_playback_display_hz();
+fn boot_display_hz(
+    mpv: &jfn_mpv::Handle,
+    playback: &CoordinatorHandle,
+    display: &jfn_gpu_paint::DisplayRefresh,
+) -> jfn_mpv::Result<(f64, Option<jfn_gpu_paint::RefreshRate>)> {
+    playback.seed_display_hz(mpv)?;
+    let hz = playback.display_hz();
     let rate = jfn_gpu_paint::RefreshRate::from_hz(hz);
     if let Some(rate) = rate {
-        jfn_gpu_paint::report_refresh(jfn_gpu_paint::RefreshSource::MpvDisplayFps, rate);
+        display.report(jfn_gpu_paint::RefreshSource::MpvDisplayFps, rate);
     }
-    (hz, rate)
+    Ok((hz, rate))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -968,14 +1132,18 @@ enum MpvReconcileError {
     Size(#[from] jfn_platform_abi::Unrepresentable),
     #[error("clamp: {0}")]
     Clamp(#[from] jfn_platform_abi::geometry::ClampError),
+    #[error("mpv: {0}")]
+    Mpv(#[from] jfn_mpv::Error),
 }
 
-fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
+fn boot_mpv_reconcile(
+    backend: &'static dyn Platform,
+    mpv: &jfn_mpv::Handle,
+    hz: f64,
+) -> Result<(), MpvReconcileError> {
     let saved = jfn_config::window_geometry();
-    let window = crate::window_geometry::controller()
-        .source()
-        .window_state()?;
-    let scale = plat().scale()?;
+    let window = backend.window_owner().source().window_state()?;
+    let scale = backend.scale()?;
     tracing::info!(target: "Main",
         "[FLOW] scale={scale} fullscreen={} display-hz={hz}",
         window.fullscreen
@@ -988,11 +1156,11 @@ fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
     let (Some(logical), Some(physical)) = (saved.logical, saved.physical) else {
         return Ok(());
     };
-    let reconciled = plat()
+    let reconciled = backend
         .window_owner()
         .reconcile_mpv_size(scale, logical, physical, locked)?;
     if let Some(resized) = reconciled {
-        let clamped = plat().clamp_window_geometry(&WindowGeometry {
+        let clamped = backend.clamp_window_geometry(&WindowGeometry {
             w: resized.w,
             h: resized.h,
             placement: saved.placement,
@@ -1002,128 +1170,212 @@ fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
             "[FLOW] scale {scale}, saved {}x{} logical at {}x{} physical, resize to {}",
             logical.w, logical.h,
             physical.w, physical.h, geom_str);
-        let g_c = cs(&geom_str);
-        unsafe { jfn_mpv::api::jfn_mpv_set_geometry(g_c.as_ptr()) };
+        mpv.set_geometry(&geom_str)?;
     }
     Ok(())
 }
 
 async fn start_web_overlay(
     rt: &tokio::runtime::Handle,
-    rate: Option<jfn_gpu_paint::RefreshRate>,
     cef: &CefInit,
-    page_color: tokio::sync::watch::Sender<Rgb>,
+    platform: &jfn_platform_abi::PlatformRuntime,
+    shell: &ShellHandle,
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    config: jfn_cef::WebOverlayConfig,
 ) -> Result<StartedOverlay, jfn_cef::web_overlay::OverlayStartError> {
-    let manager = crate::manager::jfn_manager_prepare(rt);
+    let manager = crate::manager::jfn_manager_prepare(
+        rt,
+        platform.live().clone(),
+        lifecycle,
+        config.playback.shutdown().clone(),
+    );
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        jfn_cef::WebOverlay::start(
-            &cef.runtime,
-            jfn_cef::WebOverlayConfig {
-                on_event: std::sync::Arc::new(|event| {
-                    if let Some(channel) = crate::shell::channel() {
-                        drop(channel.web_event_tx.send(event));
-                    }
-                }),
-                frame_rate: rate,
-                shared_textures: cef.shared_textures,
-                application_menu: crate::app_menu::cef_menu(),
-                page_color,
-            },
-        )
-        .inspect(|overlay| {
-            if let Some(channel) = crate::shell::channel() {
-                drop(channel.web_overlay_tx.send(overlay.clone()));
-            }
-        })
+        jfn_cef::WebOverlay::start(&cef.runtime, config)
+            .inspect(|overlay| shell.web_started(overlay.clone()))
     }));
     // A manager that is not activated has its task awaited to its end before
     // this returns or unwinds.
     let overlay = match started {
         Ok(Ok(overlay)) => overlay,
         Ok(Err(error)) => {
-            manager.release().await;
+            if let Err(unreleased) = manager.release().await {
+                platform
+                    .lease()
+                    .failed(PlatformError::new("unactivated manager", unreleased));
+            }
             return Err(error);
         }
         Err(panic) => {
-            manager.release().await;
+            if let Err(unreleased) = manager.release().await {
+                platform
+                    .lease()
+                    .failed(PlatformError::new("unactivated manager", unreleased));
+            }
             std::panic::resume_unwind(panic)
         }
     };
     let manager_task = manager.activate(overlay.clone());
 
-    if let Some(host) = plat().cef_host() {
+    let frame_driver = platform.platform().cef_host().map_or(Ok(()), |host| {
         host.start_frame_driver(std::sync::Arc::new({
             let overlay = overlay.clone();
             move || overlay.send_external_begin_frame()
-        }));
-    }
+        }))
+    });
 
     Ok(StartedOverlay {
         manager_task,
         overlay,
+        frame_driver,
     })
 }
 
-fn application_metadata(cef_version: &CefVersion) -> std::io::Result<ApplicationMetadata> {
-    let log_path = jfn_logging::active_path();
+fn application_metadata(
+    cef_version: &CefVersion,
+    log_file: Option<&Path>,
+) -> std::io::Result<ApplicationMetadata> {
     Ok(ApplicationMetadata {
         app_version: APP_VERSION_FULL.to_owned(),
         cef_version: cef_version.to_string(),
-        config_dir: std::path::absolute(jfn_paths::config_dir())?,
-        log_file: if log_path.is_empty() {
-            None
-        } else {
-            Some(std::path::absolute(log_path)?)
-        },
+        config_dir: std::path::absolute(jfn_paths::config_dir()?)?,
+        log_file: log_file.map(std::path::absolute).transpose()?,
     })
 }
 
-pub fn jfn_app_main() -> c_int {
-    #[cfg(not(target_os = "linux"))]
-    crate::platform_install::install_early();
+struct Startup {
+    opts: StartupOptions,
+    cef: BrowserCef,
+    metadata: ApplicationMetadata,
+    live: LivePlatform,
+    shutdown: Shutdown,
+    display_refresh: jfn_gpu_paint::DisplayRefresh,
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    router: Arc<jfn_input::Router>,
+    shell: shell::actor::Channel,
+}
 
-    let cef_runtime = match LoadedCef::load() {
-        Ok(runtime) => runtime,
+enum CefStart {
+    Started,
+    AfterWindow(BrowserCef),
+}
+
+struct Launch {
+    #[cfg(not(target_os = "linux"))]
+    backend: PreparedBackend,
+    cef: BrowserCef,
+    cli: cli::Cli,
+    opts: StartupOptions,
+    version: CefVersion,
+    log_failures: UnboundedReceiver<jfn_logging::LogFailure>,
+}
+
+impl Launch {
+    fn start(
+        #[cfg(not(target_os = "linux"))] playback: &PlaybackCoordinator,
+        #[cfg(not(target_os = "linux"))] router: &Arc<jfn_input::Router>,
+        #[cfg(target_os = "macos")] shell: &shell::actor::Channel,
+    ) -> Result<ControlFlow<c_int, Self>, LaunchError> {
+        #[cfg(not(target_os = "linux"))]
+        let backend = crate::platform_install::prepare_early(
+            playback.handle(),
+            Arc::clone(router),
+            #[cfg(target_os = "macos")]
+            shell.handle(),
+        )?;
+
+        let cef = match LoadedCef::load()?.dispatch()? {
+            ProcessDispatch::Browser(runtime) => runtime,
+            ProcessDispatch::SubprocessExit(code) => return Ok(ControlFlow::Break(code)),
+        };
+
+        let version = cef.version().clone();
+
+        // Path overrides must be applied before settings load and CEF
+        // root_cache_path construction below.
+        let cli = cli::Cli::parse();
+        if cli.version {
+            println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
+            std::io::Write::flush(&mut std::io::stdout()).map_err(LaunchError::VersionOutput)?;
+            jfn_mpv::probe::jfn_mpv_print_version_info()?;
+            return Ok(ControlFlow::Break(EXIT_SUCCESS));
+        }
+        if let Some(path) = &cli.config_dir {
+            jfn_paths::set_config_dir_override(path.into());
+        }
+        if let Some(path) = &cli.cache_dir {
+            jfn_paths::set_cache_dir_override(path.into());
+        }
+
+        let settings_path = jfn_paths::config_dir()
+            .map_err(LaunchError::ConfigDir)?
+            .join("settings.json");
+        jfn_config::settings_init(&settings_path);
+        jfn_config::settings_load()?;
+
+        let opts = StartupOptions::resolve(&cli)?;
+        let log_failures = init_logging(opts.log_file.as_deref(), &opts.log_level, &version)?;
+        Ok(ControlFlow::Continue(Self {
+            #[cfg(not(target_os = "linux"))]
+            backend,
+            cef,
+            cli,
+            opts,
+            version,
+            log_failures,
+        }))
+    }
+}
+
+pub fn jfn_app_main() -> c_int {
+    let live = LivePlatform::preparing();
+    let (lifecycle, reported_lifecycle) = tokio::sync::mpsc::unbounded_channel();
+    let shutdown = Shutdown::default();
+    let playback = PlaybackCoordinator::new(
+        live.clone(),
+        Lifecycle::new(lifecycle, shutdown.clone()),
+        shutdown.clone(),
+        WindowChanges::new(),
+    );
+    let router = Arc::new(jfn_input::Router::new(live.clone(), playback.handle()));
+    let shell = shell::actor::Channel::new(live.clone(), shutdown.clone());
+
+    let launched = Launch::start(
+        #[cfg(not(target_os = "linux"))]
+        &playback,
+        #[cfg(not(target_os = "linux"))]
+        &router,
+        #[cfg(target_os = "macos")]
+        &shell,
+    );
+    let Launch {
+        #[cfg(not(target_os = "linux"))]
+        backend,
+        cef,
+        cli,
+        opts,
+        version,
+        log_failures,
+    } = match launched {
+        Ok(ControlFlow::Continue(launch)) => launch,
+        Ok(ControlFlow::Break(code)) => return code,
         Err(error) => {
-            eprintln!("CEF startup: {error}");
+            eprintln!("{error}");
             return EXIT_FAILURE;
         }
     };
-    let cef_runtime = match cef_runtime.dispatch() {
-        ProcessDispatch::Browser(runtime) => runtime,
-        ProcessDispatch::SubprocessExit(code) => return code,
-    };
-
-    let version = cef_runtime.version().clone();
-
-    // Path overrides must be applied before settings load and CEF
-    // root_cache_path construction below.
-    let cli = cli::Cli::parse();
-    if cli.version {
-        println!("jellium-desktop {APP_VERSION_FULL}\n\nCEF {version}\n");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        jfn_mpv::probe::jfn_mpv_print_version_info();
-        return EXIT_SUCCESS;
-    }
-    if let Some(path) = &cli.config_dir {
-        jfn_paths::set_config_dir_override(path.into());
-    }
-    if let Some(path) = &cli.cache_dir {
-        jfn_paths::set_cache_dir_override(path.into());
-    }
-
-    let settings_path = jfn_paths::config_dir().join("settings.json");
-    jfn_config::settings_init(&settings_path);
-    let _ = jfn_config::settings_load();
-
-    let opts = resolve_startup_options(&cli);
-
-    init_logging(opts.log_file.as_deref(), &opts.log_level, &version);
     #[cfg(target_os = "linux")]
-    for (var, value) in jfn_linux_util::mesa::apply_compression_workarounds(version.major) {
-        tracing::info!(target: "Main", "CEF {} on Linux: {var}={value}", version.major);
+    match jfn_linux_util::mesa::apply_compression_workarounds(version.major) {
+        Ok(applied) => {
+            for (var, value) in applied {
+                tracing::info!(target: "Main", "CEF {} on Linux: {var}={value}", version.major);
+            }
+        }
+        Err(error) => {
+            tracing::error!(target: "Main", "Mesa debug variable: {error}");
+            return EXIT_FAILURE;
+        }
     }
-    let metadata = match application_metadata(&version) {
+    let metadata = match application_metadata(&version, opts.log_file.as_deref()) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::error!(target: "Main", "application metadata: {error}");
@@ -1141,33 +1393,75 @@ pub fn jfn_app_main() -> c_int {
             return EXIT_FAILURE;
         }
     };
-    runtime.block_on(run_process(
-        runtime.handle(),
-        &cli,
-        opts,
-        cef_runtime,
-        metadata,
-    ))
+    runtime.spawn(fail_with_logging(live.clone(), log_failures));
+    let display_refresh = jfn_gpu_paint::DisplayRefresh::default();
+    runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        let backend = match crate::platform_install::prepare_from_cli(
+            &cli,
+            runtime.handle(),
+            playback.handle(),
+            Arc::clone(&router),
+            display_refresh.clone(),
+        )
+        .await
+        {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::error!(target: "Main", "platform startup: {error}");
+                return EXIT_FAILURE;
+            }
+        };
+        let startup = Startup {
+            opts,
+            cef,
+            metadata,
+            live,
+            shutdown,
+            display_refresh,
+            lifecycle: reported_lifecycle,
+            router,
+            shell,
+        };
+        run_process(runtime.handle(), startup, playback, backend).await
+    })
+}
+
+/// Ends the app with the first failure to write its log.
+async fn fail_with_logging(
+    live: LivePlatform,
+    mut failures: UnboundedReceiver<jfn_logging::LogFailure>,
+) {
+    let Some(error) = failures.recv().await else {
+        return;
+    };
+    let Some(platform) = live.lease() else {
+        eprintln!("{error}");
+        std::process::exit(EXIT_FAILURE);
+    };
+    platform.failed(PlatformError::new("logging", error));
 }
 
 async fn run_process(
     rt: &tokio::runtime::Handle,
-    cli: &cli::Cli,
-    opts: StartupOptions,
-    cef_runtime: BrowserCef,
-    metadata: ApplicationMetadata,
+    startup: Startup,
+    playback: PlaybackCoordinator,
+    backend: PreparedBackend,
 ) -> c_int {
-    #[cfg(target_os = "linux")]
-    let display = crate::platform_install::install_from_cli(cli, rt).await;
-    #[cfg(not(target_os = "linux"))]
-    crate::platform_install::install_from_cli(cli, rt).await;
+    if let Err(e) = backend.prepared.platform().install_shutdown_handler(
+        rt,
+        Box::new({
+            let shutdown = startup.shutdown.clone();
+            move || shutdown.request()
+        }),
+    ) {
+        tracing::error!(target: "Main", "installing the shutdown handler: {e}");
+        return EXIT_FAILURE;
+    }
 
-    let _ = crate::window_geometry::controller();
-
-    crate::manager::prepare_shutdown();
-    plat().install_shutdown_handler(rt, jfn_playback::jfn_shutdown_initiate);
-
-    let instance = match Instance::for_config_dir(&jfn_paths::config_dir()) {
+    let instance = match jfn_paths::config_dir()
+        .and_then(|config_dir| Instance::for_config_dir(&config_dir))
+    {
         Ok(instance) => instance,
         Err(e) => {
             tracing::error!(target: "Main", "establishing instance identity: {e}");
@@ -1176,13 +1470,22 @@ async fn run_process(
     };
     // The accept loop lives on the runtime's workers while `run_app` keeps the
     // main thread in the native loop.
-    match Listener::try_start(&instance, crate::instance_ipc::jfn::handle).await {
-        Start::Started(_listener) => {
-            #[cfg(target_os = "linux")]
-            let running = run_app(rt, &instance, opts, cef_runtime, metadata, display);
-            #[cfg(not(target_os = "linux"))]
-            let running = run_app(rt, &instance, opts, cef_runtime, metadata);
-            Box::pin(running).await
+    let listening = Listener::try_start(
+        &instance,
+        crate::instance_ipc::jfn::handle,
+        startup.shutdown.clone(),
+    )
+    .await;
+    match listening {
+        Start::Started(listener) => {
+            let code = Box::pin(run_app(rt, &instance, startup, playback, backend)).await;
+            match listener.shutdown().await {
+                Ok(()) => code,
+                Err(e) => {
+                    tracing::error!(target: "Main", "instance IPC: {e}");
+                    EXIT_FAILURE
+                }
+            }
         }
         Start::AlreadyRunning => notify_running(&instance).await,
         Start::Failed(e) => {
@@ -1218,11 +1521,19 @@ async fn notify_running(instance: &Instance) -> c_int {
     }
     .await;
     match acked {
-        Ok(Some(_)) => tracing::info!(target: "Main", "Signaled existing instance, exiting"),
-        Ok(None) => tracing::warn!(target: "Main", "existing instance closed without ack"),
-        Err(e) => tracing::warn!(target: "Main", "could not signal existing instance: {e}"),
+        Ok(Some(_)) => {
+            tracing::info!(target: "Main", "Signaled existing instance, exiting");
+            EXIT_SUCCESS
+        }
+        Ok(None) => {
+            tracing::error!(target: "Main", "existing instance closed without ack");
+            EXIT_FAILURE
+        }
+        Err(e) => {
+            tracing::error!(target: "Main", "could not signal existing instance: {e}");
+            EXIT_FAILURE
+        }
     }
-    EXIT_SUCCESS
 }
 
 /// Each startup phase below is the body of a scope that owns the resources of
@@ -1232,93 +1543,94 @@ async fn notify_running(instance: &Instance) -> c_int {
 async fn run_app(
     rt: &tokio::runtime::Handle,
     instance: &Instance,
-    opts: StartupOptions,
-    runtime: BrowserCef,
-    metadata: ApplicationMetadata,
-    #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
+    startup: Startup,
+    playback: PlaybackCoordinator,
+    backend: PreparedBackend,
 ) -> c_int {
-    let prepared = match jfn_platform_abi::PreparedPlatform::claim(plat()) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            tracing::error!(target: "Main", "{error}");
-            return EXIT_FAILURE;
-        }
-    };
+    let PreparedBackend {
+        prepared,
+        #[cfg(target_os = "linux")]
+        display,
+    } = backend;
+    let backend = prepared.platform();
     let mut resources = StartupResources {
         services: Services {
-            fonts: Some(crate::shell::shell_warm_fonts()),
+            fonts: None,
             cleaned: false,
+            backend: Some(backend),
             cef: None,
             shell: None,
-            playback: None,
+            settings: None,
+            playback: Some(PlaybackCoordination::new(playback, backend)),
         },
         native: NativeOwner(Some(PreparedNative { prepared })),
     };
-    #[cfg(target_os = "linux")]
     let starting = start_prepared(
         rt,
         instance,
-        &opts,
-        runtime,
-        metadata,
+        startup,
+        #[cfg(target_os = "linux")]
         display,
         &mut resources,
     );
-    #[cfg(not(target_os = "linux"))]
-    let starting = start_prepared(rt, instance, &opts, runtime, metadata, &mut resources);
-    let outcome = Box::pin(caught(starting)).await;
-    resources.leave(outcome).await
+    let outcome = Box::pin(caught(async {
+        starting.await.unwrap_or_else(|error| error.report())
+    }))
+    .await;
+    resources.leave(outcome).await.unwrap_or(EXIT_FAILURE)
 }
 
 /// Startup while only the prepared platform is held: up to the mpv handle.
 async fn start_prepared(
     rt: &tokio::runtime::Handle,
     instance: &Instance,
-    opts: &StartupOptions,
-    runtime: BrowserCef,
-    metadata: ApplicationMetadata,
+    startup: Startup,
     #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
     resources: &mut StartupResources<PreparedNative>,
-) -> c_int {
+) -> Result<c_int, StartupError> {
+    let opts = &startup.opts;
+    let warmup = shell::FontWarmup::start()?;
+    let fonts = warmup.fonts();
+    resources.services.fonts = Some(warmup);
+    let backend = resources.native.get().prepared.platform();
     // Boot geometry resolves before the host prepare so its display probes
     // hit the real server, not the mpv proxy the prepare may install.
-    let boot = match crate::window_geometry::WindowGeometryController::boot() {
-        Ok(boot) => boot,
-        Err(crate::window_geometry::BootGeometryError::Clamp { error, unclamped }) => {
-            tracing::error!(target: "Main",
-                "boot geometry: not clamped on-screen: {error}; the saved geometry stands");
-            unclamped
-        }
-        Err(e) => {
-            tracing::error!(target: "Main", "boot geometry: {e}");
-            return EXIT_FAILURE;
-        }
-    };
-    let mpv_boot = plat().window_owner().apply_boot_geometry(&boot);
+    let boot = WindowGeometryController::new(backend).boot()?;
+    let mpv_boot = backend.window_owner().apply_boot_geometry(&boot);
 
     // The process's one GPU device, held from here for the life of the app.
     // It opens before the host prepare so that the GPU instance it creates
     // exists before anything the prepare installs — see `Surfaces::open`.
     #[cfg(target_os = "linux")]
-    let opened = jfn_gpu_paint::Surfaces::open(display).await;
+    let opened = jfn_gpu_paint::Surfaces::open(display, startup.display_refresh.clone()).await?;
     #[cfg(not(target_os = "linux"))]
-    let opened = jfn_gpu_paint::Surfaces::open().await;
-    let gpu = match opened {
-        Ok(gpu) => Arc::new(gpu),
-        Err(error) => {
-            tracing::error!(target: "Main", "GPU device: {error}");
-            return EXIT_FAILURE;
+    let opened = jfn_gpu_paint::Surfaces::open(startup.display_refresh.clone()).await?;
+    let (gpu, mut gpu_failures) = opened;
+    let gpu = Arc::new(gpu);
+    rt.spawn({
+        let live = startup.live.clone();
+        async move {
+            while let Some(error) = gpu_failures.recv().await {
+                let Some(platform) = live.lease() else {
+                    tracing::error!(target: "Main", "GPU device: {error}");
+                    std::process::exit(EXIT_FAILURE);
+                };
+                platform.failed(PlatformError::new("GPU device", error));
+            }
         }
-    };
+    });
 
-    if let Err(error) = setup_mpv_environment(&gpu).await {
-        tracing::error!(target: "Main", "{error}");
-        return EXIT_FAILURE;
-    }
+    setup_mpv_environment(backend, &gpu)
+        .await
+        .map_err(StartupError::MpvEnvironment)?;
 
     // Hosts that own their toplevel create it here, before mpv init, so its
     // window ID can be handed to mpv as `wid`.
-    plat().mpv_host().ensure_host_window().await;
+    backend
+        .mpv_host()
+        .ensure_host_window()
+        .await
+        .map_err(StartupError::HostWindow)?;
 
     let mpv_log_level = mpv_log_level_from_filter();
 
@@ -1326,186 +1638,190 @@ async fn start_prepared(
     // third_party/mpv/options/m_option.c). Window boot options only apply
     // when mpv owns the window; toplevel-owning backends size and
     // position/maximize the host window themselves.
-    let backend_byte: u8 = plat().display() as u8;
     let mpv_started = std::time::Instant::now();
-    let raw = init_mpv_handle(&MpvInitOptions {
-        backend_byte,
-        boot_geometry: mpv_boot.as_ref().map(|w| w.geometry.as_str()),
-        boot_force_position: mpv_boot.as_ref().is_some_and(|w| w.force_position),
-        boot_screen: mpv_boot.as_ref().and_then(|w| w.screen.as_ref()),
-        boot_window_max: mpv_boot.as_ref().is_some_and(|w| w.maximized),
-        embed_wid: plat().mpv_host().embed_wid(),
-        hwdec: opts.hwdec,
-        audio_passthrough: &opts.audio_passthrough,
+    let audio_spdif = opts.audio_passthrough.audio_spdif();
+    let mpv = jfn_mpv::boot::MpvBoot {
+        display_backend: match backend.display() {
+            DisplayBackend::Wayland => jfn_mpv::boot::DisplayBackend::Wayland {
+                client_side_decorations: backend
+                    .resolve_window_decorations(jfn_config::configured_window_decorations())
+                    == WindowDecorations::Csd,
+            },
+            DisplayBackend::X11 => jfn_mpv::boot::DisplayBackend::X11,
+            DisplayBackend::Windows | DisplayBackend::MacOS => jfn_mpv::boot::DisplayBackend::Other,
+        },
+        hwdec: opts.hwdec.as_str(),
+        user_agent: &format!("JelliumDesktop/{APP_VERSION_FULL}"),
+        audio_passthrough: audio_spdif.as_deref(),
         audio_exclusive: opts.audio_exclusive,
-        audio_channels: &opts.audio_channels,
+        audio_channels: Some(opts.audio_channels.as_str()).filter(|channels| !channels.is_empty()),
+        geometry: mpv_boot.as_ref().map(|w| w.geometry.as_str()),
+        wid: backend.mpv_host().embed_wid(),
+        force_window_position: mpv_boot.as_ref().is_some_and(|w| w.force_position),
+        screen: match mpv_boot.as_ref().and_then(|w| w.screen.as_ref()) {
+            Some(MpvScreen::Index(index)) => jfn_mpv::boot::BootScreen::Index(*index),
+            Some(MpvScreen::Name(name)) => {
+                jfn_mpv::boot::BootScreen::Name(name.as_str().to_owned())
+            }
+            None => jfn_mpv::boot::BootScreen::Default,
+        },
+        window_maximized_at_boot: mpv_boot.as_ref().is_some_and(|w| w.maximized),
         mpv_log_level,
-    });
-    let Some(mpv) = MpvRuntime::new(raw) else {
-        tracing::error!(target: "Main", "mpv handle init failed");
-        return EXIT_FAILURE;
-    };
+    }
+    .start()?;
+    let playback = resources
+        .services
+        .playback
+        .as_ref()
+        .map(PlaybackCoordination::handle)
+        .ok_or(StartupError::PlaybackMissing)?;
+    let mpv = MpvRuntime::new(mpv, &playback, backend);
     let mut resources = resources.with_mpv(mpv, Arc::clone(&gpu));
     tracing::info!(target: "Main",
         "[FLOW] mpv handle initialized in {} ms", mpv_started.elapsed().as_millis());
-    let outcome = caught(start_mpv(
+    let outcome = Box::pin(caught(start_mpv(
         rt,
         instance,
-        opts,
-        runtime,
-        metadata,
-        backend_byte,
+        startup,
+        fonts,
         &mut resources,
-    ))
+    )))
     .await;
-    resources.leave(outcome).await
+    Ok(resources.leave(outcome).await.unwrap_or(EXIT_FAILURE))
 }
 
 /// Startup while mpv is held and the platform is not yet initialized.
 async fn start_mpv(
     rt: &tokio::runtime::Handle,
     instance: &Instance,
-    opts: &StartupOptions,
-    runtime: BrowserCef,
-    metadata: ApplicationMetadata,
-    backend_byte: u8,
+    startup: Startup,
+    fonts: shell::Fonts,
     resources: &mut StartupResources<MpvNative>,
 ) -> c_int {
-    if !jfn_playback::ingest_driver::jfn_playback_observe_mpv_properties(backend_byte) {
-        tracing::error!(target: "Main", "observe_mpv_properties failed");
+    if let Err(error) = resources.native.get_mut().mpv.prepare_boot_wait() {
+        tracing::error!(target: "Main", "mpv startup requests: {error}");
         return EXIT_FAILURE;
     }
-
-    // force-window=yes keeps VO creation on mpv's core thread. The user's
-    // mpv.conf color is only known after mpv_initialize parsed the config, so
-    // the capture is async: the reply lands in the boot pump, which writes the
-    // override and gates boot readiness on it.
-    jfn_mpv::api::jfn_mpv_request_background_color();
-
-    // input-default-bindings=no drops the builtin CLOSE_WIN -> quit binding;
-    // the WM close button needs it back.
-    let kb = cs("keybind");
-    let name = cs("CLOSE_WIN");
-    let action = cs("quit");
-    let argv = [kb.as_ptr(), name.as_ptr(), action.as_ptr()];
-    unsafe { jfn_mpv::api::jfn_mpv_command_async(argv.as_ptr(), argv.len()) };
-
-    resources.native.get_mut().mpv.window_wake = Some(jfn_platform_abi::subscribe_window_changed(
-        jfn_mpv::api::jfn_mpv_wakeup,
-    ));
 
     // Platform init precedes both the shell overlay and `CefInitialize`: the
     // overlay's surface needs the backend's compositor devices, and the
     // connect screen must be on screen while CEF is still starting.
-    let mut resources = match resources.initialize(rt).await {
+    let initialized = resources
+        .initialize(&startup.live, rt, startup.shutdown.clone())
+        .await;
+    let mut resources = match initialized {
         Ok(resources) => resources,
         Err(error) => {
             tracing::error!(target: "Main", "{error}");
             return EXIT_FAILURE;
         }
     };
-    let outcome = caught(start_initialized(
-        rt,
-        instance,
-        opts,
-        runtime,
-        metadata,
-        &mut resources,
-    ))
+    let outcome = caught(async {
+        start_initialized(rt, instance, startup, fonts, &mut resources)
+            .await
+            .unwrap_or_else(|error| error.report())
+    })
     .await;
-    resources.leave(outcome).await
+    resources.leave(outcome).await.unwrap_or(EXIT_FAILURE)
 }
 
 /// Startup from the initialized platform on, and the run that follows it.
 async fn start_initialized(
     rt: &tokio::runtime::Handle,
     instance: &Instance,
-    opts: &StartupOptions,
-    runtime: BrowserCef,
-    metadata: ApplicationMetadata,
+    startup: Startup,
+    fonts: shell::Fonts,
     resources: &mut StartupResources<InitializedNative>,
-) -> c_int {
-    let boot = BackgroundCapture::Pending;
+) -> Result<c_int, StartupError> {
+    let Startup {
+        opts,
+        cef,
+        metadata,
+        live,
+        shutdown,
+        display_refresh: _,
+        lifecycle,
+        router,
+        shell: channel,
+    } = startup;
+    let settings = jfn_config::SettingsWriter::start({
+        let shutdown = shutdown.clone();
+        move || shutdown.request()
+    })?;
+    let save_settings = settings.requests();
+    resources.services.settings = Some(settings);
+    let playback = resources
+        .services
+        .playback
+        .as_ref()
+        .map(PlaybackCoordination::handle)
+        .ok_or(StartupError::PlaybackMissing)?;
+    let backend = resources.native.get().backend;
     let platform = &resources.native.get().platform;
     let gpu = &resources.native.get().gpu;
     tracing::info!(target: "Main", "Platform init ok");
-    jfn_platform_abi::set_about_handler(crate::shell::shell_open_about);
-    jfn_platform_abi::set_client_settings_handler(crate::shell::shell_open_client_settings);
     let theme_color = ThemeColor::new();
-    let shell_started = crate::shell::shell_start(
+    let shell_handle = channel.handle();
+    let menu = AppMenu::new(live, shell_handle.clone(), shutdown.clone());
+    let (shell, readiness) = shell::shell_start(
         platform,
         Arc::clone(gpu),
-        crate::shell::Application {
+        channel,
+        shell::Application {
             metadata,
-            actions: crate::app_menu::shell_actions(),
+            actions: menu.shell_actions(),
             theme_color: theme_color.subscribe(),
             connect_screen: theme_color.connect_screen(),
+            chrome: playback.chrome().subscribe(),
+            router: Arc::clone(&router),
+            window_changes: playback.window_changes().clone(),
+            save_settings: save_settings.clone(),
+            fonts,
         },
-    )
-    .await;
-    let shell_readiness = match shell_started {
-        Ok((shell, readiness)) => {
-            resources.services.shell = Some(shell);
-            Some(readiness)
-        }
-        Err(error) => {
-            tracing::error!(target: "Main", "shell overlay unavailable: {error}");
-            return EXIT_FAILURE;
-        }
-    };
+    )?;
+    resources.services.shell = Some(shell);
     // fontdb's directory walk must not run while Chromium is manipulating
     // process file descriptors.
-    if let Some(fonts) = resources.services.fonts.take()
-        && let Err(error) = fonts.join()
-    {
-        tracing::error!(target: "Main", "{error}");
-        return EXIT_FAILURE;
+    if let Some(fonts) = resources.services.fonts.take() {
+        fonts.join()?;
     }
 
     // CEF's process bring-up needs nothing mpv owns; where the platform
     // allows it, it runs while the core thread builds the VO and its GPU
     // context instead of after.
-    let deferred = if plat().cef_init_precedes_mpv_window() {
-        match initialize_cef(rt, runtime, platform, gpu, opts) {
-            Ok(cef) => {
-                resources.services.cef = Some(cef);
-                None
-            }
-            Err(error) => {
-                tracing::error!(target: "Main", "{error}");
-                return EXIT_FAILURE;
-            }
-        }
+    let cef = if backend.cef_init_precedes_mpv_window() {
+        resources.services.cef = Some(initialize_cef(rt, cef, platform, gpu, &opts)?);
+        CefStart::Started
     } else {
-        Some(runtime)
+        CefStart::AfterWindow(cef)
     };
-    let boot = match wait_for_vo_window(rt, boot).await {
-        Ok(boot) => boot,
-        Err(error) => {
-            let code = error.exit_code();
-            if code == EXIT_SUCCESS {
-                tracing::info!(target: "Main", "{error}");
-            } else {
-                tracing::error!(target: "Main", "{error}");
-            }
-            return code;
-        }
-    };
-    if let Some(readiness) = shell_readiness {
-        match readiness
-            .wait(platform, std::time::Duration::from_secs(5))
-            .await
-        {
-            Ok(()) => tracing::debug!(target: "Main", "shell renderer ready"),
-            Err(error) => {
-                // Product policy: failure of the connect/settings UI is fatal.
-                tracing::error!(target: "Main", "shell startup: {error}");
-                return EXIT_FAILURE;
-            }
-        }
+    let boot = wait_for_vo_window(rt, &resources.native.get().mpv, playback, backend).await?;
+    match readiness
+        .wait(platform, async move { shutdown.requested().await })
+        .await
+    {
+        Ok(()) => tracing::debug!(target: "Main", "shell renderer ready"),
+        Err(shell::ReadinessError::Canceled) => return Err(BootError::Canceled.into()),
+        // Product policy: failure of the connect/settings UI is fatal.
+        Err(error) => return Err(error.into()),
     }
-    log_mpv_versions();
-    run_with_cef(rt, boot, theme_color, deferred, resources, opts, instance).await
+    log_mpv_versions(
+        &*resources
+            .native
+            .get()
+            .mpv
+            .handle()
+            .map_err(BootError::from)?,
+    )?;
+    let overlay = OverlayStart {
+        lifecycle,
+        theme_color,
+        router,
+        shell: shell_handle,
+        menu,
+        save_settings,
+    };
+    run_with_cef(rt, boot, cef, overlay, resources, &opts, instance).await
 }
 
 // =====================================================================
@@ -1533,87 +1849,29 @@ fn mpv_log_level_from_filter() -> &'static str {
 enum BootEvent {
     /// The queue was empty, or the parked wait timed out.
     Idle,
-    /// mpv is going away before its window came up.
-    Fatal,
     /// Folded into boot state.
     Consumed,
-    Ingest(jfn_playback::ingest_driver::IngestError),
-}
-
-/// Handles one mpv event during boot.
-async fn consume_boot_event(
-    boot: &mut BackgroundCapture,
-    event: jfn_mpv::api::WaitEvent,
-) -> BootEvent {
-    match event {
-        jfn_mpv::api::WaitEvent::None => BootEvent::Idle,
-        jfn_mpv::api::WaitEvent::LogMessage(m) => {
-            jfn_mpv::forward_log_to_tracing(&m);
-            BootEvent::Consumed
-        }
-        jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::Shutdown | jfn_mpv::Event::EndFile(_)) => {
-            BootEvent::Fatal
-        }
-        jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::GetPropertyReply {
-            reply: jfn_mpv::api::BACKGROUND_COLOR_REPLY,
-            ref value,
-            ..
-        }) => {
-            apply_startup_background(boot, value);
-            BootEvent::Consumed
-        }
-        jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::SetPropertyReply {
-            reply: jfn_mpv::api::STARTUP_BACKGROUND_SET_REPLY,
-            ..
-        }) => {
-            if let BackgroundCapture::Applying { user_video_bg } = *boot {
-                *boot = BackgroundCapture::Applied { user_video_bg };
-            }
-            BootEvent::Consumed
-        }
-        jfn_mpv::api::WaitEvent::Event(event) => {
-            let ingested =
-                jfn_playback::ingest_driver::jfn_playback_ingest_mpv_event_owned(&event, plat());
-            match ingested.await {
-                Ok(_) => BootEvent::Consumed,
-                Err(error) => BootEvent::Ingest(error),
-            }
-        }
-    }
-}
-
-/// Applies the startup override and records the captured color as one state.
-fn apply_startup_background(boot: &mut BackgroundCapture, value: &jfn_mpv::PropertyValue) {
-    let user_video_bg = jfn_mpv::api::background_color_from_reply(value).unwrap_or(0);
-    let startup_bg = cs(STARTUP_BG_HEX);
-    let queued =
-        unsafe { jfn_mpv::api::jfn_mpv_set_startup_background_color_hex(startup_bg.as_ptr()) };
-    *boot = if queued {
-        BackgroundCapture::Applying { user_video_bg }
-    } else {
-        BackgroundCapture::Applied { user_video_bg }
-    };
 }
 
 /// Produces startup evidence from the current window and captured background.
-fn boot_progress(boot: &BackgroundCapture) -> Option<ReadyBoot> {
+fn boot_progress(
+    backend: &'static dyn Platform,
+    boot: &BackgroundCapture,
+) -> Result<Option<ReadyBoot>, BootError> {
     let BackgroundCapture::Applied { user_video_bg } = boot else {
-        return None;
+        return Ok(None);
     };
-    match crate::window_geometry::controller().source().window_state() {
+    match backend.window_owner().source().window_state() {
         Ok(_) => {}
-        Err(WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated) => return None,
-        Err(e) => {
-            tracing::error!(target: "Main", "boot: window state: {e}");
-            return None;
-        }
+        Err(WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated) => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
-    if !plat().mpv_host().host_ready() {
-        return None;
+    if !backend.mpv_host().host_ready() {
+        return Ok(None);
     }
-    Some(ReadyBoot {
+    Ok(Some(ReadyBoot {
         user_video_bg: *user_video_bg,
-    })
+    }))
 }
 
 // =====================================================================
@@ -1633,110 +1891,123 @@ fn cef_severity_for_cef_filter() -> jfn_cef::LogSeverity {
     }
 }
 
-// Handler thunks installed via jfn_playback_set_*_handler. They capture
-// nothing (Rust function items are 'static) and forward to the platform
-// backend / jfn-cef.
-
-extern "C" fn h_idle_inhibit(level: u32) {
-    let lvl = match level {
-        1 => IdleInhibitLevel::System,
-        2 => IdleInhibitLevel::Display,
-        _ => IdleInhibitLevel::None,
-    };
-    plat().set_idle_inhibit(lvl);
-}
-extern "C" fn h_web_exec_js(js: *const c_char) {
-    if js.is_null() {
-        return;
-    }
-    let Some(overlay) = WEB_OVERLAY.lock().clone() else {
-        return;
-    };
-    let js = unsafe { CStr::from_ptr(js) }.to_string_lossy();
-    overlay.exec_js(&js);
-}
-extern "C" fn h_browsers_set_refresh_rate(hz: f64) {
-    tracing::info!(target: "Main", "Display refresh rate changed: {hz} Hz");
-    let Some(rate) = jfn_gpu_paint::RefreshRate::from_hz(hz) else {
-        return;
-    };
-    jfn_gpu_paint::report_refresh(jfn_gpu_paint::RefreshSource::MpvDisplayFps, rate);
-    if let Some(overlay) = WEB_OVERLAY.lock().clone()
-        && let Err(e) = overlay.set_refresh_rate(rate)
-    {
-        tracing::error!(target: "Main", "refresh rate {hz} Hz not applied: {e}");
-    }
+struct OverlayStart {
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    theme_color: ThemeColor,
+    router: Arc<jfn_input::Router>,
+    shell: ShellHandle,
+    menu: AppMenu,
+    save_settings: jfn_config::SaveRequests,
 }
 
 /// Owns the `run_with_cef` body — invoked once by `jfn_app_main`.
 async fn run_with_cef(
     rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
-    theme_color: ThemeColor,
-    deferred: Option<BrowserCef>,
+    cef: CefStart,
+    overlay: OverlayStart,
     resources: &mut StartupResources<InitializedNative>,
     opts: &StartupOptions,
     instance: &Instance,
-) -> c_int {
-    let mpv_raw = resources.native.get().mpv.raw();
-    if jfn_config::titlebar_theme_color() {
-        let platform = &resources.native.get().platform;
-        platform
-            .platform()
-            .follow_theme_color(rt, theme_color.subscribe());
+) -> Result<c_int, StartupError> {
+    let OverlayStart {
+        lifecycle,
+        theme_color,
+        router,
+        shell,
+        menu,
+        save_settings,
+    } = overlay;
+    let StartupResources { services, native } = &mut *resources;
+    let InitializedNative {
+        backend,
+        platform,
+        mpv,
+        gpu,
+        ..
+    } = native.get();
+    if backend.resolve_window_decorations(jfn_config::configured_window_decorations())
+        == WindowDecorations::ServerThemed
+    {
+        backend
+            .follow_theme_color(rt, theme_color.subscribe())
+            .map_err(StartupError::ThemeColor)?;
     }
-    publish_device_profile(mpv_raw);
-    if let Some(runtime) = deferred {
-        let native = resources.native.get();
-        match initialize_cef(rt, runtime, &native.platform, &native.gpu, opts) {
-            Ok(cef) => resources.services.cef = Some(cef),
-            Err(error) => {
-                tracing::error!(target: "Main", "{error}");
-                return EXIT_FAILURE;
-            }
-        }
+    let device_profile_json = device_profile(mpv)?;
+    if let CefStart::AfterWindow(runtime) = cef {
+        services.cef = Some(initialize_cef(rt, runtime, platform, gpu, opts)?);
     }
-    let (hz, rate) = boot_display_hz();
-    if let Err(e) = boot_mpv_reconcile(hz) {
-        tracing::error!(target: "Main", "[FLOW] mpv size reconcile: {e}");
-        return EXIT_FAILURE;
-    }
-    resources.services.playback = Some(initialize_playback_coordination(rt));
-    // Mode posts made before the coordinator existed were dropped, and no
-    // wakeup replays them.
-    if let Err(e) = jfn_playback::ingest_driver::jfn_playback_reconcile_window_mode() {
-        tracing::error!(target: "Main", "window mode reconcile: {e}");
-        return EXIT_FAILURE;
-    }
+    let playback = services
+        .playback
+        .as_mut()
+        .ok_or(StartupError::PlaybackMissing)?;
+    let display = gpu.refresh();
+    let (hz, rate) = mpv
+        .handle()
+        .and_then(|mpv| boot_display_hz(&mpv, &playback.handle(), display))
+        .map_err(StartupError::DisplayRefreshRate)?;
+    boot_mpv_reconcile(
+        *backend,
+        &*mpv.handle().map_err(MpvReconcileError::from)?,
+        hz,
+    )?;
+    playback
+        .connect(rt)
+        .map_err(StartupError::PlaybackCoordinator)?;
+    playback.handle().reconcile_window_mode()?;
     let mpv_theme_color = theme_color.subscribe();
     let (page_color, reported) = tokio::sync::watch::channel(*mpv_theme_color.borrow());
     rt.spawn(theme_color.publish(
         reported,
-        Rgb::from_packed(boot.user_video_bg),
-        crate::shell::chrome::subscribe(),
+        boot.user_video_bg,
+        playback.handle().chrome().subscribe(),
     ));
-    let Some(cef) = resources.services.cef.as_ref() else {
-        tracing::error!(target: "Main", "startup invariant violated: overlay acquisition requires initialized CEF");
-        return EXIT_FAILURE;
-    };
+    let cef = services.cef.as_ref().ok_or(StartupError::CefMissing)?;
     let StartedOverlay {
         manager_task,
         overlay,
-    } = match start_web_overlay(rt, rate, cef, page_color).await {
-        Ok(started) => started,
-        Err(error) => {
-            tracing::error!(target: "Main", "overlay startup: {error}");
-            return EXIT_FAILURE;
-        }
+        frame_driver,
+    } = start_web_overlay(
+        rt,
+        cef,
+        platform,
+        &shell,
+        lifecycle,
+        jfn_cef::WebOverlayConfig {
+            on_event: Arc::new({
+                let shell = shell.clone();
+                move |event| shell.web_event(event)
+            }),
+            frame_rate: rate,
+            shared_textures: cef.shared_textures,
+            device_profile_json,
+            application_menu: menu.cef_menu(),
+            open_client_settings: Arc::new({
+                let shell = shell.clone();
+                move || shell.open_client_settings()
+            }),
+            page_color,
+            playback: playback.handle(),
+            save_settings,
+            display: display.clone(),
+            input: router,
+        },
+    )
+    .await?;
+    let ingestion = if playback.handle().shutdown().is_requested() {
+        Ok(())
+    } else {
+        playback.start_producers(instance, mpv, mpv_theme_color)
     };
-    WEB_OVERLAY.lock().replace(overlay.clone());
-    RunningRuntime {
+    let playback = playback.handle();
+    Ok(RunningRuntime {
         resources,
         manager_task,
+        playback,
         _overlay: overlay,
     }
-    .run(rt, instance, mpv_theme_color)
-    .await
+    .run(frame_driver, ingestion)
+    .await)
 }
 
 #[cfg(test)]

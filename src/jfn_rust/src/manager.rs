@@ -1,45 +1,18 @@
 //! Headless app control-plane task.
 
-use std::sync::OnceLock;
+use std::sync::Weak;
 
-use jfn_playback::shutdown::jfn_shutting_down;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use jfn_playback::Shutdown;
+use jfn_playback::lifecycle::LifecycleEvent;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-
-pub enum ManagerMsg {
-    SetVisible(bool),
-    Suspend,
-    Resume,
-    Shutdown,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleState {
     Running,
     Hidden,
     Suspended,
-    ShuttingDown,
-}
-
-/// The manager's one queue. `Some` carries a message; `None` is a bare wake
-/// that makes the loop re-read `jfn_shutting_down()`.
-struct Manager {
-    tx: mpsc::UnboundedSender<Option<ManagerMsg>>,
-    /// Held by the manager task for as long as its loop runs.
-    rx: Mutex<mpsc::UnboundedReceiver<Option<ManagerMsg>>>,
-    boot_wake: Notify,
-}
-
-fn manager() -> &'static Manager {
-    static MANAGER: OnceLock<&'static Manager> = OnceLock::new();
-    MANAGER.get_or_init(|| {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Box::leak(Box::new(Manager {
-            tx,
-            rx: Mutex::new(rx),
-            boot_wake: Notify::new(),
-        }))
-    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,17 +21,13 @@ pub enum ManagerError {
     CloseDelivery(#[from] jfn_cef::CloseDeliveryError),
     #[error("the shutdown manager task panicked")]
     TaskPanicked,
-}
-
-/// Prepare before producers or OS shutdown hooks exist.
-pub fn prepare_shutdown() {
-    let _ = manager();
-    jfn_playback::jfn_shutdown_set_handler(Some(jfn_manager_notify_shutdown));
-    jfn_playback::lifecycle::jfn_lifecycle_set_handlers(
-        |visible| jfn_manager_send(ManagerMsg::SetVisible(visible)),
-        || jfn_manager_send(ManagerMsg::Suspend),
-        || jfn_manager_send(ManagerMsg::Resume),
-    );
+    #[error("web overlay visibility: {0}")]
+    Visibility(#[from] jfn_cef::UiTaskRejected),
+    #[error("web overlay visibility: {visibility}; {close}")]
+    VisibilityAndClose {
+        visibility: jfn_cef::UiTaskRejected,
+        close: jfn_cef::CloseDeliveryError,
+    },
 }
 
 /// Starts the task before any browser exists; it waits for the overlay
@@ -91,46 +60,49 @@ impl PreparedManager {
 
     /// Ends a manager that will not be activated: the task has ended once this
     /// returns. The caller awaits it on every path that does not activate.
-    pub async fn release(mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagerError`] when the task failed or panicked.
+    pub async fn release(mut self) -> Result<(), ManagerError> {
         self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            match worker.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::error!(target: "Main", "unactivated manager: {e}"),
-                Err(e) => tracing::error!(target: "Main", "unactivated manager: {e}"),
-            }
+        match self.worker.take() {
+            Some(worker) => worker.await.unwrap_or(Err(ManagerError::TaskPanicked)),
+            None => Ok(()),
         }
     }
 }
 /// A manager dropped unactivated drops its sender, which ends the task before
 /// it enters the loop; only [`PreparedManager::release`] waits for that end.
 #[must_use]
-pub fn jfn_manager_prepare(rt: &tokio::runtime::Handle) -> PreparedManager {
-    let _ = manager();
+pub fn jfn_manager_prepare(
+    rt: &tokio::runtime::Handle,
+    platform: jfn_platform_abi::LivePlatform,
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: Shutdown,
+) -> PreparedManager {
     let (sender, receiver) = oneshot::channel();
     let worker = rt.spawn(async move {
         let Ok(overlay) = receiver.await else {
             return Ok(());
         };
-        run_and_wake(async move { manager_loop(&overlay).await }, || {
-            if let Some(lease) = jfn_platform_abi::try_lease() {
+        let managed = shutdown.clone();
+        let managing = async move { manage(&overlay, lifecycle, &managed).await };
+        let ended = run_and_wake(managing, || {
+            if let Some(lease) = platform.lease() {
                 lease.platform().wake_main_loop();
             }
         })
-        .await
+        .await;
+        if ended.is_err() {
+            shutdown.tear_down();
+        }
+        ended
     });
     PreparedManager {
         sender: Some(sender),
         worker: Some(worker),
     }
-}
-
-/// Only signals: wakes the manager loop and the startup wake task.
-pub fn jfn_manager_notify_shutdown() {
-    let manager = manager();
-    manager.boot_wake.notify_one();
-    // The receiver lives in the same process-lifetime slot as this sender.
-    let _ = manager.tx.send(None);
 }
 
 /// Forwards the shutdown wake into mpv while startup owns event ingestion.
@@ -139,14 +111,15 @@ pub struct BootShutdownWake {
 }
 impl BootShutdownWake {
     #[must_use]
-    pub fn start(rt: &tokio::runtime::Handle) -> Self {
-        let manager = manager();
+    pub fn start(
+        rt: &tokio::runtime::Handle,
+        mpv: Weak<jfn_mpv::Handle>,
+        shutdown: Shutdown,
+    ) -> Self {
         let task = rt.spawn(async move {
-            loop {
-                manager.boot_wake.notified().await;
-                if jfn_shutting_down() {
-                    jfn_mpv::api::jfn_mpv_wakeup();
-                }
+            shutdown.requested().await;
+            if let Some(mpv) = mpv.upgrade() {
+                mpv.wakeup();
             }
         });
         Self { task }
@@ -155,7 +128,11 @@ impl BootShutdownWake {
     pub async fn stop(mut self) {
         self.task.abort();
         // Resolves once the task has ended, by cancellation here.
-        let _ = (&mut self.task).await;
+        if let Err(ended) = (&mut self.task).await
+            && ended.is_panic()
+        {
+            std::panic::resume_unwind(ended.into_panic());
+        }
     }
 }
 impl Drop for BootShutdownWake {
@@ -164,73 +141,57 @@ impl Drop for BootShutdownWake {
     }
 }
 
-pub fn jfn_manager_send(msg: ManagerMsg) {
-    // The receiver lives in the same process-lifetime slot as this sender.
-    let _ = manager().tx.send(Some(msg));
-}
-
-async fn manager_loop(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError> {
-    let mut state = LifecycleState::Running;
-    // What ended the previous wait; it leads the next batch.
-    let mut woke: Option<ManagerMsg> = None;
-    loop {
-        let mut work: Vec<ManagerMsg> = woke.take().into_iter().collect();
-        let mut rx = manager().rx.lock().await;
-        while let Ok(queued) = rx.try_recv() {
-            work.extend(queued);
-        }
-        drop(rx);
-        if jfn_shutting_down() && state != LifecycleState::ShuttingDown {
-            work.push(ManagerMsg::Shutdown);
-        }
-        for message in work {
-            state = transition(overlay, state, message).await?;
-            if state == LifecycleState::ShuttingDown {
-                return Ok(());
-            }
-        }
-        // The sender shares this receiver's slot, so the queue never closes.
-        let Some(next) = manager().rx.lock().await.recv().await else {
-            return Ok(());
-        };
-        woke = next;
-    }
-}
-
-fn hide(
+async fn manage(
     overlay: &jfn_cef::WebOverlay,
-    hidden: bool,
-    from: LifecycleState,
-    to: LifecycleState,
-) -> LifecycleState {
-    match overlay.set_hidden(hidden) {
-        Ok(()) => to,
-        Err(e) => {
-            tracing::error!(target: "Main", "web overlay hidden={hidden}: {e}; staying {from:?}");
-            from
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: &Shutdown,
+) -> Result<(), ManagerError> {
+    let followed = follow_lifecycle(overlay, lifecycle, shutdown).await;
+    shutdown.tear_down();
+    match (followed, overlay.close().await) {
+        (Ok(()), closed) => Ok(closed?),
+        (Err(visibility), Ok(())) => Err(visibility.into()),
+        (Err(visibility), Err(close)) => {
+            Err(ManagerError::VisibilityAndClose { visibility, close })
         }
     }
 }
 
-async fn transition(
+async fn follow_lifecycle(
+    overlay: &jfn_cef::WebOverlay,
+    mut lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: &Shutdown,
+) -> Result<(), jfn_cef::UiTaskRejected> {
+    let mut state = LifecycleState::Running;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.requested() => return Ok(()),
+            Some(event) = lifecycle.recv() => state = transition(overlay, state, event)?,
+        }
+    }
+}
+
+fn transition(
     overlay: &jfn_cef::WebOverlay,
     state: LifecycleState,
-    message: ManagerMsg,
-) -> Result<LifecycleState, ManagerError> {
-    use LifecycleState::{Hidden, Running, ShuttingDown, Suspended};
-    match (state, message) {
-        (ShuttingDown, _) => Ok(ShuttingDown),
-        (_, ManagerMsg::Shutdown) => {
-            jfn_playback::shutdown::jfn_shutdown_fanout();
-            overlay.close().await?;
-            Ok(ShuttingDown)
+    event: LifecycleEvent,
+) -> Result<LifecycleState, jfn_cef::UiTaskRejected> {
+    use LifecycleState::{Hidden, Running, Suspended};
+    match (state, event) {
+        (Running, LifecycleEvent::Visible(false)) => {
+            overlay.set_hidden(true)?;
+            Ok(Hidden)
         }
-        (Running, ManagerMsg::SetVisible(false)) => Ok(hide(overlay, true, state, Hidden)),
-        (Hidden, ManagerMsg::SetVisible(true)) | (Suspended, ManagerMsg::Resume) => {
-            Ok(hide(overlay, false, state, Running))
+        (Hidden, LifecycleEvent::Visible(true)) | (Suspended, LifecycleEvent::Resume) => {
+            overlay.set_hidden(false)?;
+            Ok(Running)
         }
-        (Running, ManagerMsg::Suspend) => Ok(hide(overlay, true, state, Suspended)),
-        (Hidden, ManagerMsg::Suspend) => Ok(Suspended),
+        (Running, LifecycleEvent::Suspend) => {
+            overlay.set_hidden(true)?;
+            Ok(Suspended)
+        }
+        (Hidden, LifecycleEvent::Suspend) => Ok(Suspended),
         _ => Ok(state),
     }
 }

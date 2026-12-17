@@ -1,8 +1,9 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::FrameSize;
+use crate::refresh::DisplayRefresh;
 
 /// Where a [`crate::Surface`] attaches its swapchain. One variant per window
 /// system; new platforms are added here rather than by reshaping the API.
@@ -70,11 +71,15 @@ impl Presented {
 /// schedules the retry that succeeds this attempt instead of spinning on it.
 #[must_use = "the retry this names must be scheduled"]
 #[derive(Debug)]
-pub struct Deferred(());
+pub struct Deferred {
+    refresh_interval: Option<Duration>,
+}
 
 impl Deferred {
-    pub const fn new() -> Self {
-        Self(())
+    pub fn new(display: &DisplayRefresh) -> Self {
+        Self {
+            refresh_interval: display.interval(),
+        }
     }
 
     /// One refresh interval from now, or `None` where the display reports no
@@ -84,13 +89,8 @@ impl Deferred {
     /// later is a visibly late frame.
     #[must_use]
     pub fn retry_at(self) -> Option<Instant> {
-        crate::refresh::refresh_interval().map(|interval| Instant::now() + interval)
-    }
-}
-
-impl Default for Deferred {
-    fn default() -> Self {
-        Self::new()
+        self.refresh_interval
+            .map(|interval| Instant::now() + interval)
     }
 }
 

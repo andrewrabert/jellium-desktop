@@ -14,43 +14,17 @@ use jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe;
 // Helpers
 // =====================================================================
 
-const fn paint_name(mode: crate::paint_override::WlPaintOverride) -> &'static str {
-    use crate::paint_override::WlPaintOverride as M;
-    match mode {
-        M::Dmabuf => "dmabuf",
-        M::Gpu => "gpu",
-        M::Shm => "shm",
-    }
-}
-
-struct ProbeDisplay<'a> {
-    egl: &'a egl::Egl,
-    display: egl::Display,
-}
-
-impl ProbeDisplay<'_> {
-    fn init(egl: &egl::Egl, native: egl::NativeDisplayType) -> Option<ProbeDisplay<'_>> {
-        // SAFETY: `native` is mpv's live `wl_display`.
-        let display = unsafe { egl.get_display(native) }?;
-        egl.initialize(display).ok()?;
-        Some(ProbeDisplay { egl, display })
-    }
-}
-
-impl Drop for ProbeDisplay<'_> {
-    fn drop(&mut self) {
-        let _ = self.egl.terminate(self.display);
-    }
-}
-
-fn dmabuf_available(native_display: *mut c_void) -> bool {
-    let Ok(egl) = egl::load() else {
-        return false;
-    };
-    let Some(probe) = ProbeDisplay::init(&egl, native_display.cast()) else {
-        return false;
-    };
-    unsafe { jfn_wl_dmabuf_probe(c"wayland".as_ptr(), probe.display.as_ptr()) }
+fn dmabuf_available(native_display: *mut c_void) -> Result<bool, String> {
+    let egl = egl::load()?;
+    let display = unsafe { egl.get_display(native_display.cast()) }
+        .ok_or("EGL has no display for the Wayland connection")?;
+    egl.initialize(display)
+        .map_err(|e| format!("EGL initialization: {e}"))?;
+    let available = unsafe { jfn_wl_dmabuf_probe("wayland", display.as_ptr()) };
+    let terminated = egl
+        .terminate(display)
+        .map_err(|e| format!("EGL termination: {e}"));
+    available.and_then(|available| terminated.map(|()| available))
 }
 
 // =====================================================================
@@ -60,106 +34,68 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 pub fn init(
     rt: &'static crate::runtime::WlRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
-) -> Result<(), jfn_platform_abi::PlatformInitError> {
+) -> Result<crate::paint_override::WlPaintOverride, jfn_platform_abi::PlatformInitError> {
     use crate::paint_override::WlPaintOverride as Req;
     use jfn_platform_abi::PlatformInitError as Error;
-    let Some(display) = crate::app_conn::app_display(rt) else {
-        return Err(Error::backend(
-            "Wayland display acquisition",
-            "app display unavailable",
-        ));
-    };
-    let display = display.as_ptr();
+    let display = crate::app_conn::app_display(rt)
+        .map_err(|e| Error::backend("Wayland display acquisition", e))?
+        .as_ptr();
 
     // Prepare the input layer first so its xkb context is ready before
     // any seat_caps wires up keyboard listeners that need xkb.
-    crate::input_lifecycle::lifecycle_init(rt, display);
+    crate::input_lifecycle::lifecycle_init(rt, display)
+        .map_err(|e| Error::backend("Wayland input", e))?;
 
-    let mut core = match unsafe { crate::wl_state::init(rt, display) } {
-        Ok(state) => state,
-        Err(e) => {
-            return Err(Error::backend("Wayland core initialization", e));
+    let mut core = unsafe { crate::wl_state::init(rt, display) }
+        .map_err(|e| Error::backend("Wayland core initialization", e))?;
+
+    let resolved = match rt.paint_request() {
+        Some(Req::Shm) => {
+            tracing::info!("paint: using wl_shm");
+            Req::Shm
+        }
+        Some(Req::Gpu) => {
+            tracing::info!("paint: Vulkan WSI pixel-upload");
+            Req::Gpu
+        }
+        requested => {
+            if dmabuf_available(display).map_err(|e| Error::backend("Wayland paint", e))? {
+                tracing::info!("paint: EGL/GBM dmabuf shared texture");
+                Req::Dmabuf
+            } else if requested.is_some() {
+                return Err(Error::backend(
+                    "Wayland paint",
+                    "--platform-paint=dmabuf is unavailable on this display",
+                ));
+            } else {
+                tracing::info!("paint: EGL dmabuf unavailable; using gpu");
+                Req::Gpu
+            }
         }
     };
 
-    // Seed Rust state with mpv's current fullscreen — first configure
-    // after this point won't start a spurious transition.
-    core.was_fullscreen = jfn_playback::ingest_driver::jfn_playback_fullscreen();
-
-    let requested = rt.paint_request();
-    let explicit = requested.is_some();
-    let entry = requested.unwrap_or(Req::Dmabuf);
-
-    let mut want_gpu_paint = false;
-    let mut resolved = Req::Shm;
-    match entry {
-        Req::Shm => {
-            tracing::info!("paint: using wl_shm");
-            // SAFETY: backend initialization owns native lifecycle authority.
-            unsafe { jfn_platform_abi::get() }.set_shared_texture_unsupported();
-        }
-        Req::Gpu => {
-            tracing::info!("paint: Vulkan WSI pixel-upload");
-            // SAFETY: backend initialization owns native lifecycle authority.
-            unsafe { jfn_platform_abi::get() }.set_shared_texture_unsupported();
-            want_gpu_paint = true;
-            resolved = Req::Gpu;
-        }
-        Req::Dmabuf => {
-            if dmabuf_available(display) {
-                tracing::info!("paint: EGL/GBM dmabuf shared texture");
-                resolved = Req::Dmabuf;
-            } else {
-                tracing::info!("paint: EGL dmabuf unavailable; trying gpu");
-                // SAFETY: backend initialization owns native lifecycle authority.
-                unsafe { jfn_platform_abi::get() }.set_shared_texture_unsupported();
-                want_gpu_paint = true;
-                resolved = Req::Gpu;
-            }
-        }
-    }
-
-    if want_gpu_paint {
+    if resolved == Req::Gpu {
         core.install_gpu_paint(gpu);
     }
 
-    if rt.set_core(core).is_err() {
-        return Err(Error::backend(
-            "Wayland core installation",
-            "already initialized",
-        ));
-    }
+    rt.set_core(core)
+        .map_err(|()| Error::backend("Wayland core installation", "already initialized"))?;
 
-    if explicit
-        && let Some(req) = requested
-        && req != resolved
-    {
-        tracing::warn!(
-            "--platform-paint={} unavailable; using {}",
-            paint_name(req),
-            paint_name(resolved)
-        );
-    }
+    let menu = rt
+        .start_menu()
+        .map_err(|e| Error::backend("Wayland menus", e))?;
+    jfn_platform_abi::MenuHost::warm(menu);
 
-    #[cfg(feature = "kde-palette")]
-    crate::kde_palette::init(rt);
-
-    match rt.start_menu() {
-        Ok(menu) => jfn_platform_abi::MenuHost::warm(menu),
-        Err(e) => tracing::error!("{e}; menus disabled"),
-    }
-
-    Ok(())
+    Ok(resolved)
 }
 
-pub async fn cleanup(
+pub fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::DetachError> {
     use jfn_platform_abi::DetachError;
     // KDE palette: KWin atomically drops the palette object with the
     // window. The scheme file is unlinked separately via
     // kde_palette::post_window_cleanup after mpv tears down the surface.
-    jfn_linux_util::dbus::shutdown().await;
     rt.selections().cleanup();
     // Must precede root_window::cleanup: the menu's teardown ops go through
     // the root thread's queue.
@@ -170,11 +106,10 @@ pub async fn cleanup(
     // Stop the app-owned toplevel thread before mpv's VO-teardown roundtrip;
     // otherwise it holds a wl_display read barrier and the roundtrip hangs when
     // no video ever played (a quiet display never wakes its poll).
-    let root = DetachError::joined("Wayland root window", crate::root_window::cleanup(rt));
-    let input = DetachError::joined(
-        "Wayland input",
-        rt.input().map_or(Ok(()), |input| input.shutdown(rt)),
-    );
+    let root = crate::root_window::cleanup(rt);
+    let input = rt
+        .input()
+        .map_or(Ok(()), crate::input::InputThread::shutdown);
     // WlState lives until process exit.
     DetachError::first([menu, root, input])
 }

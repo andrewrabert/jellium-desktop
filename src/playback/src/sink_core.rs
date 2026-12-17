@@ -7,7 +7,11 @@
 //! platform supplies only a [`QueuedSink`] whose `deliver` drives its
 //! native transport.
 //!
-//! [`seek_to_ms`] so transport command semantics live in one place.
+//! The transport commands every sink raises live here too, so their semantics
+//! live in one place.
+
+use crate::coordinator::{CoordinatorHandle, Input};
+use crate::types::WebTransport;
 
 // =====================================================================
 // Transport commands — shared by every sink (macOS / Windows / MPRIS).
@@ -26,25 +30,30 @@ pub enum MediaCommand {
 
 /// Execute a transport command: play/pause/stop go straight to mpv;
 /// next/previous route to the JS UI (the queue lives in jellyfin-web).
-pub fn execute(cmd: MediaCommand) {
+///
+/// # Errors
+/// The mpv error for queueing the command.
+pub fn execute(cmd: MediaCommand, playback: &CoordinatorHandle) -> jfn_mpv::Result<()> {
     match cmd {
-        MediaCommand::Play => jfn_mpv::api::jfn_mpv_play(),
-        MediaCommand::Pause => jfn_mpv::api::jfn_mpv_pause(),
-        MediaCommand::PlayPause => jfn_mpv::api::jfn_mpv_toggle_pause(),
-        MediaCommand::Stop => jfn_mpv::api::jfn_mpv_stop(),
+        MediaCommand::Play => playback.player().mpv()?.play(),
+        MediaCommand::Pause => playback.player().mpv()?.pause(),
+        MediaCommand::PlayPause => playback.player().mpv()?.toggle_pause(),
+        MediaCommand::Stop => playback.player().mpv()?.stop(),
         MediaCommand::Next => {
-            crate::exec_js::call("if(window._nativeHostInput) window._nativeHostInput(['next']);");
+            playback.enqueue(Input::WebTransport(WebTransport::Next));
+            Ok(())
         }
-        MediaCommand::Previous => crate::exec_js::call(
-            "if(window._nativeHostInput) window._nativeHostInput(['previous']);",
-        ),
+        MediaCommand::Previous => {
+            playback.enqueue(Input::WebTransport(WebTransport::Previous));
+            Ok(())
+        }
     }
 }
 
 /// Seek the UI to an absolute position in milliseconds. Routes to the JS
 /// UI, which is the seek authority; mpv follows once the UI re-issues play.
-pub fn seek_to_ms(ms: i64) {
-    crate::exec_js::call(&format!("if(window._nativeSeek) window._nativeSeek({ms});"));
+pub fn seek_to_ms(ms: i64, playback: &CoordinatorHandle) {
+    playback.enqueue(Input::WebTransport(WebTransport::SeekToMs(ms)));
 }
 
 /// Rate-limits now-playing timeline pushes.
@@ -92,10 +101,11 @@ impl PositionThrottle {
 // =====================================================================
 
 mod harness {
-    use parking_lot::Mutex;
+    use jfn_platform_abi::PlatformError;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
 
+    use crate::shutdown::Shutdown;
     use crate::types::{PlaybackEvent, PlaybackEventKind};
 
     /// Coarse playback phase the OS transports care about. mpv's richer
@@ -124,120 +134,109 @@ mod harness {
     /// thread — only the `build` closure crosses the thread boundary. This
     /// lets backends hold thread-affine handles (e.g. Windows COM SMTC
     /// interfaces) directly.
-    pub trait QueuedSink {
-        /// Called once on the consumer thread before draining begins.
-        fn init(&mut self);
+    pub trait QueuedSink: Sized {
         /// Called for every queued event, in order.
-        fn deliver(&mut self, ev: &PlaybackEvent);
-        /// Called once on the consumer thread after `stop` and the final drain.
-        fn teardown(&mut self);
+        ///
+        /// # Errors
+        /// Fails when the native transport refuses the event.
+        fn deliver(&mut self, ev: &PlaybackEvent) -> Result<(), PlatformError>;
+        /// # Errors
+        /// Fails when the native transport cannot be released.
+        fn teardown(self) -> Result<(), PlatformError>;
     }
 
-    /// Stop signal for the consumer, present only while a sink runs. `stop`
-    /// takes and fires it; the consumer then drains what is queued and exits.
-    static STOP_TX: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
+    /// A media sink running on its own thread, which drains what is queued and
+    /// ends once this stops it or is dropped.
+    pub struct RunningSink {
+        stop: oneshot::Sender<()>,
+        consumer: std::thread::JoinHandle<Result<(), PlatformError>>,
+    }
 
-    /// Consumer-thread join handle for the currently running sink, if any.
-    /// `stop()` joins this before returning so a caller that immediately
-    /// calls `run_sink()` again never has the old and new consumer
-    /// threads' native transport teardown/init overlap.
-    static CONSUMER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-
-    /// Start the process-wide media sink.
+    /// Starts a media sink.
     ///
-    /// `build` constructs the platform
+    /// `build` sets up the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
-    /// created there). The sink's events come from its own coordinator
-    /// subscription, taken here so nothing dispatched after this call is
-    /// missed. No-op if already running.
-    pub fn run_sink<S, F>(thread_name: &str, build: F)
-    where
-        S: QueuedSink,
-        F: FnOnce() -> S + Send + 'static,
-    {
-        let (stop_tx, stop_rx) = oneshot::channel();
-        {
-            let mut slot = STOP_TX.lock();
-            if slot.is_some() {
-                return;
-            }
-            *slot = Some(stop_tx);
-        }
-
-        let events = crate::ffi::subscribe_events();
-
-        match std::thread::Builder::new()
-            .name(thread_name.to_owned())
-            .spawn(move || consumer_thread(events, stop_rx, build))
-        {
-            Ok(handle) => *CONSUMER_HANDLE.lock() = Some(handle),
-            Err(e) => {
-                drop(STOP_TX.lock().take());
-                eprintln!("[playback] failed to spawn media-sink thread: {e}");
-            }
-        }
-    }
-
-    /// Signal the consumer to stop and block until its thread has actually
-    /// drained, torn down and exited. No-op if not running.
+    /// created there). `events` is the sink's own coordinator subscription.
+    /// A sink that fails while running requests `shutdown`;
+    /// [`RunningSink::stop`] returns why.
     ///
     /// # Errors
-    /// Fails with the consumer thread's panic.
-    pub fn stop() -> std::thread::Result<()> {
-        let stop_tx = STOP_TX.lock().take();
-        if let Some(stop_tx) = stop_tx {
-            let _ = stop_tx.send(());
+    /// Fails when the sink's runtime or thread cannot be created.
+    pub fn run_sink<S, F>(
+        thread_name: &str,
+        events: UnboundedReceiver<PlaybackEvent>,
+        shutdown: Shutdown,
+        build: F,
+    ) -> Result<RunningSink, PlatformError>
+    where
+        S: QueuedSink,
+        F: FnOnce() -> Result<S, PlatformError> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| PlatformError::new("media session runtime", e))?;
+        let (stop, stopped) = oneshot::channel();
+        let consumer = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let ended = consumer_thread(&runtime, events, stopped, build);
+                if ended.is_err() {
+                    shutdown.request();
+                }
+                ended
+            })
+            .map_err(|e| PlatformError::new("media session thread", e))?;
+        Ok(RunningSink { stop, consumer })
+    }
+
+    impl RunningSink {
+        /// Ends the sink and blocks until its thread has drained, torn down
+        /// and exited.
+        ///
+        /// # Errors
+        /// Fails with what ended the sink's thread early, or with its panic.
+        pub fn stop(self) -> Result<(), PlatformError> {
+            drop(self.stop);
+            self.consumer.join().unwrap_or_else(|_panic| {
+                Err(PlatformError::new("media session", "its thread panicked"))
+            })
         }
-        let handle = CONSUMER_HANDLE.lock().take();
-        handle.map_or(Ok(()), std::thread::JoinHandle::join)
     }
 
     /// Body of the consumer thread. The sink is thread-affine, so it keeps
     /// its own thread; the waiting runs on a private current-thread runtime.
     fn consumer_thread<S: QueuedSink>(
-        events: Option<UnboundedReceiver<PlaybackEvent>>,
+        runtime: &tokio::runtime::Runtime,
+        events: UnboundedReceiver<PlaybackEvent>,
         stop: oneshot::Receiver<()>,
-        build: impl FnOnce() -> S,
-    ) {
-        let rt = match tokio::runtime::Builder::new_current_thread().build() {
-            Ok(rt) => rt,
-            Err(e) => {
-                eprintln!("[playback] failed to build media-sink runtime: {e}");
-                return;
-            }
-        };
-        let mut sink = build();
-        sink.init();
-        rt.block_on(consume(&mut sink, events, stop));
-        sink.teardown();
+        build: impl FnOnce() -> Result<S, PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let mut sink = build()?;
+        let consumed = runtime.block_on(consume(&mut sink, events, stop));
+        let released = sink.teardown();
+        consumed.and(released)
     }
 
-    /// Deliver events in order until `stop` fires, then deliver what is
-    /// still queued. With no coordinator, or once it is gone, there is
-    /// nothing to deliver and this only waits for `stop`.
     async fn consume<S: QueuedSink>(
         sink: &mut S,
-        events: Option<UnboundedReceiver<PlaybackEvent>>,
+        mut events: UnboundedReceiver<PlaybackEvent>,
         mut stop: oneshot::Receiver<()>,
-    ) {
-        let Some(mut events) = events else {
-            let _ = stop.await;
-            return;
-        };
+    ) -> Result<(), PlatformError> {
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                ev = events.recv() => if let Some(ev) = ev { sink.deliver(&ev) } else {
+                ev = events.recv() => if let Some(ev) = ev { sink.deliver(&ev)?; } else {
                     let _ = (&mut stop).await;
-                    return;
+                    return Ok(());
                 },
             }
         }
         while let Ok(ev) = events.try_recv() {
-            sink.deliver(&ev);
+            sink.deliver(&ev)?;
         }
+        Ok(())
     }
 }
 
-pub use harness::{Phase, QueuedSink, map_kind_to_phase, run_sink, stop};
+pub use harness::{Phase, QueuedSink, RunningSink, map_kind_to_phase, run_sink};

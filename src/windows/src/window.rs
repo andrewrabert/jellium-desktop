@@ -71,7 +71,7 @@ fn window_placement(hwnd: HWND) -> Result<WindowPlacement, WindowStateError> {
         .map_err(|_| WindowStateError::MonitorInfo)?;
     let work = monitor.work_area();
     Ok(WindowPlacement::new(
-        monitor.name(),
+        monitor.name().map_err(|_| WindowStateError::MonitorInfo)?,
         WindowPos {
             x: wr.left - work.left,
             y: wr.top - work.top,
@@ -82,14 +82,16 @@ fn window_placement(hwnd: HWND) -> Result<WindowPlacement, WindowStateError> {
 /// The client size, the client origin in screen coordinates, the window rect,
 /// the DPI the extent was built from, and the DPI awareness of both the window
 /// and this thread.
-pub(crate) fn log_sample(hwnd: HWND, extent: WindowExtent) {
+pub(crate) fn log_sample(hwnd: HWND, extent: WindowExtent) -> Result<(), WindowStateError> {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let physical = extent.physical();
     let logical = extent.logical();
     let mut origin = POINT::default();
-    let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+    unsafe { ClientToScreen(hwnd, &mut origin) }
+        .ok()
+        .map_err(|_| WindowStateError::ClientRect)?;
     let mut wr = RECT::default();
-    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+    unsafe { GetWindowRect(hwnd, &mut wr) }.map_err(|_| WindowStateError::WindowRect)?;
     let window_awareness =
         unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) }.0;
     let thread_awareness =
@@ -102,6 +104,7 @@ pub(crate) fn log_sample(hwnd: HWND, extent: WindowExtent) {
         wr.left, wr.top, wr.right, wr.bottom,
         dpi, logical.w, logical.h, window_awareness, thread_awareness,
     );
+    Ok(())
 }
 
 impl WindowSource for HostWindow {

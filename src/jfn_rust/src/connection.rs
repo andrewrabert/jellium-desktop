@@ -1,8 +1,10 @@
 //! App connection state, owned and updated by the shell actor.
 use crate::theme_color::ConnectScreen;
 use jfn_cef::Navigation;
+use jfn_jellyfin::parse_server_address;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use url::Url;
 pub const SPINNER_FLOOR: Duration = Duration::from_secs(1);
 pub const FADE: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
@@ -12,13 +14,13 @@ enum Request {
     /// answers there, citing `cycle` in the answer.
     Probe {
         cycle: u64,
-        url: String,
+        url: Url,
     },
     /// Load `url` in the web overlay as `navigation`, and stamp every frame
     /// produced afterwards with it.
     Navigate {
         navigation: Navigation,
-        url: String,
+        url: Url,
     },
     /// Drop `navigation`: the web overlay stops stamping frames with it and
     /// replaces the document it loaded with a blank one.
@@ -29,8 +31,8 @@ enum Request {
 
 #[derive(Clone, Debug)]
 pub enum Screen {
-    /// The form, seeded with the URL connection knows.
-    Form { url: String },
+    /// The form, seeded with the address connection knows.
+    Form { address: String },
     /// The logo and spinner, up since `since`.
     Working { since: Instant },
     /// The failure view.
@@ -43,12 +45,12 @@ pub enum Screen {
 
 /// Connection phases and the data required by each phase.
 enum Phase {
-    /// No probe in flight; the form shows `url`.
-    Editing { url: String },
-    /// Probe `cycle` is resolving `url`. `unresolved` holds a failure the
+    /// No probe in flight; the form shows `address`.
+    Editing { address: String },
+    /// Probe `cycle` is resolving `address`. `unresolved` holds a failure the
     /// spinner floor has not yet let show.
     Probing {
-        url: String,
+        address: String,
         cycle: u64,
         since: Instant,
         unresolved: bool,
@@ -56,12 +58,12 @@ enum Phase {
     /// `navigation` is loading and no frame produced after it has been
     /// presented.
     Loading {
-        base: String,
+        base: Url,
         navigation: Navigation,
         since: Instant,
     },
-    /// The probe or the navigation failed; `url` is what the form returns to.
-    Failed { url: String },
+    /// The probe or the navigation failed; `address` is what the form returns to.
+    Failed { address: String },
     /// The witness arrived; the connect screen is fading out.
     Retiring {
         navigation: Navigation,
@@ -89,16 +91,18 @@ pub struct Connection {
     navigations: u64,
     requests: Vec<Request>,
     overlay: Option<jfn_cef::WebOverlay>,
+    save_settings: jfn_config::SaveRequests,
 }
 
 impl Connection {
-    pub(crate) fn new(url: String) -> Self {
+    pub(crate) fn new(address: String, save_settings: jfn_config::SaveRequests) -> Self {
         let mut connection = Self {
-            phase: Phase::Editing { url },
+            phase: Phase::Editing { address },
             cycles: 0,
             navigations: 0,
             requests: Vec::new(),
             overlay: None,
+            save_settings,
         };
         connection.connect();
         connection
@@ -106,38 +110,25 @@ impl Connection {
 
     pub(crate) fn attach(&mut self, overlay: jfn_cef::WebOverlay) {
         self.overlay = Some(overlay);
-        self.flush_requests();
     }
 
-    pub(crate) fn flush_requests(&mut self) {
+    pub(crate) fn flush_requests(&mut self) -> Result<(), jfn_cef::WebOperationError> {
         let Some(overlay) = self.overlay.clone() else {
-            return;
+            return Ok(());
         };
         for request in std::mem::take(&mut self.requests) {
-            let delivered = match request {
-                Request::Probe { cycle, url } => {
-                    let delivered = overlay.probe(cycle, &url);
-                    if delivered.is_err() {
-                        self.probe_failed(cycle);
-                    }
-                    delivered
-                }
-                Request::Navigate { navigation, url } => {
-                    let delivered = overlay.navigate(navigation, &url);
-                    if delivered.is_err() {
-                        self.navigation_failed(navigation);
-                    }
-                    delivered
-                }
-                Request::Abandon { navigation } => overlay.abandon(navigation),
-                Request::CancelProbe => overlay.cancel_probe(),
-            };
-            if let Err(error) = delivered {
-                tracing::error!("CEF connection operation failed: {error}");
-                jfn_playback::jfn_shutdown_initiate();
-                break;
+            match request {
+                Request::Probe { cycle, url } => overlay
+                    .probe(cycle, url)
+                    .inspect_err(|_refused| self.probe_failed(cycle))?,
+                Request::Navigate { navigation, url } => overlay
+                    .navigate(navigation, url)
+                    .inspect_err(|_refused| self.navigation_failed(navigation))?,
+                Request::Abandon { navigation } => overlay.abandon(navigation)?,
+                Request::CancelProbe => overlay.cancel_probe()?,
             }
         }
+        Ok(())
     }
 
     /// Cancel work belonging to the old phase before starting the next one.
@@ -155,36 +146,41 @@ impl Connection {
         self.phase = next;
     }
 
-    /// Starts a probe of the URL connection holds. An empty URL leaves the form
-    /// where it is: there is nothing to resolve.
+    /// Starts a probe of the address connection holds. An empty address leaves
+    /// the form where it is: there is nothing to resolve. One that is no URL
+    /// fails as a probe does.
     pub(crate) fn connect(&mut self) {
-        let url = match &self.phase {
-            Phase::Loading { base, .. } => base.clone(),
-            Phase::Editing { url } | Phase::Probing { url, .. } | Phase::Failed { url, .. } => {
-                url.clone()
-            }
+        let address = match &self.phase {
+            Phase::Loading { base, .. } => base.to_string(),
+            Phase::Editing { address }
+            | Phase::Probing { address, .. }
+            | Phase::Failed { address } => address.clone(),
             Phase::Retiring { .. } | Phase::Connected { .. } => jfn_config::server_url(),
         };
-        if url.trim().is_empty() {
-            self.enter(Phase::Editing { url });
+        if address.trim().is_empty() {
+            self.enter(Phase::Editing { address });
             return;
         }
+        let parsed = parse_server_address(&address);
         self.cycles += 1;
         let cycle = self.cycles;
         self.enter(Phase::Probing {
-            url: url.clone(),
+            address,
             cycle,
             since: Instant::now(),
             unresolved: false,
         });
-        self.requests.push(Request::Probe { cycle, url });
+        match parsed {
+            Ok(url) => self.requests.push(Request::Probe { cycle, url }),
+            Err(_not_a_url) => self.probe_failed(cycle),
+        }
     }
 
     /// The resolved base URL is saved before the navigation is issued: the URL
     /// the next boot probes is the one this one reached.
-    fn navigate(&mut self, base: String) {
-        jfn_config::set_server_url(&base);
-        jfn_config::settings_save_async();
+    fn navigate(&mut self, base: Url) -> Result<(), jfn_config::SettingsError> {
+        jfn_config::set_server_url(base.as_str());
+        self.save_settings.request()?;
         self.navigations += 1;
         let navigation = Navigation::new(self.navigations);
         let since = match self.phase {
@@ -200,9 +196,10 @@ impl Connection {
             navigation,
             url: base,
         });
+        Ok(())
     }
 
-    pub(crate) fn edit_url(&mut self, url: String) {
+    pub(crate) fn edit_address(&mut self, address: String) {
         // A navigation has begun; editing the field starts a fresh
         // connection rather than editing the one that is serving.
         let editing = matches!(
@@ -213,36 +210,41 @@ impl Connection {
                 | Phase::Connected { .. }
         );
         if editing {
-            self.enter(Phase::Editing { url });
+            self.enter(Phase::Editing { address });
         }
     }
     pub(crate) fn cancel(&mut self) {
-        let url = match &self.phase {
-            Phase::Probing { url, .. } => Some(url.clone()),
-            Phase::Loading { base, .. } => Some(base.clone()),
+        let address = match &self.phase {
+            Phase::Probing { address, .. } => Some(address.clone()),
+            Phase::Loading { base, .. } => Some(base.to_string()),
             Phase::Editing { .. }
             | Phase::Failed { .. }
             | Phase::Retiring { .. }
             | Phase::Connected { .. } => None,
         };
-        if let Some(url) = url {
-            self.enter(Phase::Editing { url });
+        if let Some(address) = address {
+            self.enter(Phase::Editing { address });
         }
     }
     pub(crate) fn dismiss_failure(&mut self) {
-        if let Phase::Failed { url } = &self.phase {
-            let url = url.clone();
-            self.enter(Phase::Editing { url });
+        if let Phase::Failed { address } = &self.phase {
+            let address = address.clone();
+            self.enter(Phase::Editing { address });
         }
     }
-    pub(crate) fn probe_resolved(&mut self, cycle: u64, base: String) {
+    pub(crate) fn probe_resolved(
+        &mut self,
+        cycle: u64,
+        base: Url,
+    ) -> Result<(), jfn_config::SettingsError> {
         if matches!(self.phase, Phase::Probing { cycle: live, .. } if live == cycle) {
-            self.navigate(base);
+            self.navigate(base)?;
         }
+        Ok(())
     }
     pub(crate) fn probe_failed(&mut self, cycle: u64) {
         if let Phase::Probing {
-            url,
+            address,
             cycle: live,
             since,
             unresolved,
@@ -252,8 +254,8 @@ impl Connection {
             if Instant::now().saturating_duration_since(*since) < SPINNER_FLOOR {
                 *unresolved = true;
             } else {
-                let url = url.clone();
-                self.enter(Phase::Failed { url });
+                let address = address.clone();
+                self.enter(Phase::Failed { address });
             }
         }
     }
@@ -265,8 +267,8 @@ impl Connection {
         } = &self.phase
             && *live == navigation
         {
-            let url = base.clone();
-            self.enter(Phase::Failed { url });
+            let address = base.to_string();
+            self.enter(Phase::Failed { address });
         }
     }
     pub(crate) fn frame_presented(
@@ -294,13 +296,13 @@ impl Connection {
     pub(crate) fn tick(&mut self, now: Instant) {
         match &self.phase {
             Phase::Probing {
-                url,
+                address,
                 since,
                 unresolved: true,
                 ..
             } if now.saturating_duration_since(*since) >= SPINNER_FLOOR => {
-                let url = url.clone();
-                self.enter(Phase::Failed { url });
+                let address = address.clone();
+                self.enter(Phase::Failed { address });
             }
             Phase::Retiring {
                 navigation,
@@ -315,7 +317,9 @@ impl Connection {
 
     pub(crate) fn screen(&self) -> Screen {
         match &self.phase {
-            Phase::Editing { url } => Screen::Form { url: url.clone() },
+            Phase::Editing { address } => Screen::Form {
+                address: address.clone(),
+            },
             Phase::Probing { since, .. } | Phase::Loading { since, .. } => {
                 Screen::Working { since: *since }
             }

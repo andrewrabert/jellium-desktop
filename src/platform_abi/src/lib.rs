@@ -1,9 +1,9 @@
-//! `Platform` trait + global handle held by `jfn_app_main`.
+//! `Platform` trait + the process owner `jfn_app_main` holds.
 //!
 //! Each backend crate (`jfn-wayland`, `jfn-x11`, `jfn-macos`, `jfn-windows`)
 //! returns a concrete type implementing this trait via its
-//! `make_*_platform()` factory. The binary installs the chosen backend into
-//! the [`OnceLock`] below via [`install`] / [`get`].
+//! `make_*_platform()` factory. The binary hands the chosen backend to
+//! [`PreparedPlatform::claim`].
 //!
 //! `JfnRect` stays `#[repr(C)]` because CEF's `OnAcceleratedPaint` accel-paint
 //! info hands it across the C ABI surface; the popup request and other
@@ -14,7 +14,6 @@
 use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub mod blocking;
 pub use blocking::BlockingError;
@@ -50,8 +49,8 @@ pub use jfn_gpu_paint::DamageRect as JfnRect;
 pub use jfn_gpu_paint::WindowTarget;
 pub use media_sink::MediaSink;
 pub use menu::{
-    Generation, MENU_DISMISSED, MenuClose, MenuDelivery, MenuHandle, MenuHideError, MenuHost,
-    MenuItem, MenuKind, MenuMetrics, MenuOpenError, MenuPaint, MenuPlacement, MenuRequest,
+    Generation, MenuClose, MenuDelivery, MenuHandle, MenuHideError, MenuHost, MenuItem, MenuItemId,
+    MenuKind, MenuMetrics, MenuOpenError, MenuOutcome, MenuPaint, MenuPlacement, MenuRequest,
     MenuScript, MenuSelection, MenuShutdownError, PopupSurface, menu_has_selectable,
     menu_initial_row, menu_scripts,
 };
@@ -62,8 +61,7 @@ pub use selection::{OnText, PrimarySelection};
 pub use visibility::{Ack, Visibility, VisibilityCommit};
 pub use window_owner::{AppCreatedWindow, MpvBootWindow, MpvCreatedWindow, WindowOwner};
 pub use window_source::{
-    WindowSource, WindowState, WindowStateError, WindowSubscription, notify_window_changed,
-    subscribe_window_changed,
+    WindowChanges, WindowSource, WindowState, WindowStateError, WindowSubscription,
 };
 
 /// Preserves the process's SIGINT/SIGTERM dispositions across a scope.
@@ -75,32 +73,18 @@ pub use window_source::{
 /// the guarded window. No-op off unix.
 pub use signal::SignalGuard;
 
-// =====================================================================
-// Main-thread park (non-macOS default for run_main_loop/wake_main_loop)
-// =====================================================================
-//
-// Non-macOS backends have no native run loop to keep the process main
-// thread in. The default `Platform::run_main_loop` waits here until the
-// shutdown manager calls `wake_main_loop`, at which point main runs the
-// teardown tail. A latching `tokio::sync::Notify` permit is enough — it's a
-// single dedicated wait with one waiter, so no fd is needed and there's no
-// `playback`-crate dependency. macOS overrides both methods
-// (`[NSApp run]` / stop-NSApp) and never touches this.
+#[derive(Default)]
+pub struct MainThreadPark(tokio::sync::Notify);
 
-static MAIN_PARK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+impl MainThreadPark {
+    pub async fn released(&self) {
+        self.0.notified().await;
+        self.0.notify_one();
+    }
 
-/// Wait until [`main_park_signal`] is called. Returns immediately if the
-/// signal already fired (latched), so a wake racing ahead of the wait is
-/// not lost.
-pub async fn main_park_wait() {
-    MAIN_PARK.notified().await;
-    // Put the permit back: the signal stays latched for any later wait.
-    MAIN_PARK.notify_one();
-}
-
-/// Wakes [`main_park_wait`]. The signal stays latched.
-pub fn main_park_signal() {
-    MAIN_PARK.notify_one();
+    pub fn release(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// Fixed `cef_cursor_type_t` shapes. `CT_CUSTOM` (a bitmap) and the `CT_DND_*`
@@ -472,7 +456,9 @@ pub trait Platform: Send + Sync {
         }
     }
 
-    fn early_init(&self);
+    /// # Errors
+    /// Fails when the backend cannot be prepared for startup.
+    fn early_init(&self) -> Result<(), PlatformInitError>;
     /// `mpv` is the opaque libmpv `mpv_handle` — a raw C handle, stays raw.
     /// `rt` is the shared runtime; backends spawn their tasks on it.
     /// `gpu` is the process's GPU device, which every painter the backend
@@ -569,8 +555,12 @@ pub trait Platform: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
-    fn set_fullscreen(&self, v: bool);
-    fn toggle_fullscreen(&self);
+    /// # Errors
+    /// Fails when the window refuses the fullscreen state.
+    fn set_fullscreen(&self, v: bool) -> Result<(), PlatformError>;
+    /// # Errors
+    /// Fails when the window refuses the fullscreen state.
+    fn toggle_fullscreen(&self) -> Result<(), PlatformError>;
 
     /// The controls an app-drawn titlebar drives, or `None` where the OS or
     /// the window manager draws the app window's titlebar.
@@ -587,7 +577,10 @@ pub trait Platform: Send + Sync {
 
     /// The display scale this backend reports for the display holding `at`,
     /// or for its own default display when `at` is `None`.
-    fn display_scale(&self, at: Option<WindowPos>) -> Scale;
+    ///
+    /// # Errors
+    /// Fails when the display's scale cannot be read.
+    fn display_scale(&self, at: Option<WindowPos>) -> Result<Scale, PlatformError>;
 
     /// # Errors
     /// Fails when the window does not exist yet or its state is incoherent.
@@ -605,34 +598,35 @@ pub trait Platform: Send + Sync {
 
     fn pump(&self);
     /// Keep the process main thread here until [`wake_main_loop`] is called.
-    /// Default awaits the process-wide [`main_park_wait`]; macOS overrides
-    /// with `[NSApp run]`.
-    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()> {
-        Box::pin(main_park_wait())
-    }
+    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()>;
     /// Release [`run_main_loop`] so main can run the teardown tail. Safe from
-    /// any thread. Default signals [`main_park_signal`]; macOS overrides to
-    /// stop the `NSApp` loop.
-    fn wake_main_loop(&self) {
-        main_park_signal();
-    }
+    /// any thread.
+    fn wake_main_loop(&self);
 
-    fn set_cursor(&self, shape: cursor::CursorShape);
-    fn set_idle_inhibit(&self, level: IdleInhibitLevel);
+    /// # Errors
+    /// Fails when the cursor cannot be set.
+    fn set_cursor(&self, shape: cursor::CursorShape) -> Result<(), PlatformError>;
+    /// # Errors
+    /// Fails when the inhibition cannot be requested.
+    fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError>;
+    /// # Errors
+    /// Fails when the titlebar cannot follow the color.
     fn follow_theme_color(
         &self,
         rt: &tokio::runtime::Handle,
         theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
-    );
+    ) -> Result<(), PlatformError>;
 
     /// Whether the window-decorations setting (client-side vs server-side
     /// titlebar) applies on this platform. Gates the settings UI entry; the
     /// entry's option list comes from [`Platform::window_decoration_options`].
     fn window_decorations_supported(&self) -> bool;
-    /// The decoration mode currently in effect. Changes are announced via
-    /// [`notify_decorations_changed`].
     fn effective_decorations(&self) -> EffectiveDecorations;
-    fn set_titlebar_present(&self, _present: bool) {}
+    /// # Errors
+    /// Fails when the titlebar state cannot be applied.
+    fn set_titlebar_present(&self, _present: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     fn shared_texture_supported(&self) -> bool;
 
@@ -645,12 +639,18 @@ pub trait Platform: Send + Sync {
     fn set_shared_texture_unsupported(&self);
 
     /// The OS clipboard's text.
-    /// `None` when it holds no text, or the read failed.
-    fn clipboard_read_text_async(&self, on_done: OnText);
+    /// `None` when it holds no text.
+    ///
+    /// # Errors
+    /// Fails when the clipboard read cannot be started.
+    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError>;
 
     /// Places `text` on the OS clipboard.
     /// A backend that cannot take the selection leaves the previous contents.
-    fn clipboard_write_text(&self, text: &str);
+    ///
+    /// # Errors
+    /// Fails when the clipboard cannot take `text`.
+    fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError>;
 
     /// The primary selection, on the backends that serve one.
     fn primary_selection(&self) -> Option<&dyn PrimarySelection> {
@@ -662,10 +662,15 @@ pub trait Platform: Send + Sync {
     /// Pinned per backend, and unrelated to the shell overlay's clipboard.
     fn web_paste_reads_clipboard(&self) -> bool;
 
-    fn open_external_url(&self, url: &str);
+    /// # Errors
+    /// Fails when the URL cannot be opened.
+    fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError>;
 
     /// Open a filesystem path in the OS file manager.
-    fn open_path(&self, path: &Path);
+    ///
+    /// # Errors
+    /// Fails when the path cannot be opened.
+    fn open_path(&self, path: &Path) -> Result<(), PlatformError>;
 
     /// Runs `work` to completion without deadlocking work that needs the main
     /// thread. The default awaits it inline.
@@ -678,137 +683,61 @@ pub trait Platform: Send + Sync {
 
     /// `on_shutdown` runs once per delivered shutdown request. On unix it
     /// runs on `rt`, outside signal context.
-    fn install_shutdown_handler(&self, rt: &tokio::runtime::Handle, on_shutdown: fn()) {
-        process::install_shutdown(rt, on_shutdown);
+    ///
+    /// # Errors
+    /// Fails when the OS refuses the handler.
+    fn install_shutdown_handler(
+        &self,
+        rt: &tokio::runtime::Handle,
+        on_shutdown: Box<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<()> {
+        process::install_shutdown(rt, on_shutdown)
     }
 }
 
-// =====================================================================
-// Process-wide handle
-// =====================================================================
-
-// `OnceLock<Box<dyn Platform>>` doesn't give us a stable `'static` reference
-// shape that's ergonomic for the existing `unsafe extern "C"` thunks below;
-// store a raw fat pointer instead. Set exactly once during boot.
-static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
-
-/// Install the platform backend. Must be called exactly once during boot,
-/// before any other code dispatches through [`get`]. There is no "swap
-/// backend at runtime" path.
-///
-/// # Panics
-/// When called twice.
-#[allow(clippy::expect_used)] // boot invariant: install exactly once
-pub fn install(p: Box<dyn Platform>) {
-    let leaked: &'static dyn Platform = Box::leak(p);
-    PLATFORM
-        .set(leaked)
-        .map_err(|_| ())
-        .expect("install() called twice");
-}
-
-/// Returns the installed platform backend.
-///
-/// # Panics
-/// When [`install`] hasn't been called yet.
-///
-/// # Safety
-/// The caller must own the platform lifecycle phase or a live dependent lease
-/// for every native operation through this reference. It must not let the
-/// reference escape that authority. Native backends and boot wiring only;
-/// ordinary consumers acquire [`try_lease`] or use an injected lease.
-#[allow(clippy::expect_used)] // every call site is post-boot
-pub unsafe fn get() -> &'static dyn Platform {
-    *PLATFORM
-        .get()
-        .expect("jfn_platform_abi::get() called before install()")
-}
-
-/// Like [`get`] but returns `None` before install. Used by `jfn_cef`'s
-/// `OnConsoleMessage` and similar paths that may fire during early CEF
-/// helper-process boot when no platform is installed.
-///
-/// # Safety
-/// The caller must uphold the same phase/lease lifetime contract as [`get`].
-pub unsafe fn try_get() -> Option<&'static dyn Platform> {
-    PLATFORM.get().copied()
-}
-
-// Publication and revocation share a lock: a callback cannot acquire a new
-// dependent after cleanup has checked that the runtime is the sole owner.
-static LIVE_PLATFORM: Mutex<Option<PlatformLeaseWeak>> = Mutex::new(None);
 struct PlatformLeaseWeak {
     platform: &'static dyn Platform,
     live: std::sync::Weak<LeaseState>,
 }
 
-/// Acquire native authority only while the initialized runtime remains live.
-/// A successful lease delays cleanup until its work finishes.
-pub fn try_lease() -> Option<PlatformLease> {
-    let (platform, live) = LIVE_PLATFORM.lock().as_ref().and_then(|published| {
-        let live = published.live.upgrade()?;
-        live.count.send_modify(|count| *count += 1);
-        Some((published.platform, live))
-    })?;
-    Some(PlatformLease { platform, live })
+enum PlatformPhase {
+    Preparing,
+    Live(PlatformLeaseWeak),
+    Retired,
 }
 
-/// Resolve configuration through the backend's data-only policy. This exposes
-/// no native handle and is valid during preparation, before runtime publication.
-///
-/// # Panics
-/// When [`install`] hasn't been called yet.
-#[allow(clippy::expect_used)]
-pub fn resolve_window_decorations(configured: Option<WindowDecorations>) -> WindowDecorations {
-    PLATFORM
-        .get()
-        .expect("platform policy requested before install")
-        .resolve_window_decorations(configured)
+// Publication and revocation share a lock: a callback cannot acquire a new
+// dependent after cleanup has checked that the runtime is the sole owner.
+#[derive(Clone)]
+pub struct LivePlatform(std::sync::Arc<Mutex<PlatformPhase>>);
+
+impl LivePlatform {
+    #[must_use]
+    pub fn preparing() -> Self {
+        Self(std::sync::Arc::new(Mutex::new(PlatformPhase::Preparing)))
+    }
+
+    /// Acquire native authority only while the initialized runtime remains live.
+    /// A successful lease delays cleanup until its work finishes.
+    #[must_use]
+    pub fn lease(&self) -> Option<PlatformLease> {
+        match &*self.0.lock() {
+            PlatformPhase::Live(published) => {
+                let live = published.live.upgrade()?;
+                live.dependents
+                    .send_modify(|dependents| dependents.live += 1);
+                Some(PlatformLease {
+                    platform: published.platform,
+                    live,
+                })
+            }
+            PlatformPhase::Preparing | PlatformPhase::Retired => None,
+        }
+    }
 }
 
 /// Titlebar height, logical pixels.
 pub const TITLEBAR_LOGICAL_HEIGHT: c_int = 32;
-
-static ABOUT_HANDLER: OnceLock<fn()> = OnceLock::new();
-
-/// Register the callback that raises the about panel. Single listener,
-/// installed once at boot.
-pub fn set_about_handler(f: fn()) {
-    let _ = ABOUT_HANDLER.set(f);
-}
-
-pub fn request_about() {
-    if let Some(f) = ABOUT_HANDLER.get() {
-        f();
-    }
-}
-
-static CLIENT_SETTINGS_HANDLER: OnceLock<fn()> = OnceLock::new();
-
-/// Register the callback that raises client settings. Single listener,
-/// installed once at boot.
-pub fn set_client_settings_handler(f: fn()) {
-    let _ = CLIENT_SETTINGS_HANDLER.set(f);
-}
-
-pub fn request_client_settings() {
-    if let Some(f) = CLIENT_SETTINGS_HANDLER.get() {
-        f();
-    }
-}
-
-static DECORATIONS_LISTENERS: std::sync::LazyLock<subscriptions::Subscribers> =
-    std::sync::LazyLock::new(subscriptions::Subscribers::new);
-pub use subscriptions::Subscription as DecorationsSubscription;
-
-/// Listen while the returned subscription is alive.
-pub fn set_decorations_listener(f: fn()) -> DecorationsSubscription {
-    DECORATIONS_LISTENERS.subscribe(f)
-}
-
-pub fn notify_decorations_changed() {
-    DECORATIONS_LISTENERS.notify();
-}
 
 /// Backend lifecycle authority. Only `PlatformRuntime` can construct this token.
 /// Ordinary platform references cannot initialize or destroy the backend.
@@ -822,7 +751,6 @@ pub struct LifecycleAccess {
 
 #[derive(Debug)]
 pub enum PlatformInitError {
-    AlreadyClaimed,
     WrongThread,
     Panicked,
     Backend {
@@ -847,7 +775,6 @@ impl std::fmt::Display for PlatformInitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Panicked => f.write_str("platform initialization panicked; rollback required"),
-            Self::AlreadyClaimed => f.write_str("platform startup has already been claimed"),
             Self::WrongThread => {
                 f.write_str("platform initialization requires the macOS main thread")
             }
@@ -864,24 +791,26 @@ impl std::error::Error for PlatformInitError {
     }
 }
 
-struct LeaseState {
+struct Dependents {
     // Live leases, the runtime's own included.
-    count: tokio::sync::watch::Sender<usize>,
+    live: usize,
+    abandoned: bool,
+}
+
+struct LeaseState {
+    dependents: tokio::sync::watch::Sender<Dependents>,
+    failures: tokio::sync::mpsc::UnboundedSender<PlatformError>,
 }
 impl LeaseState {
-    fn new() -> Self {
-        Self {
-            count: tokio::sync::watch::channel(1).0,
-        }
-    }
-
-    /// Whether every dependent released its lease within `timeout`.
-    async fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
-        let mut count = self.count.subscribe();
-        let released = tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
+    async fn dependents_released(&self) -> Result<(), PlatformBusy> {
+        let mut dependents = self.dependents.subscribe();
+        match dependents
+            .wait_for(|dependents| dependents.abandoned || dependents.live == 1)
             .await
-            .is_ok_and(|seen| seen.is_ok());
-        released || *count.borrow() == 1
+        {
+            Ok(dependents) if !dependents.abandoned => Ok(()),
+            _ => Err(PlatformBusy::Abandoned),
+        }
     }
 }
 
@@ -892,7 +821,9 @@ pub struct PlatformLease {
 }
 impl Clone for PlatformLease {
     fn clone(&self) -> Self {
-        self.live.count.send_modify(|count| *count += 1);
+        self.live
+            .dependents
+            .send_modify(|dependents| dependents.live += 1);
         Self {
             platform: self.platform,
             live: std::sync::Arc::clone(&self.live),
@@ -901,7 +832,9 @@ impl Clone for PlatformLease {
 }
 impl Drop for PlatformLease {
     fn drop(&mut self) {
-        self.live.count.send_modify(|count| *count -= 1);
+        self.live
+            .dependents
+            .send_modify(|dependents| dependents.live -= 1);
     }
 }
 impl PlatformLease {
@@ -916,6 +849,20 @@ impl PlatformLease {
     pub fn platform(&self) -> &dyn Platform {
         self.platform
     }
+
+    pub fn failed(&self, error: PlatformError) {
+        if let Err(unowned) = self.live.failures.send(error) {
+            tracing::error!("platform: {}", unowned.0);
+            std::process::exit(1);
+        }
+    }
+
+    pub fn abandon(self) {
+        std::mem::ManuallyDrop::new(self)
+            .live
+            .dependents
+            .send_modify(|dependents| dependents.abandoned = true);
+    }
 }
 
 impl std::ops::Deref for PlatformLease {
@@ -925,14 +872,13 @@ impl std::ops::Deref for PlatformLease {
     }
 }
 
-#[derive(Debug)]
-pub struct PlatformBusy;
-impl std::fmt::Display for PlatformBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("platform dependents remain alive; cleanup deferred")
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformBusy {
+    #[error("a platform dependent ended without releasing its lease")]
+    Abandoned,
+    #[error("platform quiescence: {0}")]
+    Quiescence(#[from] BlockingError),
 }
-impl std::error::Error for PlatformBusy {}
 
 /// Thread-confined process owner. Call cleanup after releasing dependent leases.
 ///
@@ -943,6 +889,7 @@ impl std::error::Error for PlatformBusy {}
 #[must_use = "the initialized platform requires ordered cleanup"]
 pub struct PlatformRuntime {
     lease: PlatformLease,
+    live: LivePlatform,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 /// Owns early backend setup, including a host window created before mpv.
@@ -957,9 +904,8 @@ pub struct PreparedPlatform {
 }
 impl PreparedPlatform {
     /// # Errors
-    /// Fails when the platform was already claimed, or, on macOS, when not
-    /// called on the main thread.
-    pub fn claim(platform: &'static dyn Platform) -> Result<Self, PlatformInitError> {
+    /// Fails on macOS when not called on the main thread.
+    pub fn claim(platform: Box<dyn Platform>) -> Result<Self, PlatformInitError> {
         #[cfg(target_os = "macos")]
         {
             unsafe extern "C" {
@@ -970,24 +916,32 @@ impl PreparedPlatform {
                 return Err(PlatformInitError::WrongThread);
             }
         }
-        static CLAIMED: OnceLock<()> = OnceLock::new();
-        CLAIMED
-            .set(())
-            .map_err(|()| PlatformInitError::AlreadyClaimed)?;
         Ok(Self {
-            platform,
+            platform: Box::leak(platform),
             _thread: std::marker::PhantomData,
         })
+    }
+
+    #[must_use]
+    pub fn platform(&self) -> &'static dyn Platform {
+        self.platform
     }
     /// # Errors
     /// Fails when backend initialization fails or panics; the error returns
     /// `self` for rollback.
     pub async fn initialize(
         self,
+        live: &LivePlatform,
         rt: &tokio::runtime::Handle,
         gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
-    ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
+    ) -> Result<
+        (
+            PlatformRuntime,
+            tokio::sync::mpsc::UnboundedReceiver<PlatformError>,
+        ),
+        (PlatformInitError, Self),
+    > {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
         let access = LifecycleAccess { _private: () };
@@ -1011,18 +965,29 @@ impl PreparedPlatform {
         if let Err(error) = result {
             return Err((error, self));
         }
+        let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
         let lease = PlatformLease {
             platform: self.platform,
-            live: std::sync::Arc::new(LeaseState::new()),
+            live: std::sync::Arc::new(LeaseState {
+                dependents: tokio::sync::watch::Sender::new(Dependents {
+                    live: 1,
+                    abandoned: false,
+                }),
+                failures,
+            }),
         };
-        *LIVE_PLATFORM.lock() = Some(PlatformLeaseWeak {
+        *live.0.lock() = PlatformPhase::Live(PlatformLeaseWeak {
             platform: self.platform,
             live: std::sync::Arc::downgrade(&lease.live),
         });
-        Ok(PlatformRuntime {
-            lease,
-            _thread: std::marker::PhantomData,
-        })
+        Ok((
+            PlatformRuntime {
+                lease,
+                live: live.clone(),
+                _thread: std::marker::PhantomData,
+            },
+            failed,
+        ))
     }
     /// # Errors
     /// Fails when backend detachment, window termination or host release
@@ -1054,6 +1019,10 @@ impl PlatformRuntime {
     pub fn lease(&self) -> PlatformLease {
         self.lease.clone()
     }
+    #[must_use]
+    pub const fn live(&self) -> &LivePlatform {
+        &self.live
+    }
     /// ```compile_fail
     /// fn twice(runtime: jfn_platform_abi::PlatformRuntime) {
     ///     let _ = runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) });
@@ -1061,57 +1030,40 @@ impl PlatformRuntime {
     /// }
     /// ```
     ///
-    /// `terminate_window` is polled after backend cleanup. While dependents are
-    /// alive, cleanup returns `Busy` and leaves it unpolled. No new lease is
-    /// admitted once cleanup starts.
+    /// `terminate_window` is polled after backend cleanup, which waits until
+    /// every dependent released its lease. An abandoned lease returns `Busy` and
+    /// leaves it unpolled. No new lease is admitted once cleanup starts.
     ///
     /// # Errors
-    /// Fails with `Busy` while dependents are alive, or when window
+    /// Fails with `Busy` when a lease was abandoned, or when window
     /// termination or host release fails.
     pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
     where
         F: Future<Output = Result<(), E>>,
     {
-        self.cleanup_with_timeout(terminate_window, std::time::Duration::from_secs(2))
-            .await
-    }
-
-    async fn cleanup_with_timeout<F, E>(
-        self,
-        terminate_window: F,
-        timeout: std::time::Duration,
-    ) -> Result<(), PlatformCleanupError<F, E>>
-    where
-        F: Future<Output = Result<(), E>>,
-    {
         // Retire admission before waiting: native input threads may still be
         // running until backend cleanup, but may no longer start new work.
-        *LIVE_PLATFORM.lock() = None;
-        if *self.lease.live.count.borrow() != 1 {
-            let live = std::sync::Arc::clone(&self.lease.live);
-            let (done, mut result) = tokio::sync::oneshot::channel();
-            let waited = self
-                .platform()
-                .run_blocking(Box::pin(async move {
-                    let _ = done.send(live.wait_for_dependents(timeout).await);
-                }))
-                .await;
-            if let Err(error) = waited {
-                tracing::error!("platform quiescence: {error}");
-                // This pending job owns only the wait state/channel, never a
-                // native resource. Dropping it leaves both native owners here.
-                drop(error);
-                return Err(PlatformCleanupError::Busy {
-                    runtime: self,
-                    terminate: terminate_window,
-                });
-            }
-            if !matches!(result.try_recv(), Ok(true)) {
-                return Err(PlatformCleanupError::Busy {
-                    runtime: self,
-                    terminate: terminate_window,
-                });
-            }
+        *self.live.0.lock() = PlatformPhase::Retired;
+        let live = std::sync::Arc::clone(&self.lease.live);
+        let released = std::sync::Arc::new(Mutex::new(Err(PlatformBusy::Abandoned)));
+        let ended = std::sync::Arc::clone(&released);
+        let waited = self
+            .platform()
+            .run_blocking(Box::pin(async move {
+                let outcome = live.dependents_released().await;
+                *ended.lock() = outcome;
+            }))
+            .await;
+        let released = match waited {
+            Ok(()) => std::mem::replace(&mut *released.lock(), Ok(())),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(reason) = released {
+            return Err(PlatformCleanupError::Busy {
+                runtime: self,
+                terminate: terminate_window,
+                reason,
+            });
         }
         let access = LifecycleAccess { _private: () };
         let detached = self.platform().cleanup(&access).await;
@@ -1138,6 +1090,7 @@ pub enum PlatformCleanupError<F, E> {
     Busy {
         runtime: PlatformRuntime,
         terminate: F,
+        reason: PlatformBusy,
     },
     Termination {
         error: E,
@@ -1174,6 +1127,7 @@ pub enum PostWindowError<E> {
 pub struct DetachError {
     operation: &'static str,
     source: Box<dyn std::error::Error + Send + Sync>,
+    later: Vec<Self>,
 }
 
 impl DetachError {
@@ -1184,6 +1138,7 @@ impl DetachError {
         Self {
             operation,
             source: source.into(),
+            later: Vec::new(),
         }
     }
 
@@ -1195,24 +1150,44 @@ impl DetachError {
         joined.map_err(|_panic| Self::new(thread, "thread panicked"))
     }
 
-    /// The first failure of `results`. Detaching reports one error, so each
-    /// later failure is logged here.
+    /// # Errors
+    /// Fails when the thread panicked, or with the error it ended with.
+    pub fn finished<E>(
+        thread: &'static str,
+        joined: std::thread::Result<Result<(), E>>,
+    ) -> Result<(), Self>
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        joined.map_or_else(
+            |_panic| Err(Self::new(thread, "thread panicked")),
+            |ended| ended.map_err(|e| Self::new(thread, e)),
+        )
+    }
+
+    /// The first failure of `results`, carrying each later one.
     ///
     /// # Errors
-    /// Fails with the first failure of `results`.
+    /// Fails with every failure of `results`.
     pub fn first(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
         let mut failures = results.into_iter().filter_map(Result::err);
-        let first = failures.next();
-        for later in failures {
-            tracing::error!("{later}");
+        match failures.next() {
+            Some(mut first) => {
+                first.later.extend(failures);
+                Err(first)
+            }
+            None => Ok(()),
         }
-        first.map_or(Ok(()), Err)
     }
 }
 
 impl std::fmt::Display for DetachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.operation, self.source)
+        write!(f, "{}: {}", self.operation, self.source)?;
+        for later in &self.later {
+            write!(f, "; {later}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for DetachError {
@@ -1222,8 +1197,47 @@ impl std::error::Error for DetachError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the backend could not allocate the surface")]
-pub struct AllocError;
+pub enum AllocError {
+    #[error("the platform is not initialized")]
+    Uninitialized,
+    #[error("the backend could not allocate the surface: {0}")]
+    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl AllocError {
+    pub fn backend(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Backend(source.into())
+    }
+}
+
+#[derive(Debug)]
+pub struct PlatformError {
+    operation: &'static str,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl PlatformError {
+    pub fn new(
+        operation: &'static str,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self {
+            operation,
+            source: source.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.operation, self.source)
+    }
+}
+impl std::error::Error for PlatformError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
 
 /// A backend resource that outlives the window could not be released.
 #[derive(Debug)]

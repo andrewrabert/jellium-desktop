@@ -4,11 +4,12 @@
 //! authoritative source; a sink never determines playback state.
 
 pub trait MediaSink: Send + Sync {
-    /// Must run after the playback coordinator is initialized: sinks
-    /// register their event delivery with the coordinator here, and
-    /// registration on a missing coordinator is silently dropped.
-    fn start(&self, instance: &crate::Instance);
+    /// Sinks register their event delivery with the playback coordinator here.
+    ///
     /// # Errors
-    /// Fails with the panic of a sink thread that was joined.
-    fn stop(&self) -> std::thread::Result<()>;
+    /// Fails when the media session cannot be started.
+    fn start(&self, instance: &crate::Instance) -> Result<(), crate::PlatformError>;
+    /// # Errors
+    /// Fails with what ended the media session early.
+    fn stop(&self) -> Result<(), crate::PlatformError>;
 }

@@ -10,13 +10,13 @@ use jfn_platform_abi::geometry::{
     Bounds, ClampError, PlacedGeometry, WindowGeometry, clamp_to_screen,
 };
 
+use jfn_platform_abi::{Scale, WindowStateError};
+
 use crate::monitor::Monitor;
 
-pub(crate) fn win_display_scale() -> jfn_platform_abi::Scale {
-    crate::scale::report_dpi("GetDpiForSystem", unsafe { GetDpiForSystem() })
+pub(crate) fn win_display_scale() -> Result<Scale, WindowStateError> {
+    crate::scale::scale_from_dpi(unsafe { GetDpiForSystem() }).ok_or(WindowStateError::ZeroDpi)
 }
-
-pub(crate) fn win_early_init() {}
 
 pub(crate) fn win_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
     clamp_to_screen(g, Monitor::find, || primary_work_bounds().map(Some))

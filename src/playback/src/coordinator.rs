@@ -4,25 +4,36 @@
 //! runtime, runs the transitions, publishes the snapshot on a watch and hands
 //! each batch to the delivery thread. The delivery thread sends the batch to
 //! each subscriber's queue and makes the built-in deliveries. Those are
-//! synchronous calls into mpv, the platform and CEF, so they have a thread of
-//! their own.
+//! synchronous calls into mpv and the platform, so they have a thread of their
+//! own.
 
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
+use jfn_mpv::api::TrackSelection;
+use jfn_platform_abi::{LivePlatform, PlatformError, WindowChanges};
+
+use crate::chrome::Chrome;
+use crate::ingest::IngestState;
+use crate::lifecycle::Lifecycle;
+use crate::player::Player;
+use crate::shutdown::Shutdown;
 use crate::state_machine::PlaybackStateMachine;
 use crate::types::{
     EndReason, MediaMetadata, MediaType, PlaybackAction, PlaybackBufferedRange, PlaybackEvent,
-    PlaybackEventKind, PlaybackSnapshot,
+    PlaybackEventKind, PlaybackSnapshot, WebTransport,
 };
 
 #[derive(Debug)]
 pub enum Input {
     FileLoaded,
-    LoadStarting(String),
+    LoadStarting {
+        item_id: String,
+        tracks: TrackSelection,
+    },
     PauseChanged(bool),
     EndFile {
         reason: EndReason,
@@ -49,6 +60,17 @@ pub enum Input {
         can_go_prev: bool,
     },
     Seeked(i64),
+    WebTransport(WebTransport),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinatorError {
+    #[error("playback action: {0}")]
+    Action(#[source] jfn_mpv::Error),
+    #[error("playback worker: {0}")]
+    Worker(#[source] JoinError),
+    #[error("the playback delivery thread panicked")]
+    DeliveryPanicked,
 }
 
 struct Shared {
@@ -57,11 +79,28 @@ struct Shared {
     tx: Mutex<Option<UnboundedSender<Input>>>,
     /// The canonical snapshot; only the latest matters.
     snapshot: watch::Sender<PlaybackSnapshot>,
+    observed: IngestState,
+    chrome: Chrome,
+    lifecycle: Lifecycle,
     sinks: Mutex<Sinks>,
+    platform: LivePlatform,
+    shutdown: Shutdown,
+    window_changes: WindowChanges,
+    player: Player,
+}
+
+impl Shared {
+    fn enqueue(&self, in_: Input) {
+        if let Some(tx) = self.tx.lock().as_ref()
+            && tx.send(in_).is_err()
+        {
+            self.shutdown.request();
+        }
+    }
 }
 
 type BuiltinEventSink = Arc<dyn Fn(&PlaybackEvent) + Send + Sync>;
-type BuiltinActionSink = Arc<dyn Fn(&PlaybackAction) + Send + Sync>;
+type BuiltinActionSink = Arc<dyn Fn(&PlaybackAction) -> jfn_mpv::Result<()> + Send + Sync>;
 
 /// What one worker pass produced, on its way to the delivery thread.
 type Batch = (Vec<PlaybackEvent>, Vec<PlaybackAction>);
@@ -80,13 +119,18 @@ struct Sinks {
 }
 
 pub struct PlaybackCoordinator {
-    pub(crate) window_subscription: Option<jfn_platform_abi::WindowSubscription>,
+    window_subscription: Option<jfn_platform_abi::WindowSubscription>,
     shared: Arc<Shared>,
     /// Handed to the worker by `start`; `None` afterwards, which makes a
     /// second `start` a no-op.
     rx: Option<UnboundedReceiver<Input>>,
     /// The worker task and the delivery thread; `stop` waits on both.
-    worker: Option<(JoinHandle<()>, std::thread::JoinHandle<()>)>,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    inputs: JoinHandle<()>,
+    delivery: std::thread::JoinHandle<Result<(), CoordinatorError>>,
 }
 
 #[derive(Clone)]
@@ -94,73 +138,166 @@ pub struct CoordinatorHandle(Arc<Shared>);
 
 impl CoordinatorHandle {
     pub fn enqueue(&self, in_: Input) {
-        if let Some(tx) = self.0.tx.lock().as_ref() {
-            let _ = tx.send(in_);
-        }
+        self.0.enqueue(in_);
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.0.snapshot.borrow().clone()
+    }
+
+    #[must_use]
+    pub fn subscribe_events(&self) -> UnboundedReceiver<PlaybackEvent> {
+        let (tx, rx) = unbounded_channel();
+        self.0.sinks.lock().events.push(tx);
+        rx
+    }
+
+    #[must_use]
+    pub fn subscribe_actions(&self) -> UnboundedReceiver<PlaybackAction> {
+        let (tx, rx) = unbounded_channel();
+        self.0.sinks.lock().actions.push(tx);
+        rx
+    }
+
+    #[must_use]
+    pub fn chrome(&self) -> &Chrome {
+        &self.0.chrome
+    }
+
+    #[must_use]
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.0.lifecycle
+    }
+
+    #[must_use]
+    pub fn shutdown(&self) -> &Shutdown {
+        &self.0.shutdown
+    }
+
+    #[must_use]
+    pub fn window_changes(&self) -> &WindowChanges {
+        &self.0.window_changes
+    }
+
+    #[must_use]
+    pub fn player(&self) -> &Player {
+        &self.0.player
+    }
+
+    pub(crate) fn observed(&self) -> &IngestState {
+        &self.0.observed
+    }
+
+    pub(crate) fn platform(&self) -> &LivePlatform {
+        &self.0.platform
     }
 }
 
 impl PlaybackCoordinator {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(
+        platform: LivePlatform,
+        lifecycle: Lifecycle,
+        shutdown: Shutdown,
+        window_changes: WindowChanges,
+    ) -> Self {
         let (tx, rx) = unbounded_channel();
         Self {
             window_subscription: None,
             shared: Arc::new(Shared {
                 tx: Mutex::new(Some(tx)),
                 snapshot: watch::Sender::new(PlaybackSnapshot::fresh()),
+                observed: IngestState::new(),
+                chrome: Chrome::default(),
+                lifecycle,
                 sinks: Mutex::new(Sinks::default()),
+                platform,
+                shutdown,
+                window_changes,
+                player: Player::default(),
             }),
             rx: Some(rx),
             worker: None,
         }
     }
 
+    /// # Errors
+    /// Fails when [`Self::start`] fails.
+    pub fn connect(&mut self, rt: &tokio::runtime::Handle) -> std::io::Result<()> {
+        let player = self.shared.player.clone();
+        self.add_builtin_action_sink(move |action| match action {
+            PlaybackAction::ApplyTrackSelectionAndPlay(tracks) => {
+                player.mpv()?.apply_track_selection_and_play(tracks)
+            }
+            PlaybackAction::WebTransport(_) => Ok(()),
+        });
+        let platform = self.shared.platform.clone();
+        self.add_builtin_event_sink(move |event| {
+            crate::idle_inhibit_sink::deliver(&platform, event);
+        });
+        let chrome = self.shared.chrome.clone();
+        self.add_builtin_event_sink(move |event| chrome.deliver(event));
+        self.start(rt)?;
+        let playback = self.handle();
+        self.window_subscription = Some(self.shared.window_changes.subscribe(move || {
+            if let Err(error) = playback.reconcile_window_mode()
+                && let Some(lease) = playback.platform().lease()
+            {
+                lease.failed(PlatformError::new("window mode", error));
+            }
+        }));
+        Ok(())
+    }
+
     /// Spawns the worker task on `rt`, and the delivery thread.
-    pub fn start(&mut self, rt: &tokio::runtime::Handle) {
+    ///
+    /// # Errors
+    /// The I/O error from building the delivery runtime or spawning its thread.
+    pub fn start(&mut self, rt: &tokio::runtime::Handle) -> std::io::Result<()> {
         let Some(rx) = self.rx.take() else {
-            return;
+            return Ok(());
         };
+        let delivery_runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let (batches, mut delivery) = unbounded_channel::<Batch>();
         let delivered = Arc::clone(&self.shared);
-        let delivery =
-            std::thread::spawn(move || {
-                match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(rt) => rt.block_on(async {
-                        while let Some((events, actions)) = delivery.recv().await {
-                            dispatch(&delivered, &events, &actions);
-                        }
-                    }),
-                    Err(e) => {
-                        eprintln!("[playback] failed to build coordinator delivery runtime: {e}");
-                    }
+        let delivery = std::thread::Builder::new().spawn(move || {
+            let ended = delivery_runtime.block_on(async {
+                while let Some((events, actions)) = delivery.recv().await {
+                    dispatch(&delivered, &events, &actions)?;
                 }
+                Ok(())
             });
+            if ended.is_err() {
+                delivered.shutdown.request();
+            }
+            ended
+        })?;
         let shared = Arc::clone(&self.shared);
-        self.worker = Some((rt.spawn(worker(rx, shared, batches)), delivery));
+        self.worker = Some(Worker {
+            inputs: rt.spawn(worker(rx, shared, batches)),
+            delivery,
+        });
+        Ok(())
     }
 
     /// Close the input queue and wait until the worker has drained it and
     /// every batch it produced has been delivered.
     ///
     /// # Errors
-    /// Fails with the panic of the worker or of the delivery thread.
-    pub async fn stop(&mut self) -> std::thread::Result<()> {
+    /// Fails with what ended the delivery thread or the worker early.
+    pub async fn stop(&mut self) -> Result<(), CoordinatorError> {
         self.close();
-        let Some((worker, delivery)) = self.worker.take() else {
+        let Some(Worker { inputs, delivery }) = self.worker.take() else {
             return Ok(());
         };
-        let worker = worker
-            .await
-            .or_else(|e| e.try_into_panic().map_or(Ok(()), Err));
+        let worker = inputs.await.map_err(CoordinatorError::Worker);
         // The worker held the only batch sender, so the delivery thread ends
         // once it has delivered what was queued.
-        let delivery = delivery.join();
-        worker.and(delivery)
+        let delivery = delivery
+            .join()
+            .unwrap_or(Err(CoordinatorError::DeliveryPanicked));
+        delivery.and(worker)
     }
 
     /// Close the input queue: the worker drains what was accepted and ends,
@@ -188,18 +325,14 @@ impl PlaybackCoordinator {
     /// once and in order.
     #[must_use]
     pub fn subscribe_events(&self) -> UnboundedReceiver<PlaybackEvent> {
-        let (tx, rx) = unbounded_channel();
-        self.shared.sinks.lock().events.push(tx);
-        rx
+        self.handle().subscribe_events()
     }
 
     /// A queue that receives every action dispatched from now on, each exactly
     /// once and in order.
     #[must_use]
     pub fn subscribe_actions(&self) -> UnboundedReceiver<PlaybackAction> {
-        let (tx, rx) = unbounded_channel();
-        self.shared.sinks.lock().actions.push(tx);
-        rx
+        self.handle().subscribe_actions()
     }
 
     pub(crate) fn add_builtin_event_sink(
@@ -211,19 +344,13 @@ impl PlaybackCoordinator {
 
     pub(crate) fn add_builtin_action_sink(
         &self,
-        sink: impl Fn(&PlaybackAction) + Send + Sync + 'static,
+        sink: impl Fn(&PlaybackAction) -> jfn_mpv::Result<()> + Send + Sync + 'static,
     ) {
         self.shared
             .sinks
             .lock()
             .builtin_actions
             .push(Arc::new(sink));
-    }
-}
-
-impl Default for PlaybackCoordinator {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -257,9 +384,10 @@ async fn worker(
         }
         shared.snapshot.send_replace(snap);
 
-        // The delivery thread outlives this task; a failed send means it
-        // panicked, which `stop` reports.
-        let _ = batches.send((events, actions));
+        if batches.send((events, actions)).is_err() {
+            shared.shutdown.request();
+            return;
+        }
     }
 }
 
@@ -270,7 +398,11 @@ fn publish<T: Clone>(subscribers: &mut Vec<UnboundedSender<T>>, batch: &[T]) {
         .retain(|tx| !tx.is_closed() && batch.iter().all(|item| tx.send(item.clone()).is_ok()));
 }
 
-fn dispatch(shared: &Shared, events: &[PlaybackEvent], actions: &[PlaybackAction]) {
+fn dispatch(
+    shared: &Shared,
+    events: &[PlaybackEvent],
+    actions: &[PlaybackAction],
+) -> Result<(), CoordinatorError> {
     // Preserve subscription order and external-before-builtin delivery. An
     // unbounded send never waits, so publishing under the registry lock is
     // safe; the built-in deliveries run after it is released.
@@ -287,15 +419,16 @@ fn dispatch(shared: &Shared, events: &[PlaybackEvent], actions: &[PlaybackAction
     }
     for sink in &builtin_actions {
         for action in actions {
-            sink(action);
+            sink(action).map_err(CoordinatorError::Action)?;
         }
     }
+    Ok(())
 }
 
 fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEvent>) {
     let mut emitted = match input {
         Input::FileLoaded => sm.on_file_loaded(),
-        Input::LoadStarting(id) => sm.on_load_starting(id),
+        Input::LoadStarting { item_id, tracks } => sm.on_load_starting(item_id, tracks),
         Input::PauseChanged(paused) => sm.on_pause_changed(paused),
         Input::EndFile {
             reason,
@@ -324,6 +457,10 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
             events.push(ev);
             events
         }
+        Input::WebTransport(transport) => {
+            sm.on_web_transport(transport);
+            Vec::new()
+        }
         Input::Artwork(uri) => {
             let mut ev = PlaybackEvent::new(PlaybackEventKind::ArtworkChanged);
             ev.artwork_uri = uri;
@@ -350,7 +487,18 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PlaybackActionKind, PlaybackPhase, PlayerPresence};
+    use crate::types::{PlaybackPhase, PlayerPresence};
+    use jfn_mpv::api::AudioSelection;
+
+    fn action() -> PlaybackAction {
+        PlaybackAction::ApplyTrackSelectionAndPlay(TrackSelection {
+            video: 1,
+            audio: AudioSelection::Track(1),
+            subtitle: 0,
+            external_audio_url: None,
+            external_sub_url: None,
+        })
+    }
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
@@ -386,6 +534,7 @@ mod tests {
                 let recorded = Arc::clone(&recorded);
                 coord.add_builtin_action_sink(move |_| {
                     recorded.lock().push("late action");
+                    Ok(())
                 });
             }
             // Deliveries can also read the published state and enqueue work.
@@ -393,12 +542,13 @@ mod tests {
             coord.enqueue(Input::Position(7));
         });
         let recorded = Arc::clone(&calls);
-        coord.add_builtin_action_sink(move |_| recorded.lock().push("builtin action"));
+        coord.add_builtin_action_sink(move |_| {
+            recorded.lock().push("builtin action");
+            Ok(())
+        });
 
         let events = [PlaybackEvent::new(PlaybackEventKind::Seeked)];
-        let actions = [PlaybackAction {
-            kind: PlaybackActionKind::ApplyPendingTrackSelectionAndPlay,
-        }];
+        let actions = [action()];
         dispatch(&coord.shared, &events, &actions);
         assert_eq!(
             *calls.lock(),
@@ -416,6 +566,21 @@ mod tests {
                 "late action"
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_action_ends_the_file_with_its_error() {
+        let rt = runtime();
+        let mut coord = PlaybackCoordinator::new();
+        let refused = jfn_mpv::Error::new(jfn_mpv::sys::mpv_error::MPV_ERROR_COMMAND);
+        coord.add_builtin_action_sink(move |_| Err(refused));
+        dispatch(&coord.shared, &[], &[action()]);
+        let mut events = coord.subscribe_events();
+        coord.start(rt.handle());
+        assert!(rt.block_on(coord.stop()).is_ok());
+        let ended = events.try_recv().expect("the failed action ends the file");
+        assert_eq!(ended.kind, PlaybackEventKind::Error);
+        assert_eq!(ended.error_message, refused.to_string());
     }
 
     #[test]

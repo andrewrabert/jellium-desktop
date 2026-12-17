@@ -2,7 +2,8 @@ use std::os::raw::c_int;
 use std::sync::Arc;
 
 use super::{Inner, tasks};
-use crate::platform_ops;
+use jfn_platform_abi::PlatformError;
+use url::Url;
 
 /// CEF's `ERR_ABORTED`, taken from the generated bindings rather than its
 /// value.
@@ -31,29 +32,30 @@ impl Inner {
 
     /// Marks which navigation's document is now producing pixels; a frame of
     /// that document still has to be presented before anything retires.
-    pub(crate) fn on_load_end(&self, is_main: bool, code: c_int, url: &str) {
+    /// `url` is absent for a frame that holds no document.
+    pub(crate) fn on_load_end(&self, is_main: bool, code: c_int, url: Option<&Url>) {
         let formatted = format!(
             "CefLayer::OnLoadEnd name={} main={} code={} url={}",
             self.name_str(),
             i32::from(is_main),
             code,
-            url,
+            url.map_or("", Url::as_str),
         );
         jfn_logging::log(
             jfn_logging::Category::Cef,
             jfn_logging::Level::Info,
             &formatted,
         );
-        if is_main {
+        if is_main && let Some(url) = url {
             self.note_main_frame_loaded(url);
         }
     }
 
-    pub(crate) fn on_load_error(&self, is_main: bool, code: c_int, text: &str, url: &str) {
+    pub(crate) fn on_load_error(&self, is_main: bool, code: c_int, text: &str, url: Option<&Url>) {
         let formatted = format!(
             "OnLoadError name={} url={} error={} {}",
             self.name_str(),
-            url,
+            url.map_or("", Url::as_str),
             code,
             text,
         );
@@ -66,32 +68,32 @@ impl Inner {
         // not a failure.
         if is_main
             && code != ERR_ABORTED
-            && let Some(navigation) = self.load_navigation(url)
+            && let Some(navigation) = url.and_then(|url| self.load_navigation(url))
         {
             self.report_web_event(crate::WebEvent::NavigationFailed(navigation));
         }
     }
 
     pub(crate) fn try_paste(self: &Arc<Self>) -> bool {
-        let Some(p) = platform_ops::ops() else {
-            return false;
-        };
+        let p = self.surface().platform();
         if !p.web_paste_reads_clipboard() {
             return false;
         }
         let inner = Arc::clone(self);
-        p.clipboard_read_text_async(Box::new(move |text| {
+        let requested = p.clipboard_read_text_async(Box::new(move |text| {
             let Some(text) = text.filter(|t| !t.is_empty()) else {
                 return;
             };
             if let Err(e) = tasks::post_paste_js(Arc::clone(&inner), text.to_owned()) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("paste: {e}"),
-                );
+                inner
+                    .surface()
+                    .platform()
+                    .failed(PlatformError::new("paste", e));
             }
         }));
+        if let Err(error) = requested {
+            p.failed(error);
+        }
         true
     }
 }

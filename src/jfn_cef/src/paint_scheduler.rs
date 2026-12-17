@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use cef::{CefString, Frame, ImplFrame};
+use jfn_platform_abi::PlatformError;
 
 use crate::client::{Inner, now_ns};
 use crate::frame_rate::FrameRate;
@@ -343,10 +344,11 @@ fn active_invalidate_tick(
     }
     if inner.browser_alive() {
         inner.invalidate_view();
-        let external_bf = jfn_platform_abi::try_lease().is_some_and(|p| {
-            p.cef_host()
-                .is_some_and(jfn_platform_abi::CefHost::external_begin_frame)
-        });
+        let external_bf = inner
+            .surface()
+            .platform()
+            .cef_host()
+            .is_some_and(jfn_platform_abi::CefHost::external_begin_frame);
         if external_bf {
             inner.send_external_begin_frame();
         }
@@ -354,7 +356,7 @@ fn active_invalidate_tick(
     // The loop ticks at the display's own refresh; a display that reports none
     // spaces nothing, so the loop stops rather than run at a rate this process
     // invented.
-    let Some(period) = jfn_gpu_paint::refresh_interval() else {
+    let Some(period) = inner.display().interval() else {
         stop_invalidate(state, inner);
         return Ok(());
     };
@@ -395,7 +397,7 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
         // many times per second; resetting on every bump would keep
         // wiping the counter before any paint clears the skip threshold.
         let now_ns_val = now_ns();
-        let period_ns = jfn_gpu_paint::refresh_interval().map_or(i64::MAX, |period| {
+        let period_ns = inner.display().interval().map_or(i64::MAX, |period| {
             i64::try_from(period.as_nanos()).unwrap_or(i64::MAX)
         });
         if now_ns_val - state.last_skip_reset_ns.load(Ordering::Acquire) >= period_ns {
@@ -453,11 +455,10 @@ impl cef::ImplTask for KickTask {
             .session
             .dispatch(|| self.scheduler.kick_task(&self.inner))
         {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("invalidate loop kick: {e}"),
-            );
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("invalidate loop kick", e));
         }
     }
 
@@ -492,11 +493,10 @@ impl cef::ImplTask for TickTask {
             .session
             .dispatch(|| self.scheduler.tick_task(&self.inner))
         {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("invalidate loop tick: {e}"),
-            );
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("invalidate loop tick", e));
         }
     }
 

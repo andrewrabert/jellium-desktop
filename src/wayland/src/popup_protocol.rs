@@ -2,12 +2,14 @@
 use crate::input::State;
 use crate::protocol::InputTarget;
 use crate::window_state::Superseded;
+use crate::wl_state::{DrawError, draw_from_pixels};
 use jfn_platform_abi::{Generation, LogicalSize, MenuPaint, MenuPlacement, WindowPoint};
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::error::GlobalError;
 use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
 use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell};
 use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::slot::{ActivateSlotError, Buffer as SlotBuffer};
 use std::sync::Arc;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::{
@@ -25,16 +27,12 @@ pub struct PopupParent {
 pub struct Popups {
     xdg_shell: XdgShell,
     viewporter: WpViewporter,
-    pool: Option<SlotPool>,
+    pool: SlotPool,
     current: PopupMapping,
     latest_generation: u64,
 }
 impl Popups {
-    pub(crate) const fn new(
-        xdg_shell: XdgShell,
-        viewporter: WpViewporter,
-        pool: Option<SlotPool>,
-    ) -> Self {
+    pub(crate) const fn new(xdg_shell: XdgShell, viewporter: WpViewporter, pool: SlotPool) -> Self {
         Self {
             xdg_shell,
             viewporter,
@@ -69,7 +67,7 @@ struct LivePopup {
 impl LivePopup {
     /// Crop, attach, damage and commit the menu buffer; the first one maps the
     /// popup.
-    fn attach(&self, buffer: &crate::wl_state::AttachedBuffer, paint: &MenuPaint) {
+    fn attach(&self, buffer: &SlotBuffer, paint: &MenuPaint) -> Result<(), ActivateSlotError> {
         let surface = self.popup.wl_surface();
         self.viewport.set_source(
             0.0,
@@ -79,9 +77,10 @@ impl LivePopup {
         );
         self.viewport
             .set_destination(paint.view.logical().w, paint.view.logical().h);
-        buffer.attach_to(surface);
+        buffer.attach_to(surface)?;
         surface.damage_buffer(0, 0, paint.buffer.w, paint.buffer.h);
         surface.commit();
+        Ok(())
     }
 }
 
@@ -93,6 +92,14 @@ impl Drop for LivePopup {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum PopupPaintError {
+    #[error(transparent)]
+    Draw(#[from] DrawError),
+    #[error("menu buffer attach: {0}")]
+    Attach(#[from] ActivateSlotError),
+}
+
 #[derive(Default)]
 enum PopupMapping {
     #[default]
@@ -102,7 +109,7 @@ enum PopupMapping {
     },
     Mapped {
         live: LivePopup,
-        buffer: crate::wl_state::AttachedBuffer,
+        buffer: SlotBuffer,
     },
 }
 
@@ -118,26 +125,19 @@ impl PopupMapping {
         }
     }
 
-    fn paint(&mut self, buffer: crate::wl_state::AttachedBuffer, paint: &MenuPaint) {
+    fn paint(&mut self, buffer: SlotBuffer, paint: &MenuPaint) -> Result<(), ActivateSlotError> {
         let (live, retired) = match std::mem::take(self) {
-            Self::None => return,
+            Self::None => return Ok(()),
             Self::Created { live } => (live, None),
             Self::Mapped { live, buffer } => (live, Some(buffer)),
         };
-        live.attach(&buffer, paint);
+        let attached = live.attach(&buffer, paint);
         // Retired only once the replacement is committed, so the surface is
         // never left naming a destroyed buffer.
         drop(retired);
         *self = Self::Mapped { live, buffer };
+        attached
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-enum PopupPaintError {
-    #[error("no shm pool")]
-    NoPool,
-    #[error("no buffer drawn from the menu's pixels")]
-    Draw,
 }
 
 /// The positioner for a surface of `size` logical px whose top-left sits at
@@ -189,7 +189,7 @@ impl State {
         match created {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                tracing::error!(target: "Main", "menu popup: {e}");
+                self.failed(e);
                 input.dismissed();
             }
             Err(Superseded) => input.dismissed(),
@@ -248,18 +248,14 @@ impl State {
         if self.popups.current.generation() != Some(generation) {
             return;
         }
-        let first = matches!(self.popups.current, PopupMapping::Created { .. });
         let rt = self.rt;
         let attached = rt
             .window()
             .with_basis(paint.basis, || self.attach_popup(paint));
         match attached {
             Ok(Ok(())) => {}
-            Ok(Err(e)) if !first => {
-                tracing::debug!(target: "Main", "popup frame: {e}; the frame on screen stands");
-            }
             Ok(Err(e)) => {
-                tracing::error!(target: "Main", "popup first frame: {e}; dismissed");
+                self.failed(e);
                 self.dismiss_popup(generation);
             }
             Err(Superseded) => self.dismiss_popup(generation),
@@ -267,13 +263,9 @@ impl State {
     }
 
     fn attach_popup(&mut self, paint: &MenuPaint) -> Result<(), PopupPaintError> {
-        let pool = self.popups.pool.as_mut().ok_or(PopupPaintError::NoPool)?;
         let (w, h) = (paint.buffer.w, paint.buffer.h);
-        let buffer = crate::wl_state::draw_from_pixels(pool, &paint.pixels, w, h)
-            .ok_or(PopupPaintError::Draw)?;
-        self.popups
-            .current
-            .paint(crate::wl_state::AttachedBuffer::Shm(buffer), paint);
+        let buffer = draw_from_pixels(&mut self.popups.pool, &paint.pixels, w, h)?;
+        self.popups.current.paint(buffer, paint)?;
         Ok(())
     }
 

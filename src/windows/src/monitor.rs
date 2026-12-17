@@ -24,10 +24,10 @@ impl Monitor {
         self.handle
     }
 
-    pub(crate) fn name(&self) -> Option<ScreenName> {
+    pub(crate) fn name(&self) -> Result<Option<ScreenName>, std::string::FromUtf16Error> {
         let device = &self.info.szDevice;
         let end = device.iter().position(|&c| c == 0).unwrap_or(device.len());
-        ScreenName::new(String::from_utf16_lossy(&device[..end]))
+        Ok(ScreenName::new(String::from_utf16(&device[..end])?))
     }
 
     pub(crate) fn work_area(&self) -> RECT {
@@ -49,7 +49,8 @@ impl Monitor {
                 let mut found = None;
                 for handle in &handles {
                     let monitor = Monitor::of(*handle).map_err(|_| ClampError::MonitorInfo)?;
-                    if monitor.name().as_ref() == Some(name) {
+                    let connected = monitor.name().map_err(|_| ClampError::MonitorInfo)?;
+                    if connected.as_ref() == Some(name) {
                         found = Some(*handle);
                         break;
                     }
@@ -75,7 +76,8 @@ impl Monitor {
     pub(crate) fn find(name: &ScreenName) -> Result<Option<TargetScreen>, ClampError> {
         for (index, handle) in enumerate()?.into_iter().enumerate() {
             let monitor = Monitor::of(handle).map_err(|_| ClampError::MonitorInfo)?;
-            if monitor.name().as_ref() == Some(name) {
+            let connected = monitor.name().map_err(|_| ClampError::MonitorInfo)?;
+            if connected.as_ref() == Some(name) {
                 return Ok(Some(TargetScreen {
                     mpv: MpvScreen::Index(index),
                     bounds: monitor.work_bounds(),

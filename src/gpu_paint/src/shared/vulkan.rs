@@ -14,15 +14,13 @@ use crate::{DmabufFormat, SharedTexture};
 /// A DRM render node, as `(major, minor)`.
 pub type RenderNode = (i64, i64);
 
-pub fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
-    unsafe { adapter.as_hal::<vulkan::Api>() }
-        .and_then(|hal| {
-            drm_render_node(
-                hal.shared_instance().raw_instance(),
-                hal.raw_physical_device(),
-            )
-        })
-        .is_some_and(|node| node == want)
+pub fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> Result<bool, SurfaceLost> {
+    let hal = unsafe { adapter.as_hal::<vulkan::Api>() }.ok_or(Kind::NoAdapter)?;
+    let node = drm_render_node(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    )?;
+    Ok(node == Some(want))
 }
 
 /// Open the device with the dmabuf extensions wgpu-hal does not enable itself,
@@ -31,35 +29,27 @@ pub fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
 pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let limits = adapter.limits();
 
-    let (want_import, extra_exts) = unsafe {
-        adapter.as_hal::<vulkan::Api>().map_or_else(
-            || (false, Vec::new()),
-            |hal| {
-                let ash_instance = hal.shared_instance().raw_instance();
-                let phys = hal.raw_physical_device();
-                (
-                    import_supported(ash_instance, phys),
-                    extra_device_extensions(ash_instance, phys),
-                )
-            },
-        )
-    };
-
-    let open_device = unsafe {
+    let (want_import, open_device) = unsafe {
         let hal = adapter.as_hal::<vulkan::Api>().ok_or(Kind::NoAdapter)?;
-        hal.open_with_callback(
-            wgpu::Features::empty(),
-            &limits,
-            &wgpu::MemoryHints::Performance,
-            Some(Box::new(move |args: vulkan::CreateDeviceCallbackArgs| {
-                for ext in &extra_exts {
-                    if !args.extensions.contains(ext) {
-                        args.extensions.push(*ext);
+        let ash_instance = hal.shared_instance().raw_instance();
+        let phys = hal.raw_physical_device();
+        let want_import = import_supported(ash_instance, phys)?;
+        let extra_exts = extra_device_extensions(ash_instance, phys)?;
+        let open_device = hal
+            .open_with_callback(
+                wgpu::Features::empty(),
+                &limits,
+                &wgpu::MemoryHints::Performance,
+                Some(Box::new(move |args: vulkan::CreateDeviceCallbackArgs| {
+                    for ext in &extra_exts {
+                        if !args.extensions.contains(ext) {
+                            args.extensions.push(*ext);
+                        }
                     }
-                }
-            })),
-        )
-        .map_err(|_| Kind::NoAdapter)?
+                })),
+            )
+            .map_err(Kind::DeviceOpen)?;
+        (want_import, open_device)
     };
 
     let (device, queue) = unsafe {
@@ -137,8 +127,13 @@ const fn ext_name(props: &vk::ExtensionProperties) -> &CStr {
 fn device_extensions(
     instance: &ash::Instance,
     phys: vk::PhysicalDevice,
-) -> Vec<vk::ExtensionProperties> {
-    unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap_or_default()
+) -> Result<Vec<vk::ExtensionProperties>, Kind> {
+    unsafe { instance.enumerate_device_extension_properties(phys) }.map_err(|source| {
+        Kind::DeviceQuery {
+            query: "vkEnumerateDeviceExtensionProperties",
+            source,
+        }
+    })
 }
 
 /// Filtered to extensions the device advertises: pushing an unsupported
@@ -146,26 +141,29 @@ fn device_extensions(
 fn extra_device_extensions(
     instance: &ash::Instance,
     phys: vk::PhysicalDevice,
-) -> Vec<&'static CStr> {
-    let available = device_extensions(instance, phys);
-    EXTRA_EXTENSIONS
+) -> Result<Vec<&'static CStr>, Kind> {
+    let available = device_extensions(instance, phys)?;
+    Ok(EXTRA_EXTENSIONS
         .into_iter()
         .filter(|want| available.iter().any(|p| ext_name(p) == *want))
-        .collect()
+        .collect())
 }
 
-fn drm_render_node(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Option<(i64, i64)> {
-    let available = device_extensions(instance, phys);
+fn drm_render_node(
+    instance: &ash::Instance,
+    phys: vk::PhysicalDevice,
+) -> Result<Option<RenderNode>, Kind> {
+    let available = device_extensions(instance, phys)?;
     if !available
         .iter()
         .any(|p| ext_name(p) == ext::physical_device_drm::NAME)
     {
-        return None;
+        return Ok(None);
     }
     let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
     unsafe { instance.get_physical_device_properties2(phys, &mut props2) };
-    (drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor))
+    Ok((drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor)))
 }
 
 fn required_extensions_enabled(device: &wgpu::Device) -> bool {
@@ -191,13 +189,13 @@ const fn vk_format(format: DmabufFormat) -> vk::Format {
     }
 }
 
-fn import_supported(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
-    let available = device_extensions(instance, phys);
+fn import_supported(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Result<bool, Kind> {
+    let available = device_extensions(instance, phys)?;
     if !REQUIRED_EXTENSIONS
         .iter()
         .all(|want| available.iter().any(|p| ext_name(p) == *want))
     {
-        return false;
+        return Ok(false);
     }
     unsafe { format_importable(instance, phys, vk::Format::B8G8R8A8_UNORM) }
 }
@@ -206,13 +204,13 @@ unsafe fn format_importable(
     instance: &ash::Instance,
     phys: vk::PhysicalDevice,
     format: vk::Format,
-) -> bool {
+) -> Result<bool, Kind> {
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut props2 = vk::FormatProperties2::default().push_next(&mut list);
     unsafe { instance.get_physical_device_format_properties2(phys, format, &mut props2) };
     let count = list.drm_format_modifier_count as usize;
     if count == 0 {
-        return false;
+        return Ok(false);
     }
     let mut mods = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
     let mut list =
@@ -220,12 +218,12 @@ unsafe fn format_importable(
     let mut props2 = vk::FormatProperties2::default().push_next(&mut list);
     unsafe { instance.get_physical_device_format_properties2(phys, format, &mut props2) };
 
-    mods.iter().any(|m| {
+    for m in &mods {
         if !m
             .drm_format_modifier_tiling_features
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
         {
-            return false;
+            continue;
         }
         let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -241,14 +239,27 @@ unsafe fn format_importable(
             .push_next(&mut modifier);
         let mut external_props = vk::ExternalImageFormatProperties::default();
         let mut out = vk::ImageFormatProperties2::default().push_next(&mut external_props);
-        let ok =
-            unsafe { instance.get_physical_device_image_format_properties2(phys, &info, &mut out) }
-                .is_ok();
-        ok && external_props
+        match unsafe {
+            instance.get_physical_device_image_format_properties2(phys, &info, &mut out)
+        } {
+            Ok(()) => {}
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => continue,
+            Err(source) => {
+                return Err(Kind::DeviceQuery {
+                    query: "vkGetPhysicalDeviceImageFormatProperties2",
+                    source,
+                });
+            }
+        }
+        if external_props
             .external_memory_properties
             .external_memory_features
             .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Import one dmabuf frame as a sampled `wgpu::Texture`. The returned
@@ -263,8 +274,8 @@ unsafe fn import(
     frame: &SharedTexture,
 ) -> Result<(wgpu::Texture, u64), ImportFailed> {
     let coded = (
-        u32::try_from(frame.coded().w).unwrap_or(0),
-        u32::try_from(frame.coded().h).unwrap_or(0),
+        u32::try_from(frame.coded().w).map_err(|_| ImportFailed("coded width"))?,
+        u32::try_from(frame.coded().h).map_err(|_| ImportFailed("coded height"))?,
     );
     if frame.planes().is_empty() {
         return Err(ImportFailed("no planes"));
@@ -305,12 +316,15 @@ unsafe fn import(
 /// samples an image it does not own and faults (device lost). Must use the
 /// raw HAL encoding API only: wgpu forbids mixing raw and normal wgpu
 /// commands in the same `CommandEncoder`.
-pub fn acquire_barrier(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, image: u64) {
+pub fn acquire_barrier(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    image: u64,
+) -> Result<(), ImportFailed> {
     let cmd = unsafe { encoder.as_hal_mut::<vulkan::Api, _, _>(|e| e.map(|e| e.raw_handle())) };
-    let Some(cmd) = cmd else { return };
-    let Some(hal_device) = (unsafe { device.as_hal::<vulkan::Api>() }) else {
-        return;
-    };
+    let cmd = cmd.ok_or(ImportFailed("not a Vulkan command encoder"))?;
+    let hal_device =
+        unsafe { device.as_hal::<vulkan::Api>() }.ok_or(ImportFailed("not a Vulkan device"))?;
     let ash_device = hal_device.raw_device();
     let barrier = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::empty())
@@ -338,6 +352,7 @@ pub fn acquire_barrier(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder
             &[barrier],
         );
     }
+    Ok(())
 }
 
 unsafe fn import_hal_texture(
@@ -345,8 +360,8 @@ unsafe fn import_hal_texture(
     frame: &SharedTexture,
 ) -> Result<(vulkan::Texture, vk::Image), ImportFailed> {
     let coded = (
-        u32::try_from(frame.coded().w).unwrap_or(0),
-        u32::try_from(frame.coded().h).unwrap_or(0),
+        u32::try_from(frame.coded().w).map_err(|_| ImportFailed("coded width"))?,
+        u32::try_from(frame.coded().h).map_err(|_| ImportFailed("coded height"))?,
     );
     let plane = &frame.planes()[0];
     let ash_device = hal_device.raw_device();

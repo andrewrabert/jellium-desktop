@@ -6,7 +6,19 @@ use cef::{
 use std::sync::Arc;
 
 use super::Inner;
-use crate::frame_rate::FrameRate;
+use crate::cef_bool::{CefBool, Refused};
+use jfn_platform_abi::PlatformError;
+
+/// The ARGB color whose zero alpha turns on CEF's transparent painting.
+const TRANSPARENT: sys::cef_color_t = 0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BrowserRefused {
+    #[error("CEF refused to create the browser")]
+    Native,
+    #[error(transparent)]
+    ExtraInfo(#[from] crate::injection::ExtraInfoError),
+}
 
 impl Inner {
     pub(super) fn browser_clone(&self) -> Option<Browser> {
@@ -19,7 +31,7 @@ impl Inner {
 
     pub(crate) fn close_browser_force(&self) {
         if let Some(host) = self.host() {
-            host.close_browser(1);
+            host.close_browser(CefBool::True.into());
         }
     }
 
@@ -62,7 +74,7 @@ impl Inner {
 
     pub(crate) fn cef_was_hidden(&self, hidden: bool) {
         if let Some(h) = self.host() {
-            h.was_hidden(i32::from(hidden));
+            h.was_hidden(CefBool::from(hidden).into());
         }
     }
 
@@ -80,6 +92,10 @@ impl Inner {
             return;
         };
         let Some(mut msg) = process_message_create(Some(&CefString::from(name))) else {
+            self.surface().platform().failed(PlatformError::new(
+                "renderer message",
+                format!("CEF could not create {name}"),
+            ));
             return;
         };
         f.send_process_message(
@@ -88,44 +104,55 @@ impl Inner {
         );
     }
 
-    pub(super) fn cef_create_browser(self: &Arc<Self>, url: &str) -> bool {
+    pub(super) fn cef_create_browser(self: &Arc<Self>, url: &str) -> Result<(), BrowserRefused> {
         let shared = self.paint_mode.shared_textures();
         let parent: sys::cef_window_handle_t = unsafe { std::mem::zeroed() };
         let mut wi = WindowInfo::default().set_as_windowless(parent);
-        wi.shared_texture_enabled = i32::from(shared);
-        let external_bf = jfn_platform_abi::try_lease().is_some_and(|p| {
-            p.cef_host()
-                .is_some_and(jfn_platform_abi::CefHost::external_begin_frame)
-        });
-        wi.external_begin_frame_enabled = i32::from(external_bf);
+        wi.shared_texture_enabled = CefBool::from(shared).into();
+        let external_bf = self
+            .surface()
+            .platform()
+            .cef_host()
+            .is_some_and(jfn_platform_abi::CefHost::external_begin_frame);
+        wi.external_begin_frame_enabled = CefBool::from(external_bf).into();
 
-        // Zero is CEF's own default.
-        let frame_rate = *self.frame_rate.lock();
-        let fr = frame_rate.map_or(0, FrameRate::get);
-        let bs = BrowserSettings {
-            background_color: 0,
-            windowless_frame_rate: fr,
+        let mut bs = BrowserSettings {
+            background_color: TRANSPARENT,
             ..BrowserSettings::default()
         };
+        let frame_rate = *self.frame_rate.lock();
+        if let Some(frame_rate) = frame_rate {
+            bs.windowless_frame_rate = frame_rate.get();
+        }
         jfn_logging::log(
             jfn_logging::Category::Cef,
             jfn_logging::Level::Debug,
-            &format!("create browser windowless_frame_rate={fr} shared_textures={shared}"),
+            &format!(
+                "create browser windowless_frame_rate={} shared_textures={shared}",
+                bs.windowless_frame_rate
+            ),
         );
 
-        let extra = crate::injection::build_web(shared);
+        let mut extra = crate::injection::build_web(
+            self.surface().platform().platform(),
+            &self.device_profile_json,
+            shared,
+        )
+        .into_dictionary()?;
 
         let mut client = crate::client_impl::make_client(Arc::clone(self));
         let url_cef = CefString::from(url);
-        let mut extra_opt = extra.into_dictionary();
-        browser_host_create_browser(
+        let created = browser_host_create_browser(
             Some(&wi),
             Some(&mut client),
             Some(&url_cef),
             Some(&bs),
-            extra_opt.as_mut(),
+            Some(&mut extra),
             None,
-        ) != 0
+        );
+        CefBool::from(created)
+            .accepted()
+            .map_err(|Refused| BrowserRefused::Native)
     }
 
     pub(super) fn exec_js_focused(&self, js: &str) {

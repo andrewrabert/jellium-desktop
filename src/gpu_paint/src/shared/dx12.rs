@@ -8,16 +8,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::SharedTexture;
-use crate::error::SurfaceLost;
+use crate::error::{Kind, SurfaceLost};
 use crate::shared::{ImportFailed, Imported, Opened};
 
 /// The LUID of the adapter this device opened on, packed high:low into one
 /// integer. A producer pinned to the same adapter never has to name it in a
 /// frame.
-pub(crate) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<i64> {
-    unsafe { adapter.as_hal::<dx12::Api>() }
-        .and_then(|hal| unsafe { hal.raw_adapter().GetDesc1() }.ok())
-        .map(|desc| pack_luid(desc.AdapterLuid))
+pub fn adapter_luid(adapter: &wgpu::Adapter) -> Result<i64, SurfaceLost> {
+    let hal = unsafe { adapter.as_hal::<dx12::Api>() }.ok_or(Kind::NoAdapter)?;
+    let desc = unsafe { hal.raw_adapter().GetDesc1() }.map_err(Kind::AdapterDescription)?;
+    Ok(pack_luid(desc.AdapterLuid))
 }
 
 const fn pack_luid(luid: LUID) -> i64 {
@@ -141,4 +141,10 @@ fn wgpu_format(format: DXGI_FORMAT) -> Option<wgpu::TextureFormat> {
 
 /// No queue-family transfer on D3D12: the resource crosses devices in the
 /// COMMON state and wgpu's own barriers take it from there.
-pub fn acquire_barrier(_device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder, _image: u64) {}
+pub fn acquire_barrier(
+    _device: &wgpu::Device,
+    _encoder: &mut wgpu::CommandEncoder,
+    _image: u64,
+) -> Result<(), ImportFailed> {
+    Ok(())
+}

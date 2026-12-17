@@ -15,7 +15,6 @@ jfn-compositor-core = { path = "../compositor_core" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-logging = { path = "../logging" }
-jfn-mpv = { path = "../mpv" }
 jfn-playback = { path = "../playback" }
 block2 = "0.6"
 cef.workspace = true
@@ -39,6 +38,7 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

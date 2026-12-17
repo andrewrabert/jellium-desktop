@@ -1,9 +1,7 @@
-#[derive(Default)]
 pub struct SignalGuard;
 
 impl SignalGuard {
-    #[must_use]
-    pub fn new() -> Self {
-        Self
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self)
     }
 }

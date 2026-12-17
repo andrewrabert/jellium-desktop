@@ -1,5 +1,5 @@
-//! Ported verbatim from the former `web/overlay.lang.js`, whose table was
-//! generated from jellyfin-web/src/strings/.
+//! The connect screen and edit menu texts per language, with jellyfin-web's
+//! own translations.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Strings {
@@ -52,7 +52,7 @@ pub struct Entry {
     pub button_got_it: Option<&'static str>,
 }
 
-pub const FALLBACK_LANGUAGE: &str = "en-us";
+const FALLBACK_LANGUAGE: &str = "en-us";
 
 pub const LANGUAGES: &[Entry] = &[
     Entry {
@@ -1149,28 +1149,27 @@ fn edit_entry_for(locale: &str) -> &'static EditEntry {
         .unwrap_or(&EDIT_LANGUAGES[0])
 }
 
-/// The overlay's strings, resolved once from the system locale.
-pub fn strings() -> &'static Strings {
-    static STRINGS: std::sync::OnceLock<Strings> = std::sync::OnceLock::new();
-    STRINGS.get_or_init(|| strings_for(&system_locale()))
-}
-
 /// `LC_ALL`, `LC_MESSAGES`, `LANG`, lowercased, `_` folded to `-`, encoding and
 /// modifier suffixes stripped; [`FALLBACK_LANGUAGE`] when none is set.
-#[must_use]
-pub fn system_locale() -> String {
+///
+/// # Errors
+///
+/// Returns the [`std::env::VarError`] of a variable that is not Unicode.
+pub fn system_locale() -> Result<String, std::env::VarError> {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        let Ok(raw) = std::env::var(key) else {
-            continue;
+        let raw = match std::env::var(key) {
+            Ok(raw) => raw,
+            Err(std::env::VarError::NotPresent) => continue,
+            Err(error) => return Err(error),
         };
         let trimmed = raw.split('.').next().unwrap_or(&raw);
         let trimmed = trimmed.split('@').next().unwrap_or(trimmed);
         if trimmed.is_empty() || trimmed == "C" || trimmed == "POSIX" {
             continue;
         }
-        return trimmed.to_lowercase().replace('_', "-");
+        return Ok(trimmed.to_lowercase().replace('_', "-"));
     }
-    FALLBACK_LANGUAGE.to_owned()
+    Ok(FALLBACK_LANGUAGE.to_owned())
 }
 
 #[cfg(test)]

@@ -7,20 +7,22 @@
 //! All UI updates run on the consumer thread; `MPNowPlayingInfoCenter`
 //! mutations are performed there.
 
-use std::ffi::{c_int, c_void};
-use std::sync::OnceLock;
+use std::ffi::{CStr, c_int, c_void};
 use std::time::Instant;
 
 use libloading::Library;
 use libloading::os::unix::Library as ProgramImage;
 
+use jfn_platform_abi::PlatformError;
 use jfn_playback::sink_core::{
-    self, MediaCommand, Phase, PositionThrottle, QueuedSink, map_kind_to_phase,
+    self, MediaCommand, Phase, PositionThrottle, QueuedSink, RunningSink, map_kind_to_phase,
 };
-use jfn_playback::{MediaMetadata, MediaType as PbMediaType, PlaybackEvent, PlaybackEventKind};
+use jfn_playback::{
+    CoordinatorHandle, MediaMetadata, MediaType as PbMediaType, PlaybackEvent, PlaybackEventKind,
+};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{ClassType, define_class, msg_send};
+use objc2::{ClassType, DefinedClass, define_class, msg_send};
 use objc2_app_kit::NSImage;
 use objc2_foundation::{
     NSCopying, NSData, NSDataBase64DecodingOptions, NSDictionary, NSMutableDictionary, NSNumber,
@@ -32,46 +34,72 @@ use objc2_media_player::{
     MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
 };
 use std::ptr::NonNull;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 fn ns_key(s: &NSString) -> &ProtocolObject<dyn NSCopying> {
     ProtocolObject::from_ref(s)
 }
 
 // =====================================================================
-// Public start/stop entry points.
+// Public start entry point.
 // =====================================================================
 
-pub fn jfn_macos_sink_start() {
-    sink_core::run_sink("macos-sink", MacosSink::default);
-}
-
-pub fn jfn_macos_sink_stop() -> std::thread::Result<()> {
-    sink_core::stop()
+pub(crate) fn start(playback: CoordinatorHandle) -> Result<RunningSink, PlatformError> {
+    let events = playback.subscribe_events();
+    let shutdown = playback.shutdown().clone();
+    sink_core::run_sink("macos-sink", events, shutdown, move || {
+        MacosSink::open(playback)
+    })
 }
 
 // =====================================================================
 // Sink state — lives on the consumer thread for the sink's lifetime.
 // =====================================================================
 
-#[derive(Default)]
 struct MacosSink {
+    remote: Remote,
     metadata: MediaMetadata,
     position_us: i64,
     rate: f64,
     throttle: PositionThrottle,
 }
 
+impl MacosSink {
+    fn open(playback: CoordinatorHandle) -> Result<Self, PlatformError> {
+        let media_remote =
+            MediaRemote::load().map_err(|e| PlatformError::new("MediaRemote.framework", e))?;
+        let (refuse, refused) = unbounded_channel();
+        let delegate = init_remote_command_center(MediaKeysIvars { playback, refuse });
+        media_remote.set_can_be_now_playing(true);
+        Ok(Self {
+            remote: Remote {
+                media_remote,
+                delegate,
+                refused,
+            },
+            metadata: MediaMetadata::default(),
+            position_us: 0,
+            rate: 0.0,
+            throttle: PositionThrottle::default(),
+        })
+    }
+}
+
+struct Remote {
+    media_remote: MediaRemote,
+    delegate: Retained<MediaKeysDelegate>,
+    refused: UnboundedReceiver<PlatformError>,
+}
+
 impl QueuedSink for MacosSink {
-    fn init(&mut self) {
-        init_remote_command_center();
+    fn deliver(&mut self, ev: &PlaybackEvent) -> Result<(), PlatformError> {
+        deliver(self, ev)
     }
 
-    fn deliver(&mut self, ev: &PlaybackEvent) {
-        deliver(self, ev);
-    }
-
-    fn teardown(&mut self) {
-        teardown_remote_command_center();
+    fn teardown(self) -> Result<(), PlatformError> {
+        let mut remote = self.remote;
+        teardown_remote_command_center(&remote.delegate);
+        remote.refused.try_recv().map_or(Ok(()), Err)
     }
 }
 
@@ -79,9 +107,26 @@ impl QueuedSink for MacosSink {
 // MPRemoteCommandCenter delegate (Obj-C class defined via objc2 macro).
 // =====================================================================
 
+struct MediaKeysIvars {
+    playback: CoordinatorHandle,
+    refuse: UnboundedSender<PlatformError>,
+}
+
+impl MediaKeysIvars {
+    fn fail(&self, error: PlatformError) -> MPRemoteCommandHandlerStatus {
+        if let Err(unreceived) = self.refuse.send(error) {
+            tracing::error!(target: "Media", "{}", unreceived.0);
+            std::process::exit(1);
+        }
+        self.playback.shutdown().request();
+        MPRemoteCommandHandlerStatus::CommandFailed
+    }
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "JfnMediaKeysDelegate"]
+    #[ivars = MediaKeysIvars]
     struct MediaKeysDelegate;
 
     impl MediaKeysDelegate {
@@ -114,10 +159,15 @@ define_class!(
             } else if eq(&prev) {
                 MediaCommand::Previous
             } else {
-                return MPRemoteCommandHandlerStatus::CommandFailed;
+                return self.ivars().fail(PlatformError::new(
+                    "media key",
+                    "the command was never registered",
+                ));
             };
-            sink_core::execute(cmd);
-            MPRemoteCommandHandlerStatus::Success
+            match sink_core::execute(cmd, &self.ivars().playback) {
+                Ok(()) => MPRemoteCommandHandlerStatus::Success,
+                Err(e) => self.ivars().fail(PlatformError::new("media key", e)),
+            }
         }
 
         #[unsafe(method(handleSeek:))]
@@ -132,28 +182,31 @@ define_class!(
                 let center = MPNowPlayingInfoCenter::defaultCenter();
                 if let Some(existing) = center.nowPlayingInfo() {
                     let info = NSMutableDictionary::dictionaryWithDictionary(&existing);
-                    let elapsed_key = mp_const("MPNowPlayingInfoPropertyElapsedPlaybackTime");
-                    let rate_key = mp_const("MPNowPlayingInfoPropertyPlaybackRate");
+                    let keys = mp_const(c"MPNowPlayingInfoPropertyElapsedPlaybackTime").and_then(
+                        |elapsed| {
+                            Ok((elapsed, mp_const(c"MPNowPlayingInfoPropertyPlaybackRate")?))
+                        },
+                    );
+                    let (elapsed_key, rate_key) = match keys {
+                        Ok(keys) => keys,
+                        Err(e) => return self.ivars().fail(e),
+                    };
                     info.setObject_forKey(&*NSNumber::new_f64(pos) as &AnyObject, ns_key(&elapsed_key));
                     info.setObject_forKey(&*NSNumber::new_f64(0.0) as &AnyObject, ns_key(&rate_key));
                     center.setNowPlayingInfo(Some(&info));
                 }
             }
-            sink_core::seek_to_ms((pos * 1000.0) as i64);
+            sink_core::seek_to_ms((pos * 1000.0) as i64, &self.ivars().playback);
             MPRemoteCommandHandlerStatus::Success
         }
     }
 );
 
-static DELEGATE: OnceLock<DelegateSlot> = OnceLock::new();
-
-struct DelegateSlot(Retained<MediaKeysDelegate>);
-unsafe impl Send for DelegateSlot {}
-unsafe impl Sync for DelegateSlot {}
-
-fn init_remote_command_center() {
+fn init_remote_command_center(ivars: MediaKeysIvars) -> Retained<MediaKeysDelegate> {
     unsafe {
-        let delegate: Retained<MediaKeysDelegate> = msg_send![MediaKeysDelegate::class(), new];
+        let delegate: Allocated<MediaKeysDelegate> = msg_send![MediaKeysDelegate::class(), alloc];
+        let delegate = delegate.set_ivars(ivars);
+        let delegate: Retained<MediaKeysDelegate> = msg_send![super(delegate), init];
         let center = MPRemoteCommandCenter::sharedCommandCenter();
         let sel_cmd = objc2::sel!(handleCommand:);
         let sel_seek = objc2::sel!(handleSeek:);
@@ -172,137 +225,85 @@ fn init_remote_command_center() {
         center
             .changePlaybackPositionCommand()
             .addTarget_action(&delegate, sel_seek);
-        let _ = DELEGATE.set(DelegateSlot(delegate));
+        delegate
     }
-    media_remote_set_can_be_now_playing(true);
 }
 
-fn teardown_remote_command_center() {
+fn teardown_remote_command_center(delegate: &MediaKeysDelegate) {
     unsafe {
-        let center = MPNowPlayingInfoCenter::defaultCenter();
-        center.setNowPlayingInfo(None);
-    }
-    if let Some(d) = DELEGATE.get() {
-        unsafe {
-            let center = MPRemoteCommandCenter::sharedCommandCenter();
-            center.playCommand().removeTarget(Some(&*d.0));
-            center.pauseCommand().removeTarget(Some(&*d.0));
-            center.togglePlayPauseCommand().removeTarget(Some(&*d.0));
-            center.stopCommand().removeTarget(Some(&*d.0));
-            center.nextTrackCommand().removeTarget(Some(&*d.0));
-            center.previousTrackCommand().removeTarget(Some(&*d.0));
-            center
-                .changePlaybackPositionCommand()
-                .removeTarget(Some(&*d.0));
-        }
+        MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(None);
+        let center = MPRemoteCommandCenter::sharedCommandCenter();
+        center.playCommand().removeTarget(Some(delegate));
+        center.pauseCommand().removeTarget(Some(delegate));
+        center.togglePlayPauseCommand().removeTarget(Some(delegate));
+        center.stopCommand().removeTarget(Some(delegate));
+        center.nextTrackCommand().removeTarget(Some(delegate));
+        center.previousTrackCommand().removeTarget(Some(delegate));
+        center
+            .changePlaybackPositionCommand()
+            .removeTarget(Some(delegate));
     }
 }
 
-/// The program image and everything loaded with it; MediaPlayer's
-/// `extern NSString* const` keys resolve out of it.
-static PROGRAM_IMAGE: OnceLock<ProgramImage> = OnceLock::new();
-
-fn mp_const(name: &str) -> Retained<NSString> {
-    use std::ffi::CString;
-    let Ok(cname) = CString::new(name) else {
-        return NSString::from_str(name);
-    };
-    let image = PROGRAM_IMAGE.get_or_init(ProgramImage::this);
+/// One of MediaPlayer's `extern NSString* const` keys, resolved out of the
+/// program image and everything loaded with it.
+fn mp_const(name: &CStr) -> Result<Retained<NSString>, PlatformError> {
+    let image = ProgramImage::this();
     // SAFETY: the symbol is read, not called.
-    let Ok(sym) = (unsafe { image.get::<*const *const NSString>(cname.as_c_str()) }) else {
-        // The Media keys are not interned, so a constructed NSString won't
-        // match the framework's lookup; unreachable on a real macOS.
-        return NSString::from_str(name);
-    };
+    let sym = unsafe { image.get::<*const *const NSString>(name) }
+        .map_err(|e| PlatformError::new("MediaPlayer key", e))?;
     // SAFETY: the symbol is `NSString * const`, i.e. a pointer to a pointer.
-    match unsafe { Retained::retain((**sym).cast_mut()) } {
-        Some(s) => s,
-        None => NSString::from_str(name),
-    }
+    unsafe { Retained::retain((**sym).cast_mut()) }
+        .ok_or_else(|| PlatformError::new("MediaPlayer key", "the framework holds no string"))
 }
 
 // =====================================================================
 // Private MediaRemote framework (NowPlaying visibility / origin).
 // =====================================================================
 
-struct MediaRemoteSyms {
-    set_visibility: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
-    get_local_origin: Option<unsafe extern "C" fn() -> *mut c_void>,
-    set_can_be_now_playing: Option<unsafe extern "C" fn(c_int)>,
+struct MediaRemote {
+    set_visibility: unsafe extern "C" fn(*mut c_void, c_int),
+    get_local_origin: unsafe extern "C" fn() -> *mut c_void,
+    set_can_be_now_playing: unsafe extern "C" fn(c_int),
     _lib: Library,
-}
-
-static MEDIA_REMOTE: OnceLock<Option<MediaRemoteSyms>> = OnceLock::new();
-
-fn media_remote() -> Option<&'static MediaRemoteSyms> {
-    MEDIA_REMOTE
-        .get_or_init(|| {
-            let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote";
-            // SAFETY: an Apple system framework with no initialiser of ours.
-            let lib = match unsafe { Library::new(path) } {
-                Ok(lib) => lib,
-                Err(e) => {
-                    tracing::error!(
-                        target: "Media",
-                        "macOS Media: Failed to load MediaRemote.framework: {e}"
-                    );
-                    return None;
-                }
-            };
-            // SAFETY: each signature matches the private API it names.
-            let set_visibility = unsafe {
-                lib.get::<unsafe extern "C" fn(*mut c_void, c_int)>(
-                    c"MRMediaRemoteSetNowPlayingVisibility",
-                )
-            }
-            .ok()
-            .map(|s| *s);
-            let get_local_origin = unsafe {
-                lib.get::<unsafe extern "C" fn() -> *mut c_void>(c"MRMediaRemoteGetLocalOrigin")
-            }
-            .ok()
-            .map(|s| *s);
-            let set_can_be_now_playing = unsafe {
-                lib.get::<unsafe extern "C" fn(c_int)>(
-                    c"MRMediaRemoteSetCanBeNowPlayingApplication",
-                )
-            }
-            .ok()
-            .map(|s| *s);
-            Some(MediaRemoteSyms {
-                set_visibility,
-                get_local_origin,
-                set_can_be_now_playing,
-                _lib: lib,
-            })
-        })
-        .as_ref()
-}
-
-fn media_remote_set_can_be_now_playing(yes: bool) {
-    if let Some(mr) = media_remote()
-        && let Some(f) = mr.set_can_be_now_playing
-    {
-        unsafe { f(if yes { 1 } else { 0 }) };
-    }
 }
 
 const VISIBILITY_NEVER: c_int = 3;
 const VISIBILITY_ALWAYS: c_int = 1;
 
-fn media_remote_set_visibility_for_phase(phase: Phase) {
-    if let Some(mr) = media_remote()
-        && let (Some(set_vis), Some(get_origin)) = (mr.set_visibility, mr.get_local_origin)
-    {
+impl MediaRemote {
+    fn load() -> Result<Self, libloading::Error> {
+        let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote";
         unsafe {
-            let origin = get_origin();
-            let vis = if phase == Phase::Stopped {
-                VISIBILITY_NEVER
-            } else {
-                VISIBILITY_ALWAYS
-            };
-            set_vis(origin, vis);
+            let lib = Library::new(path)?;
+            let set_visibility = *lib.get::<unsafe extern "C" fn(*mut c_void, c_int)>(
+                c"MRMediaRemoteSetNowPlayingVisibility",
+            )?;
+            let get_local_origin =
+                *lib.get::<unsafe extern "C" fn() -> *mut c_void>(c"MRMediaRemoteGetLocalOrigin")?;
+            let set_can_be_now_playing = *lib.get::<unsafe extern "C" fn(c_int)>(
+                c"MRMediaRemoteSetCanBeNowPlayingApplication",
+            )?;
+            Ok(Self {
+                set_visibility,
+                get_local_origin,
+                set_can_be_now_playing,
+                _lib: lib,
+            })
         }
+    }
+
+    fn set_can_be_now_playing(&self, yes: bool) {
+        unsafe { (self.set_can_be_now_playing)(c_int::from(yes)) };
+    }
+
+    fn set_visibility_for_phase(&self, phase: Phase) {
+        let visibility = if phase == Phase::Stopped {
+            VISIBILITY_NEVER
+        } else {
+            VISIBILITY_ALWAYS
+        };
+        unsafe { (self.set_visibility)((self.get_local_origin)(), visibility) };
     }
 }
 
@@ -318,21 +319,23 @@ fn convert_state(phase: Phase) -> MPNowPlayingPlaybackState {
     }
 }
 
-fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) {
+fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) -> Result<(), PlatformError> {
     match ev.kind {
         PlaybackEventKind::MetadataChanged => {
             if !ev.metadata.id.is_empty() && ev.metadata.id == state.metadata.id {
-                return;
+                return Ok(());
             }
             state.metadata = ev.metadata.clone();
-            update_now_playing_info(state);
+            update_now_playing_info(state)?;
         }
         PlaybackEventKind::ArtworkChanged => {
             state.metadata.art_data_uri = ev.artwork_uri.clone();
-            let Some(comma) = ev.artwork_uri.find(',') else {
-                return;
-            };
-            let base64 = &ev.artwork_uri[comma + 1..];
+            if ev.artwork_uri.is_empty() {
+                return Ok(());
+            }
+            let (_, base64) = ev.artwork_uri.split_once(',').ok_or_else(|| {
+                PlatformError::new("media artwork", "the artwork URI carries no data")
+            })?;
             unsafe {
                 let ns_b64 = NSString::from_str(base64);
                 let data: Allocated<NSData> = msg_send![NSData::class(), alloc];
@@ -340,10 +343,14 @@ fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) {
                     data, initWithBase64EncodedString: &*ns_b64,
                     options: NSDataBase64DecodingOptions(0)
                 ];
-                let Some(data) = data else { return };
+                let data = data.ok_or_else(|| {
+                    PlatformError::new("media artwork", "the artwork is not base64")
+                })?;
                 let image: Allocated<NSImage> = msg_send![NSImage::class(), alloc];
                 let image: Option<Retained<NSImage>> = msg_send![image, initWithData: &*data];
-                let Some(image) = image else { return };
+                let image = image.ok_or_else(|| {
+                    PlatformError::new("media artwork", "the artwork is not an image")
+                })?;
                 let size = image.size();
                 let image_clone = image.clone();
                 let handler = block2::RcBlock::new(move |_size: NSSize| -> NonNull<NSImage> {
@@ -360,7 +367,7 @@ fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) {
                 let center = MPNowPlayingInfoCenter::defaultCenter();
                 if let Some(existing) = center.nowPlayingInfo() {
                     let info = NSMutableDictionary::dictionaryWithDictionary(&existing);
-                    let key = mp_const("MPMediaItemPropertyArtwork");
+                    let key = mp_const(c"MPMediaItemPropertyArtwork")?;
                     info.setObject_forKey(&*artwork as &AnyObject, ns_key(&key));
                     center.setNowPlayingInfo(Some(&info));
                 }
@@ -397,86 +404,92 @@ fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) {
                 let center = MPNowPlayingInfoCenter::defaultCenter();
                 center.setPlaybackState(convert_state(p));
             }
-            media_remote_set_visibility_for_phase(p);
+            state.remote.media_remote.set_visibility_for_phase(p);
             if p != Phase::Stopped {
-                update_timeline_throttled(state, ev.snapshot.position_us, true);
+                update_timeline_throttled(state, ev.snapshot.position_us, true)?;
             }
         }
         PlaybackEventKind::PositionChanged => {
-            update_timeline_throttled(state, ev.snapshot.position_us, false);
+            update_timeline_throttled(state, ev.snapshot.position_us, false)?;
         }
         PlaybackEventKind::RateChanged => unsafe {
             state.rate = ev.snapshot.rate;
             let center = MPNowPlayingInfoCenter::defaultCenter();
             if let Some(existing) = center.nowPlayingInfo() {
                 let info = NSMutableDictionary::dictionaryWithDictionary(&existing);
-                let key = mp_const("MPNowPlayingInfoPropertyPlaybackRate");
+                let key = mp_const(c"MPNowPlayingInfoPropertyPlaybackRate")?;
                 info.setObject_forKey(&*NSNumber::new_f64(state.rate) as &AnyObject, ns_key(&key));
                 center.setNowPlayingInfo(Some(&info));
             }
         },
         PlaybackEventKind::Seeked => {
-            update_timeline_throttled(state, ev.snapshot.position_us, true);
+            update_timeline_throttled(state, ev.snapshot.position_us, true)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn update_timeline_throttled(state: &mut MacosSink, position_us: i64, force: bool) {
+fn update_timeline_throttled(
+    state: &mut MacosSink,
+    position_us: i64,
+    force: bool,
+) -> Result<(), PlatformError> {
     state.position_us = position_us;
     if !state.throttle.due(Instant::now(), force) {
-        return;
+        return Ok(());
     }
     unsafe {
         let center = MPNowPlayingInfoCenter::defaultCenter();
         let Some(existing) = center.nowPlayingInfo() else {
-            return;
+            return Ok(());
         };
         let info = NSMutableDictionary::dictionaryWithDictionary(&existing);
-        let key = mp_const("MPNowPlayingInfoPropertyElapsedPlaybackTime");
+        let key = mp_const(c"MPNowPlayingInfoPropertyElapsedPlaybackTime")?;
         info.setObject_forKey(
             &*NSNumber::new_f64(position_us as f64 / 1_000_000.0) as &AnyObject,
             ns_key(&key),
         );
         center.setNowPlayingInfo(Some(&info));
     }
+    Ok(())
 }
 
-fn update_now_playing_info(state: &mut MacosSink) {
+fn update_now_playing_info(state: &mut MacosSink) -> Result<(), PlatformError> {
     unsafe {
         let info = NSMutableDictionary::<NSString, AnyObject>::dictionary();
         if !state.metadata.title.is_empty() {
-            let k = mp_const("MPMediaItemPropertyTitle");
+            let k = mp_const(c"MPMediaItemPropertyTitle")?;
             let v = NSString::from_str(&state.metadata.title);
             info.setObject_forKey(&*v as &AnyObject, ns_key(&k));
         }
         if !state.metadata.artist.is_empty() {
-            let k = mp_const("MPMediaItemPropertyArtist");
+            let k = mp_const(c"MPMediaItemPropertyArtist")?;
             let v = NSString::from_str(&state.metadata.artist);
             info.setObject_forKey(&*v as &AnyObject, ns_key(&k));
         }
         if !state.metadata.album.is_empty() {
-            let k = mp_const("MPMediaItemPropertyAlbumTitle");
+            let k = mp_const(c"MPMediaItemPropertyAlbumTitle")?;
             let v = NSString::from_str(&state.metadata.album);
             info.setObject_forKey(&*v as &AnyObject, ns_key(&k));
         }
         if state.metadata.duration_us > 0 {
-            let k = mp_const("MPMediaItemPropertyPlaybackDuration");
+            let k = mp_const(c"MPMediaItemPropertyPlaybackDuration")?;
             let v = NSNumber::new_f64(state.metadata.duration_us as f64 / 1_000_000.0);
             info.setObject_forKey(&*v as &AnyObject, ns_key(&k));
         }
         if state.metadata.track_number > 0 {
-            let k = mp_const("MPMediaItemPropertyAlbumTrackNumber");
+            let k = mp_const(c"MPMediaItemPropertyAlbumTrackNumber")?;
             let v = NSNumber::new_i32(state.metadata.track_number);
             info.setObject_forKey(&*v as &AnyObject, ns_key(&k));
         }
-        let elapsed_key = mp_const("MPNowPlayingInfoPropertyElapsedPlaybackTime");
+        let elapsed_key = mp_const(c"MPNowPlayingInfoPropertyElapsedPlaybackTime")?;
         let elapsed_v = NSNumber::new_f64(state.position_us as f64 / 1_000_000.0);
         info.setObject_forKey(&*elapsed_v as &AnyObject, ns_key(&elapsed_key));
-        let rate_key = mp_const("MPNowPlayingInfoPropertyPlaybackRate");
+        let rate_key = mp_const(c"MPNowPlayingInfoPropertyPlaybackRate")?;
         let rate_v = NSNumber::new_f64(state.rate);
         info.setObject_forKey(&*rate_v as &AnyObject, ns_key(&rate_key));
-        let media_type_key = mp_const("MPNowPlayingInfoPropertyMediaType");
+        let media_type_key = mp_const(c"MPNowPlayingInfoPropertyMediaType")?;
         let media_type_v: MPNowPlayingInfoMediaType =
             if state.metadata.media_type == PbMediaType::Audio {
                 MPNowPlayingInfoMediaType::Audio
@@ -490,4 +503,5 @@ fn update_now_playing_info(state: &mut MacosSink) {
         let cast: &NSDictionary<NSString, AnyObject> = &info;
         center.setNowPlayingInfo(Some(cast));
     }
+    Ok(())
 }

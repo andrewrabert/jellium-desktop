@@ -8,5 +8,8 @@ publish.workspace = true
 [lib]
 name = "jfn_color"
 
+[dependencies]
+thiserror.workspace = true
+
 [lints]
 workspace = true

@@ -9,15 +9,15 @@
 //! still counts as "active" because the user may want to toggle
 //! fullscreen while paused.
 
-use crate::coordinator::PlaybackCoordinator;
-use crate::ffi::coord_slot;
-use crate::types::{MediaType, PlaybackPhase, PlayerPresence};
+use crate::types::{MediaType, PlaybackPhase, PlaybackSnapshot, PlayerPresence};
 
-#[repr(u8)]
+/// What a key-down does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
-    None = 0,
-    Shutdown = 1,
-    ToggleFullscreen = 2,
+    Shutdown,
+    ToggleFullscreen,
+    /// No hotkey: the key belongs to whichever view has the focus.
+    Forward,
 }
 
 // Stable Windows VK codes (also what CefKeyEvent.windows_key_code carries).
@@ -28,32 +28,19 @@ const VK_F11: i32 = 0x7A;
 // Mirror of CEF's EVENTFLAG_ALT_DOWN (include/internal/cef_types.h).
 const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
 
-fn video_player_active() -> bool {
-    let Some(s) = coord_slot()
-        .lock()
-        .as_ref()
-        .map(PlaybackCoordinator::snapshot)
-    else {
-        return false;
-    };
+fn video_player_active(s: &PlaybackSnapshot) -> bool {
     s.media_type == MediaType::Video
         && s.presence == PlayerPresence::Present
         && s.phase != PlaybackPhase::Stopped
 }
 
-/// Classify a key-down event. Caller invokes only for `KeyAction::Down`.
-/// Returns the [`HotkeyAction`] the dispatcher must perform; `None` means
-/// forward the event to the browser as normal.
-#[must_use]
-pub fn jfn_hotkey_classify_keydown(windows_key_code: i32, modifiers: u32) -> u8 {
-    if windows_key_code == VK_F4 && (modifiers & EVENTFLAG_ALT_DOWN) != 0 {
-        return HotkeyAction::Shutdown as u8;
-    }
-    if windows_key_code == VK_F || windows_key_code == VK_F11 {
-        if !video_player_active() {
-            return HotkeyAction::None as u8;
+impl HotkeyAction {
+    #[must_use]
+    pub fn of_keydown(windows_key_code: i32, modifiers: u32, playback: &PlaybackSnapshot) -> Self {
+        match windows_key_code {
+            VK_F4 if (modifiers & EVENTFLAG_ALT_DOWN) != 0 => Self::Shutdown,
+            VK_F | VK_F11 if video_player_active(playback) => Self::ToggleFullscreen,
+            _ => Self::Forward,
         }
-        return HotkeyAction::ToggleFullscreen as u8;
     }
-    HotkeyAction::None as u8
 }

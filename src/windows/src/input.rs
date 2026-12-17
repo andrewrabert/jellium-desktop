@@ -1,6 +1,5 @@
 //! Windows input: the host window's keyboard, mouse and focus messages,
-//! translated into the platform-agnostic `jfn_input_dispatch_*` entry points
-//! exposed by `src/input/src/lib.rs`.
+//! translated into the platform-agnostic [`jfn_input::Router`] dispatches.
 //!
 //! [`on_message`] runs inside the host window's WndProc on the window thread
 //! (`crate::host_window`). mpv's embedded VO child is disabled, so Win32
@@ -16,7 +15,7 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_ADD, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
     VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_LCONTROL,
     VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
@@ -45,16 +44,10 @@ use jfn_platform_abi::event_flags::{
 };
 use jfn_platform_abi::{LogicalPoint, PhysicalPoint, WindowExtent, WindowStateError};
 
+use jfn_input::HistoryDirection;
 use jfn_input::key::{KeyReport, PhysicalKey};
-use jfn_input::{
-    HistoryDirection, jfn_input_dispatch_history_nav, jfn_input_dispatch_key,
-    jfn_input_dispatch_keyboard_focus, jfn_input_dispatch_mouse_button,
-    jfn_input_dispatch_mouse_leave, jfn_input_dispatch_mouse_move, jfn_input_dispatch_scroll,
-    jfn_input_dispatch_utf16,
-};
-use jfn_playback::shutdown::jfn_shutdown_initiate;
 
-use crate::host_window::WindowThreadState;
+use crate::host_window::{WindowThreadError, WindowThreadState};
 
 #[inline]
 fn loword_u32(v: u32) -> u16 {
@@ -274,14 +267,16 @@ fn window_point(p: LogicalPoint) -> jfn_platform_abi::WindowPoint {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum LeavePointError {
+pub(crate) enum PointerError {
     #[error(transparent)]
     Win32(#[from] windows::core::Error),
     #[error(transparent)]
     Scale(#[from] WindowStateError),
+    #[error(transparent)]
+    Busy(#[from] std::cell::BorrowMutError),
 }
 
-fn leave_point(state: &WindowThreadState, hwnd: HWND) -> Result<LogicalPoint, LeavePointError> {
+fn leave_point(state: &WindowThreadState, hwnd: HWND) -> Result<LogicalPoint, PointerError> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }?;
     unsafe { ScreenToClient(hwnd, &mut pt) }.ok()?;
@@ -307,17 +302,13 @@ const PROCESSED_TRUE: LRESULT = LRESULT(1);
 
 /// Shows `shape` as the cursor. A shape whose cursor fails to load leaves
 /// the cursor as it was.
-pub(crate) fn set_cursor(shape: CursorShape) {
-    if shape == CursorShape::None {
-        unsafe { SetCursor(None) };
-        return;
-    }
-    match unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) } {
-        Ok(cur) => {
-            unsafe { SetCursor(Some(cur)) };
-        }
-        Err(e) => tracing::error!(target: "platform", "cursor {shape:?}: {e}"),
-    }
+pub(crate) fn set_cursor(shape: CursorShape) -> windows::core::Result<()> {
+    let cursor = match shape {
+        CursorShape::None => None,
+        shape => Some(unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) }?),
+    };
+    unsafe { SetCursor(cursor) };
+    Ok(())
 }
 
 /// Handles one input message for the host window; `None` leaves it to
@@ -332,16 +323,9 @@ pub(crate) fn on_message(
     match msg {
         WM_SETCURSOR if u32::from(loword_u32(lp.0 as u32)) == HTCLIENT => {
             let shape = state.cursor.get();
-            if shape == CursorShape::None {
-                unsafe { SetCursor(None) };
-                return Some(PROCESSED_TRUE);
-            }
-            match unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) } {
-                Ok(cur) => {
-                    unsafe { SetCursor(Some(cur)) };
-                    return Some(PROCESSED_TRUE);
-                }
-                Err(e) => tracing::error!(target: "platform", "cursor {shape:?}: {e}"),
+            match set_cursor(shape) {
+                Ok(()) => return Some(PROCESSED_TRUE),
+                Err(source) => state.fail(WindowThreadError::Cursor { shape, source }),
             }
         }
 
@@ -355,21 +339,19 @@ pub(crate) fn on_message(
                 };
                 match unsafe { TrackMouseEvent(&mut track) } {
                     Ok(()) => state.leave_tracked.set(true),
-                    Err(e) => tracing::error!(target: "platform", "TrackMouseEvent: {e}"),
+                    Err(e) => state.fail(WindowThreadError::MouseTracking(e)),
                 }
             }
             match view_point(state, get_x_lparam(lp), get_y_lparam(lp)) {
                 Ok(p) => match state.pointer.try_borrow_mut() {
                     Ok(mut focus) => {
-                        jfn_input_dispatch_mouse_move(
-                            &mut focus,
-                            window_point(p),
-                            mouse_modifiers(wp),
-                        );
+                        state
+                            .router
+                            .mouse_move(&mut focus, window_point(p), mouse_modifiers(wp));
                     }
-                    Err(e) => tracing::error!(target: "platform", "mouse move dropped: {e}"),
+                    Err(e) => state.fail(PointerError::from(e).into()),
                 },
-                Err(e) => tracing::error!(target: "platform", "mouse move dropped: {e}"),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
             return Some(PROCESSED);
         }
@@ -379,15 +361,13 @@ pub(crate) fn on_message(
             match leave_point(state, hwnd) {
                 Ok(p) => match state.pointer.try_borrow_mut() {
                     Ok(mut focus) => {
-                        jfn_input_dispatch_mouse_leave(
-                            &mut focus,
-                            window_point(p),
-                            mouse_modifiers(wp),
-                        );
+                        state
+                            .router
+                            .mouse_leave(&mut focus, window_point(p), mouse_modifiers(wp));
                     }
-                    Err(e) => tracing::error!(target: "platform", "mouse leave dropped: {e}"),
+                    Err(e) => state.fail(PointerError::from(e).into()),
                 },
-                Err(e) => tracing::error!(target: "platform", "mouse leave dropped: {e}"),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
             return Some(PROCESSED);
         }
@@ -396,7 +376,10 @@ pub(crate) fn on_message(
         | WM_MBUTTONUP => {
             let down = is_button_down(msg);
             if down {
-                let _ = unsafe { SetFocus(Some(hwnd)) };
+                let _previous = unsafe { SetFocus(Some(hwnd)) };
+                if unsafe { GetFocus() } != hwnd {
+                    state.fail(WindowThreadError::Focus);
+                }
             }
             let physical = PhysicalPoint {
                 x: get_x_lparam(lp),
@@ -406,14 +389,14 @@ pub(crate) fn on_message(
             let p = match crate::scale::view_point(sampled, physical) {
                 Ok(p) => p,
                 Err(e) => {
-                    tracing::error!(target: "platform", "mouse button dropped: {e}");
+                    state.fail(PointerError::from(e).into());
                     return Some(PROCESSED);
                 }
             };
             if down && let Ok(extent) = sampled {
                 log_press(msg, physical, p, extent);
             }
-            jfn_input_dispatch_mouse_button(
+            state.router.mouse_button(
                 msg_to_button_code(msg),
                 if down { 1 } else { 0 },
                 window_point(p),
@@ -425,7 +408,7 @@ pub(crate) fn on_message(
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let btn = get_xbutton_wparam(wp);
             if msg == WM_XBUTTONDOWN {
-                jfn_input_dispatch_history_nav(match btn {
+                state.router.history_nav(match btn {
                     XBUTTON2 => HistoryDirection::Forward,
                     _ => HistoryDirection::Back,
                 });
@@ -436,11 +419,11 @@ pub(crate) fn on_message(
         WM_APPCOMMAND => {
             let cmd = get_appcommand_lparam(lp) as u32;
             if cmd == APPCOMMAND_BROWSER_BACKWARD.0 {
-                jfn_input_dispatch_history_nav(HistoryDirection::Back);
+                state.router.history_nav(HistoryDirection::Back);
                 return Some(PROCESSED_TRUE);
             }
             if cmd == APPCOMMAND_BROWSER_FORWARD.0 {
-                jfn_input_dispatch_history_nav(HistoryDirection::Forward);
+                state.router.history_nav(HistoryDirection::Forward);
                 return Some(PROCESSED_TRUE);
             }
         }
@@ -451,13 +434,15 @@ pub(crate) fn on_message(
                 y: get_y_lparam(lp),
             };
             if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
-                tracing::error!(target: "platform", "mouse wheel dropped: ScreenToClient: {e}");
+                state.fail(PointerError::from(e).into());
                 return Some(PROCESSED);
             }
             let delta = hiword_i16(wp.0 as u32) as i32;
             match view_point(state, pt.x, pt.y) {
-                Ok(p) => jfn_input_dispatch_scroll(window_point(p), 0, delta, mouse_modifiers(wp)),
-                Err(e) => tracing::error!(target: "platform", "mouse wheel dropped: {e}"),
+                Ok(p) => state
+                    .router
+                    .scroll(window_point(p), 0, delta, mouse_modifiers(wp)),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
             return Some(PROCESSED);
         }
@@ -468,13 +453,15 @@ pub(crate) fn on_message(
                 y: get_y_lparam(lp),
             };
             if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
-                tracing::error!(target: "platform", "mouse wheel dropped: ScreenToClient: {e}");
+                state.fail(PointerError::from(e).into());
                 return Some(PROCESSED);
             }
             let delta = hiword_i16(wp.0 as u32) as i32;
             match view_point(state, pt.x, pt.y) {
-                Ok(p) => jfn_input_dispatch_scroll(window_point(p), delta, 0, mouse_modifiers(wp)),
-                Err(e) => tracing::error!(target: "platform", "mouse wheel dropped: {e}"),
+                Ok(p) => state
+                    .router
+                    .scroll(window_point(p), delta, 0, mouse_modifiers(wp)),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
             return Some(PROCESSED);
         }
@@ -482,12 +469,12 @@ pub(crate) fn on_message(
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u16;
             if vk == VK_F4.0 && msg == WM_SYSKEYDOWN && is_key_down(VK_MENU.0) {
-                jfn_shutdown_initiate();
+                state.playback.shutdown().request();
                 return Some(PROCESSED);
             }
             if vk == VK_BROWSER_BACK.0 || vk == VK_BROWSER_FORWARD.0 {
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    jfn_input_dispatch_history_nav(match vk {
+                    state.router.history_nav(match vk {
                         v if v == VK_BROWSER_FORWARD.0 => HistoryDirection::Forward,
                         _ => HistoryDirection::Back,
                     });
@@ -496,7 +483,7 @@ pub(crate) fn on_message(
             }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
-            jfn_input_dispatch_key(KeyReport {
+            state.router.key(KeyReport {
                 pressed,
                 modifiers: keyboard_modifiers(wp, lp),
                 windows_key_code: vk as i32,
@@ -511,7 +498,7 @@ pub(crate) fn on_message(
         }
 
         WM_CHAR | WM_SYSCHAR => {
-            jfn_input_dispatch_utf16(
+            state.router.utf16(
                 wp.0 as u16,
                 keyboard_modifiers(wp, lp),
                 lp.0 as u32,
@@ -521,7 +508,9 @@ pub(crate) fn on_message(
         }
 
         WM_SETFOCUS | WM_KILLFOCUS => {
-            jfn_input_dispatch_keyboard_focus(c_int::from(toplevel_active(hwnd)));
+            state
+                .router
+                .keyboard_focus(c_int::from(toplevel_active(hwnd)));
             return Some(PROCESSED);
         }
 

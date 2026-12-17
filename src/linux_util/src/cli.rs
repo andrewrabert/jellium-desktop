@@ -5,13 +5,9 @@ use clap::{Args, ValueEnum};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Paint {
     /// Zero-copy dmabuf shared-texture path: EGL/GBM subsurface on
-    /// Wayland, Vulkan external-memory import on X11. Falls back to gpu
-    /// then shm if the device can't import dmabufs.
+    /// Wayland, Vulkan external-memory import on X11.
     Dmabuf,
-    /// Vulkan pixel-upload via `jfn_gpu_paint`. Falls back to shm when no
-    /// Vulkan adapter is usable.
     Gpu,
-    /// CPU upload (`wl_shm` / MIT-SHM). The floor of the fallback chain.
     Shm,
 }
 
@@ -27,8 +23,6 @@ pub struct LinuxArgs {
     #[arg(long, value_enum)]
     pub platform: Option<PlatformArg>,
 
-    /// Preferred paint path (Linux only); falls back dmabuf→gpu→shm.
-    /// Values not available on the active backend degrade gracefully.
     #[arg(long, value_enum)]
     pub platform_paint: Option<Paint>,
 }

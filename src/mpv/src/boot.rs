@@ -1,63 +1,69 @@
-//! End-to-end mpv handle bring-up: create, apply defaults + per-arg
-//! options, initialize, and set log level — exposed as a single
-//! `jfn_mpv_handle_init` entry point.
-//!
-//! Rust owns the lifetime: a process-global slot retains the
-//! [`Handle`], and `jfn_mpv_handle_terminate` drops it, calling
-//! `mpv_terminate_destroy` via [`Handle::Drop`].
+//! mpv bring-up: [`MpvBoot::start`] creates the handle, applies the defaults and
+//! the per-run options, initializes mpv and sets its log level. The caller owns
+//! the started [`Handle`].
 
-use parking_lot::Mutex;
-use std::ffi::CStr;
-use std::os::raw::c_char;
-use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::ffi::CString;
+use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::error::{Error, check};
 use crate::handle::Handle;
 use crate::sys;
 
 /// Display backend in use for this process.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DisplayBackend {
-    Wayland = 0,
-    X11 = 1,
-    Other = 2,
+    Wayland { client_side_decorations: bool },
+    X11,
+    Other,
 }
 
-impl DisplayBackend {}
+#[derive(Debug, thiserror::Error)]
+pub enum BootError {
+    #[error("mpv handle creation: {0}")]
+    Create(#[source] Error),
+    #[error("mpv option {name}={value}: {source}")]
+    Option {
+        name: &'static str,
+        value: String,
+        source: Error,
+    },
+    #[error("mpv initialization: {0}")]
+    Initialize(#[source] Error),
+    #[error("mpv log level {level}: {source}")]
+    LogLevel { level: String, source: Error },
+    #[error("bundled mpv scripts: {0}")]
+    Scripts(#[from] std::io::Error),
+    #[error("the bundled mpv script {} has no UTF-8 path", .0.display())]
+    ScriptPath(PathBuf),
+    #[error("the mpv handle is still referenced at its termination")]
+    StillReferenced,
+}
 
-/// Boot-time configuration handed to `jfn_mpv_handle_init`.
+/// What mpv is started with.
 ///
 /// Every
 /// option applied between `mpv_create` and `mpv_initialize` lives here.
-/// All string fields are NUL-terminated UTF-8 or
-/// null; non-null pointers must remain valid for the duration of the
-/// init call only (Rust copies what it needs).
-#[repr(C)]
-pub struct JfnMpvBoot {
-    pub display_backend: u8,
+pub struct MpvBoot<'a> {
+    pub display_backend: DisplayBackend,
     /// Hardware-decoding mode, e.g. `"auto"`, `"no"`, `"vaapi"`.
-    pub hwdec: *const c_char,
-    pub user_agent: *const c_char,
+    pub hwdec: &'a str,
+    pub user_agent: &'a str,
     /// Optional `--audio-spdif` codecs (e.g. `"ac3,dts-hd,eac3,truehd"`).
-    pub audio_passthrough: *const c_char,
+    pub audio_passthrough: Option<&'a str>,
     pub audio_exclusive: bool,
-    pub audio_channels: *const c_char,
+    pub audio_channels: Option<&'a str>,
     /// Optional `<W>x<H>[+x+y]` geometry string from saved settings.
-    pub geometry: *const c_char,
-    /// Native window ID mpv embeds into (`wid` option); 0 = mpv owns its
+    pub geometry: Option<&'a str>,
+    /// Native window mpv embeds into (`wid` option); `None` = mpv owns its
     /// own window.
-    pub wid: i64,
+    pub wid: Option<i64>,
     pub force_window_position: bool,
     pub screen: BootScreen,
     pub window_maximized_at_boot: bool,
     /// libmpv log-message subscription level (`"no"`, `"error"`,
     /// `"warn"`, `"info"`, `"v"`, `"debug"`, `"trace"`).
-    pub mpv_log_level: *const c_char,
-    /// When set on Wayland, suppress mpv's server-side decoration request so
-    /// the app's own client-side decorations don't stack under a compositor
-    /// titlebar (e.g. KDE). No effect on X11 (WM draws decorations).
-    pub client_side_decorations: bool,
+    pub mpv_log_level: &'a str,
 }
 
 pub enum BootScreen {
@@ -66,153 +72,79 @@ pub enum BootScreen {
     Name(String),
 }
 
-/// Owns the Handle for the rest of the process. `mpv_terminate_destroy`
-/// fires when the slot is taken via [`jfn_mpv_handle_terminate`].
-fn handle_slot() -> &'static Mutex<Option<Arc<Handle>>> {
-    static SLOT: OnceLock<Mutex<Option<Arc<Handle>>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+fn set_option(handle: &Handle, name: &'static str, value: &str) -> Result<(), BootError> {
+    handle
+        .set_option_string(name, value)
+        .map_err(|source| BootError::Option {
+            name,
+            value: value.to_owned(),
+            source,
+        })
 }
 
-unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-}
-
-/// Set a string option, tolerating options absent from the linked libmpv build
-/// (e.g. wayland-app-id on the windows build). Warns and continues on
-/// `MPV_ERROR_OPTION_NOT_FOUND`; propagates other errors after logging the name.
-fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error::Result<()> {
-    match handle.set_option_string(name, value) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
-            tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
-            Ok(())
-        }
-        Err(e) => {
-            tracing::error!(target: "mpv", "set_option_string({}={}) failed: {:?}", name, value, e);
-            Err(e)
-        }
-    }
-}
-
-/// Flag variant of [`set_option_or_skip`].
-fn set_option_flag_or_skip(handle: &Handle, name: &str, value: bool) -> crate::error::Result<()> {
-    match handle.set_option_flag(name, value) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
-            tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
-            Ok(())
-        }
-        Err(e) => {
-            tracing::error!(target: "mpv", "set_option_flag({}={}) failed: {:?}", name, value, e);
-            Err(e)
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn bundled_scripts_dir() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let scripts = exe.parent()?.join("mpv").join("scripts");
-    if scripts.exists() {
-        Some(scripts)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn bundled_scripts_dir() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let scripts = exe.parent()?.join("mpv").join("scripts");
-    if scripts.exists() {
-        Some(scripts)
-    } else {
-        None
-    }
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
+    let exe = std::env::current_exe()?;
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(None);
+    };
+    let scripts = exe_dir.join("mpv").join("scripts");
+    Ok(scripts.try_exists()?.then_some(scripts))
 }
 
 #[cfg(target_os = "macos")]
-fn bundled_scripts_dir() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
+fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
+    let exe = std::env::current_exe()?;
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(None);
+    };
     // Bundle: .app/Contents/MacOS/ → .app/Contents/Resources/mpv/scripts/
-    if exe_dir.file_name()?.to_str()? == "MacOS" {
-        let scripts = exe_dir
-            .parent()?
-            .join("Resources")
-            .join("mpv")
-            .join("scripts");
-        if scripts.exists() {
-            return Some(scripts);
+    if exe_dir.file_name().is_some_and(|dir| dir == "MacOS")
+        && let Some(contents) = exe_dir.parent()
+    {
+        let scripts = contents.join("Resources").join("mpv").join("scripts");
+        if scripts.try_exists()? {
+            return Ok(Some(scripts));
         }
     }
     // Dev: build/ → build/mpv/scripts/
     let scripts = exe_dir.join("mpv").join("scripts");
-    if scripts.exists() {
-        Some(scripts)
-    } else {
-        None
-    }
+    Ok(scripts.try_exists()?.then_some(scripts))
 }
 
-#[cfg(target_os = "windows")]
-fn load_bundled_scripts(handle: &Handle) -> crate::error::Result<()> {
-    let Some(dir) = bundled_scripts_dir() else {
-        return Ok(());
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(());
-    };
-    let mut paths: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            (p.extension()?.to_str()? == "lua").then(|| p.to_str().map(String::from))?
-        })
-        .collect();
-    paths.sort();
-    if paths.is_empty() {
-        return Ok(());
-    }
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn load_bundled_scripts(handle: &Handle) -> Result<(), BootError> {
     // Windows path lists use ';' (avoiding conflict with drive-letter colons).
-    let joined = paths.join(";");
-    tracing::info!(target: "mpv", "loading bundled scripts: {joined}");
-    set_option_or_skip(handle, "scripts", &joined)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn load_bundled_scripts(handle: &Handle) -> crate::error::Result<()> {
-    let Some(dir) = bundled_scripts_dir() else {
+    const SEPARATOR: &str = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+    let Some(dir) = bundled_scripts_dir()? else {
         return Ok(());
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(());
-    };
-    let mut paths: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            (p.extension()?.to_str()? == "lua").then(|| p.to_str().map(String::from))?
-        })
-        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "lua") {
+            paths.push(
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|path| BootError::ScriptPath(path.into()))?,
+            );
+        }
+    }
     paths.sort();
     if paths.is_empty() {
         return Ok(());
     }
-    let joined = paths.join(":");
+    let joined = paths.join(SEPARATOR);
     tracing::info!(target: "mpv", "loading bundled scripts: {joined}");
-    set_option_or_skip(handle, "scripts", &joined)
+    set_option(handle, "scripts", &joined)
 }
 
-fn apply_defaults(
-    handle: &Handle,
-    display: DisplayBackend,
-    client_side_decorations: bool,
-) -> crate::error::Result<()> {
-    let set = |name: &str, value: &str| set_option_or_skip(handle, name, value);
+fn apply_defaults(handle: &Handle, display: DisplayBackend) -> Result<(), BootError> {
+    let set = |name: &'static str, value: &str| set_option(handle, name, value);
 
     // OSD/OSC off — CEF overlay handles all UI.
     set("osd-level", "0")?;
@@ -236,7 +168,7 @@ fn apply_defaults(
     }
 
     // Disable mpv's clipboard so it keeps a single wl_display connection.
-    if display == DisplayBackend::Wayland {
+    if matches!(display, DisplayBackend::Wayland { .. }) {
         set("clipboard-backends", "")?;
     }
 
@@ -247,10 +179,17 @@ fn apply_defaults(
     // Suppress the server-side decoration request on Wayland when the app
     // draws its own client-side decorations; otherwise a compositor titlebar
     // (e.g. KDE) would stack on top of ours.
-    let suppress_ssd = display == DisplayBackend::Wayland && client_side_decorations;
+    let suppress_ssd = matches!(
+        display,
+        DisplayBackend::Wayland {
+            client_side_decorations: true
+        }
+    );
     set("border", if suppress_ssd { "no" } else { "yes" })?;
     set("title", "Jellium Desktop")?;
-    set("wayland-app-id", "net.nullsum.JelliumDesktop")?;
+    if matches!(display, DisplayBackend::Wayland { .. }) {
+        set("wayland-app-id", "net.nullsum.JelliumDesktop")?;
+    }
 
     // Keep window open when idle. `force-window=yes` (not "immediate")
     // avoids a macOS deadlock: "immediate" calls handle_force_window
@@ -265,9 +204,8 @@ fn apply_defaults(
     Ok(())
 }
 
-fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Result<()> {
-    let set = |name: &str, value: &str| set_option_or_skip(handle, name, value);
-    let set_flag = |name: &str, value: bool| set_option_flag_or_skip(handle, name, value);
+fn apply_boot_options(handle: &Handle, boot: &MpvBoot<'_>) -> Result<(), BootError> {
+    let set = |name: &'static str, value: &str| set_option(handle, name, value);
 
     // libmpv defaults config=no (opposite of the mpv CLI); enable it so
     // users' $MPV_HOME/mpv.conf is loaded.
@@ -276,17 +214,13 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     // youtube-dl/yt-dlp hook would just add startup latency.
     set("ytdl", "no")?;
 
-    if let Some(ua) = unsafe { cstr_opt(boot.user_agent) } {
-        set("user-agent", &ua)?;
+    set("user-agent", boot.user_agent)?;
+    set("hwdec", boot.hwdec)?;
+    if let Some(geometry) = boot.geometry {
+        set("geometry", geometry)?;
     }
-    if let Some(hwdec) = unsafe { cstr_opt(boot.hwdec) } {
-        set("hwdec", &hwdec)?;
-    }
-    if let Some(geom) = unsafe { cstr_opt(boot.geometry) } {
-        set("geometry", &geom)?;
-    }
-    if boot.wid != 0 {
-        set("wid", &boot.wid.to_string())?;
+    if let Some(wid) = boot.wid {
+        set("wid", &wid.to_string())?;
     }
     // The app's window owns input on Windows; mpv's embedded child takes no
     // drops.
@@ -303,123 +237,60 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     if boot.window_maximized_at_boot {
         set("window-maximized", "yes")?;
     }
-    if let Some(spdif) = unsafe { cstr_opt(boot.audio_passthrough) }
-        && !spdif.is_empty()
-    {
-        set("audio-spdif", &spdif)?;
+    if let Some(spdif) = boot.audio_passthrough {
+        set("audio-spdif", spdif)?;
     }
     if boot.audio_exclusive {
-        set_flag("audio-exclusive", true)?;
+        set("audio-exclusive", "yes")?;
     }
-    if let Some(ch) = unsafe { cstr_opt(boot.audio_channels) }
-        && !ch.is_empty()
-    {
-        set("audio-channels", &ch)?;
+    if let Some(channels) = boot.audio_channels {
+        set("audio-channels", channels)?;
     }
     Ok(())
 }
 
-/// Create + configure + initialize the libmpv handle.
-///
-/// On success, the
-/// raw `mpv_handle*` is returned for callers to borrow. On failure,
-/// returns null and any partially-initialized handle is destroyed
-/// before returning.
-///
-/// # Safety
-/// `boot` must point to a valid `JfnMpvBoot` whose string fields are
-/// either null or NUL-terminated UTF-8 valid for the call.
-pub unsafe fn jfn_mpv_handle_init(boot: *const JfnMpvBoot) -> *mut sys::mpv_handle {
-    if boot.is_null() {
-        return ptr::null_mut();
+impl MpvBoot<'_> {
+    /// A failed start destroys the partially started mpv.
+    ///
+    /// # Errors
+    /// [`BootError`] naming the step or option mpv refused.
+    pub fn start(&self) -> Result<Handle, BootError> {
+        let handle = Handle::create().map_err(BootError::Create)?;
+        apply_defaults(&handle, self.display_backend)?;
+        apply_boot_options(&handle, self)?;
+
+        // Wakeup callback exists only to unstick mpv_wait_event during
+        // shutdown.
+        handle.set_wakeup_callback(|| {});
+
+        handle.initialize().map_err(BootError::Initialize)?;
+
+        // mpv log subscription. Token is the same one
+        // `mpv_request_log_messages` accepts directly.
+        CString::new(self.mpv_log_level)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))
+            .and_then(|level| {
+                check(unsafe { sys::mpv_request_log_messages(handle.raw(), level.as_ptr()) })
+            })
+            .map_err(|source| BootError::LogLevel {
+                level: self.mpv_log_level.to_owned(),
+                source,
+            })?;
+
+        Ok(handle)
     }
-    let boot = unsafe { &*boot };
-    let display = match boot.display_backend {
-        0 => DisplayBackend::Wayland,
-        1 => DisplayBackend::X11,
-        _ => DisplayBackend::Other,
-    };
-
-    let handle = match Handle::create() {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!(target: "mpv", "mpv_create failed: {:?}", e);
-            return ptr::null_mut();
-        }
-    };
-
-    if let Err(e) = apply_defaults(&handle, display, boot.client_side_decorations) {
-        tracing::error!(target: "mpv", "apply_defaults failed: {:?}", e);
-        return ptr::null_mut();
-    }
-    if let Err(e) = apply_boot_options(&handle, boot) {
-        tracing::error!(target: "mpv", "apply_boot_options failed: {:?}", e);
-        return ptr::null_mut();
-    }
-
-    // Wakeup callback exists only to unstick mpv_wait_event during
-    // shutdown.
-    handle.set_wakeup_callback(|| {});
-
-    if let Err(e) = handle.initialize() {
-        tracing::error!(target: "mpv", "mpv_initialize failed: {:?}", e);
-        return ptr::null_mut();
-    }
-
-    // mpv log subscription. Token is the same one
-    // `mpv_request_log_messages` accepts directly.
-    if let Some(level) = unsafe { cstr_opt(boot.mpv_log_level) }
-        && !level.is_empty()
-    {
-        unsafe {
-            use std::ffi::CString;
-            if let Ok(c) = CString::new(level) {
-                sys::mpv_request_log_messages(handle.raw(), c.as_ptr());
-            }
-        }
-    }
-
-    let raw = handle.raw();
-    *handle_slot().lock() = Some(Arc::new(handle));
-    raw
 }
 
-/// Tear down the handle owned by [`jfn_mpv_handle_init`].
-/// Idempotent — repeated calls are no-ops.
+/// Destroys mpv.
 ///
 /// On macOS the caller must invoke this off the main thread (mpv's VO
 /// uninit does `DispatchQueue.main.sync`).
-pub fn jfn_mpv_handle_terminate() {
-    let taken = handle_slot().lock().take();
-    let Some(handle) = taken else {
-        return;
-    };
-    if Arc::into_inner(handle).is_none() {
-        tracing::warn!(
-            target: "mpv",
-            "mpv handle still referenced at terminate; mpv_terminate_destroy deferred"
-        );
-    }
-}
-
-/// Borrow the live raw `mpv_handle*`. Returns null before
-/// [`jfn_mpv_handle_init`] succeeds and after
-/// [`jfn_mpv_handle_terminate`].
-#[must_use]
-pub fn jfn_mpv_handle_get() -> *mut sys::mpv_handle {
-    current_raw_handle().unwrap_or(ptr::null_mut())
-}
-
-/// Returns the live mpv handle. `None` until [`jfn_mpv_handle_init`]
-/// has succeeded.
-#[must_use]
-pub fn current_raw_handle() -> Option<*mut sys::mpv_handle> {
-    handle_slot().lock().as_ref().map(|h| h.raw())
-}
-
-/// Clone the process-global [`Handle`]. `None` before
-/// [`jfn_mpv_handle_init`] succeeds and after
-/// [`jfn_mpv_handle_terminate`].
-pub fn current_handle() -> Option<Arc<Handle>> {
-    handle_slot().lock().as_ref().map(Arc::clone)
+///
+/// # Errors
+/// [`BootError::StillReferenced`] when another owner still holds the handle;
+/// mpv then goes away with that owner.
+pub fn terminate(mpv: Arc<Handle>) -> Result<(), BootError> {
+    Arc::into_inner(mpv)
+        .map(drop)
+        .ok_or(BootError::StillReferenced)
 }

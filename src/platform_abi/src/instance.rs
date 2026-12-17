@@ -49,26 +49,16 @@ pub struct Instance {
 
 const FILE_NAME: &str = "instance.json";
 
-enum Read {
-    Parsed(Instance),
-    Missing,
-    Invalid(serde_json::Error),
-}
-
 impl Instance {
     /// # Errors
-    /// Fails when the instance file cannot be read, or a newly minted
-    /// instance cannot be saved.
+    /// Fails when the instance file cannot be read or is malformed, or a newly
+    /// minted instance cannot be saved.
     pub fn for_config_dir(config_dir: &Path) -> io::Result<Self> {
         let path = config_dir.join(FILE_NAME);
-        let instance = match Self::read(&path)? {
-            Read::Parsed(instance) => return Ok(instance),
-            Read::Missing => Self::mint(),
-            Read::Invalid(e) => {
-                tracing::warn!("overwriting invalid instance file {}: {e}", path.display());
-                Self::mint()
-            }
-        };
+        if let Some(instance) = Self::read(&path)? {
+            return Ok(instance);
+        }
+        let instance = Self::mint();
         instance.save(&path)?;
         Ok(instance)
     }
@@ -84,10 +74,10 @@ impl Instance {
         }
     }
 
-    fn read(path: &Path) -> io::Result<Read> {
+    fn read(path: &Path) -> io::Result<Option<Self>> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Read::Missing),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(io::Error::new(
                     e.kind(),
@@ -95,9 +85,11 @@ impl Instance {
                 ));
             }
         };
-        Ok(match serde_json::from_slice(&bytes) {
-            Ok(instance) => Read::Parsed(instance),
-            Err(e) => Read::Invalid(e),
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("parse {}: {e}", path.display()),
+            )
         })
     }
 

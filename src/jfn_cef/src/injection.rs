@@ -2,7 +2,7 @@
 //!
 //! jellyfin-web is the process's one browser; its
 //! JS function list + script list ship to the renderer via the `extra_info`
-//! `DictionaryValue`, together with the cached Jellyfin device-profile JSON.
+//! `DictionaryValue`, together with the Jellyfin device-profile JSON.
 //!
 //! Built fresh per-browser-create on the C++ thread that calls
 //! `CefBrowserHost::CreateBrowser`. CEF copies the dictionary into the
@@ -13,10 +13,9 @@ use cef::{
     list_value_create,
 };
 
+use crate::cef_bool::{CefBool, Refused};
 use crate::cef_string::userfree_to_string;
 use jfn_platform_abi::{MenuKind, MenuScript, WindowDecorations};
-use std::os::raw::c_char;
-use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeFunction {
@@ -217,13 +216,30 @@ const SHARED_TEXTURES_ENABLED_KEY: &str = "shared_textures_enabled";
 const WINDOW_DECORATIONS_KEY: &str = "window_decorations";
 const WINDOW_DECORATION_OPTIONS_KEY: &str = "window_decoration_options";
 
-static DEVICE_PROFILE_JSON: OnceLock<String> = OnceLock::new();
+#[derive(Debug, thiserror::Error)]
+pub enum ExtraInfoError {
+    #[error("the browser was created without an injection profile")]
+    Absent,
+    #[error("CEF could not create the injection profile")]
+    Uncreated,
+    #[error("CEF rejected {0:?} in the injection profile")]
+    Rejected(&'static str),
+    #[error("the injection profile has no {0:?}")]
+    Missing(&'static str),
+    #[error("{key:?} in the injection profile: {source}")]
+    Text {
+        key: &'static str,
+        source: std::string::FromUtf16Error,
+    },
+    #[error("{key:?} in the injection profile is {value:?}")]
+    Unknown { key: &'static str, value: String },
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExtraInfo {
     functions: Vec<NativeFunction>,
     scripts: Vec<InjectedScript>,
-    device_profile_json: Option<String>,
+    device_profile_json: String,
     shared_textures_enabled: bool,
     window_decorations: Option<WindowDecorations>,
     /// Decoration modes the user may choose between; empty when the setting
@@ -232,28 +248,41 @@ pub(crate) struct ExtraInfo {
 }
 
 impl ExtraInfo {
-    pub(crate) fn from_dictionary(dict: &DictionaryValue) -> Self {
-        Self {
-            functions: read_typed_list(dict, FUNCTIONS_KEY, NativeFunction::from_name),
-            scripts: read_typed_list(dict, SCRIPTS_KEY, InjectedScript::from_name),
-            device_profile_json: read_string(dict, DEVICE_PROFILE_JSON_KEY),
-            shared_textures_enabled: {
-                let key = CefString::from(SHARED_TEXTURES_ENABLED_KEY);
-                dict.has_key(Some(&key)) == 1 && dict.bool(Some(&key)) == 1
-            },
-            window_decorations: read_string(dict, WINDOW_DECORATIONS_KEY)
-                .as_deref()
-                .and_then(WindowDecorations::parse),
+    pub(crate) fn from_dictionary(dict: &DictionaryValue) -> Result<Self, ExtraInfoError> {
+        let shared_textures = CefString::from(SHARED_TEXTURES_ENABLED_KEY);
+        if CefBool::from(dict.has_key(Some(&shared_textures))) == CefBool::False {
+            return Err(ExtraInfoError::Missing(SHARED_TEXTURES_ENABLED_KEY));
+        }
+        let window_decorations =
+            match CefBool::from(dict.has_key(Some(&CefString::from(WINDOW_DECORATIONS_KEY)))) {
+                CefBool::True => {
+                    let name = read_string(dict, WINDOW_DECORATIONS_KEY)?;
+                    Some(
+                        WindowDecorations::parse(&name).ok_or(ExtraInfoError::Unknown {
+                            key: WINDOW_DECORATIONS_KEY,
+                            value: name,
+                        })?,
+                    )
+                }
+                CefBool::False => None,
+            };
+        Ok(Self {
+            functions: read_typed_list(dict, FUNCTIONS_KEY, NativeFunction::from_name)?,
+            scripts: read_typed_list(dict, SCRIPTS_KEY, InjectedScript::from_name)?,
+            device_profile_json: read_string(dict, DEVICE_PROFILE_JSON_KEY)?,
+            shared_textures_enabled: CefBool::from(dict.bool(Some(&shared_textures)))
+                == CefBool::True,
+            window_decorations,
             window_decoration_options: read_typed_list(
                 dict,
                 WINDOW_DECORATION_OPTIONS_KEY,
                 WindowDecorations::parse,
-            ),
-        }
+            )?,
+        })
     }
 
-    pub(crate) fn into_dictionary(self) -> Option<DictionaryValue> {
-        let dict = dictionary_value_create()?;
+    pub(crate) fn into_dictionary(self) -> Result<DictionaryValue, ExtraInfoError> {
+        let dict = dictionary_value_create().ok_or(ExtraInfoError::Uncreated)?;
         write_string_list(
             &dict,
             FUNCTIONS_KEY,
@@ -264,28 +293,32 @@ impl ExtraInfo {
             SCRIPTS_KEY,
             self.scripts.iter().map(|s| s.file_name()),
         )?;
-        dict.set_bool(
-            Some(&CefString::from(SHARED_TEXTURES_ENABLED_KEY)),
-            i32::from(self.shared_textures_enabled),
-        );
         write_string_list(
             &dict,
             WINDOW_DECORATION_OPTIONS_KEY,
             self.window_decoration_options.iter().map(|wd| wd.as_str()),
         )?;
-        if let Some(json) = self.device_profile_json {
-            dict.set_string(
-                Some(&CefString::from(DEVICE_PROFILE_JSON_KEY)),
-                Some(&CefString::from(json.as_str())),
-            );
-        }
+        CefBool::from(dict.set_bool(
+            Some(&CefString::from(SHARED_TEXTURES_ENABLED_KEY)),
+            CefBool::from(self.shared_textures_enabled).into(),
+        ))
+        .accepted()
+        .map_err(|Refused| ExtraInfoError::Rejected(SHARED_TEXTURES_ENABLED_KEY))?;
+        CefBool::from(dict.set_string(
+            Some(&CefString::from(DEVICE_PROFILE_JSON_KEY)),
+            Some(&CefString::from(self.device_profile_json.as_str())),
+        ))
+        .accepted()
+        .map_err(|Refused| ExtraInfoError::Rejected(DEVICE_PROFILE_JSON_KEY))?;
         if let Some(wd) = self.window_decorations {
-            dict.set_string(
+            CefBool::from(dict.set_string(
                 Some(&CefString::from(WINDOW_DECORATIONS_KEY)),
                 Some(&CefString::from(wd.as_str())),
-            );
+            ))
+            .accepted()
+            .map_err(|Refused| ExtraInfoError::Rejected(WINDOW_DECORATIONS_KEY))?;
         }
-        Some(dict)
+        Ok(dict)
     }
 
     pub(crate) fn functions(&self) -> &[NativeFunction] {
@@ -296,8 +329,8 @@ impl ExtraInfo {
         &self.scripts
     }
 
-    pub(crate) fn device_profile_json(&self) -> Option<&str> {
-        self.device_profile_json.as_deref()
+    pub(crate) fn device_profile_json(&self) -> &str {
+        &self.device_profile_json
     }
 
     pub(crate) const fn shared_textures_enabled(&self) -> bool {
@@ -315,82 +348,65 @@ impl ExtraInfo {
 
 fn read_typed_list<T>(
     dict: &DictionaryValue,
-    key: &str,
+    key: &'static str,
     parse: impl Fn(&str) -> Option<T>,
-) -> Vec<T> {
-    let Some(list) = dict.list(Some(&CefString::from(key))) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for i in 0..list.size() {
-        let value = userfree_to_string(&list.string(i));
-        if let Some(value) = parse(&value) {
-            out.push(value);
-        }
-    }
-    out
+) -> Result<Vec<T>, ExtraInfoError> {
+    let list = dict
+        .list(Some(&CefString::from(key)))
+        .ok_or(ExtraInfoError::Missing(key))?;
+    (0..list.size())
+        .map(|i| {
+            let value = userfree_to_string(&list.string(i))
+                .map_err(|source| ExtraInfoError::Text { key, source })?;
+            parse(&value).ok_or(ExtraInfoError::Unknown { key, value })
+        })
+        .collect()
 }
 
-fn read_string(dict: &DictionaryValue, key: &str) -> Option<String> {
-    let key = CefString::from(key);
-    if dict.has_key(Some(&key)) == 1 {
-        Some(userfree_to_string(&dict.string(Some(&key))))
-    } else {
-        None
+fn read_string(dict: &DictionaryValue, key: &'static str) -> Result<String, ExtraInfoError> {
+    let cef_key = CefString::from(key);
+    if CefBool::from(dict.has_key(Some(&cef_key))) == CefBool::False {
+        return Err(ExtraInfoError::Missing(key));
     }
+    userfree_to_string(&dict.string(Some(&cef_key)))
+        .map_err(|source| ExtraInfoError::Text { key, source })
 }
 
 fn write_string_list<'a>(
     dict: &DictionaryValue,
-    key: &str,
+    key: &'static str,
     values: impl IntoIterator<Item = &'a str>,
-) -> Option<()> {
-    let mut list = list_value_create()?;
+) -> Result<(), ExtraInfoError> {
+    let mut list = list_value_create().ok_or(ExtraInfoError::Uncreated)?;
     for (idx, value) in values.into_iter().enumerate() {
-        list.set_string(idx, Some(&CefString::from(value)));
+        CefBool::from(list.set_string(idx, Some(&CefString::from(value))))
+            .accepted()
+            .map_err(|Refused| ExtraInfoError::Rejected(key))?;
     }
-    dict.set_list(Some(&CefString::from(key)), Some(&mut list));
-    Some(())
+    CefBool::from(dict.set_list(Some(&CefString::from(key)), Some(&mut list)))
+        .accepted()
+        .map_err(|Refused| ExtraInfoError::Rejected(key))
 }
 
-/// Set the cached Jellyfin device-profile JSON. Called once at startup
-/// after mpv capabilities are queried. Returns silently if already set.
-///
-/// # Safety
-/// `json_utf8` must reference `len` valid UTF-8 bytes, or be null.
-pub unsafe fn jfn_cef_set_device_profile_json(json_utf8: *const c_char, len: usize) {
-    if json_utf8.is_null() || len == 0 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(json_utf8.cast::<u8>(), len) };
-    let s = match std::str::from_utf8(slice) {
-        Ok(s) => s.to_string(),
-        Err(_) => return,
-    };
-    let _ = DEVICE_PROFILE_JSON.set(s);
-}
-
-pub(crate) fn build_web(shared_textures_enabled: bool) -> ExtraInfo {
+pub(crate) fn build_web(
+    platform: &dyn jfn_platform_abi::Platform,
+    device_profile_json: &str,
+    shared_textures_enabled: bool,
+) -> ExtraInfo {
     let mut extra_info = ExtraInfo {
         functions: WEB_FUNCTIONS.to_vec(),
         scripts: WEB_SCRIPTS.to_vec(),
-        device_profile_json: None,
+        device_profile_json: device_profile_json.to_owned(),
         shared_textures_enabled,
         window_decorations: jfn_config::configured_window_decorations(),
         window_decoration_options: Vec::new(),
     };
-    if let Some(json) = DEVICE_PROFILE_JSON.get()
-        && !json.is_empty()
-    {
-        extra_info.device_profile_json = Some(json.clone());
-    }
-    if let Some(p) = jfn_platform_abi::try_lease()
-        && p.window_decorations_supported()
-    {
-        extra_info.window_decoration_options = p.window_decoration_options().iter().collect();
+    if platform.window_decorations_supported() {
+        extra_info.window_decoration_options =
+            platform.window_decoration_options().iter().collect();
     }
     extra_info.scripts.extend(
-        jfn_platform_abi::menu_scripts(MenuKind::Dropdown)
+        jfn_platform_abi::menu_scripts(platform, MenuKind::Dropdown)
             .iter()
             .copied()
             .map(InjectedScript::from_menu),

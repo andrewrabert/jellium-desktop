@@ -351,6 +351,7 @@ pub fn binding<Message>(backend: DisplayBackend, key_press: KeyPress) -> Option<
 
 /// A shell field. Every text field the shell overlay draws is one of these.
 pub struct Field<'a, Message> {
+    backend: DisplayBackend,
     id: Id,
     placeholder: &'a str,
     value: &'a str,
@@ -364,8 +365,14 @@ pub struct Field<'a, Message> {
 
 /// Every shell field carries an [`Id`]; there is no unnamed one.
 #[must_use]
-pub fn field<'a, Message>(id: Id, placeholder: &'a str, value: &'a str) -> Field<'a, Message> {
+pub fn field<'a, Message>(
+    backend: DisplayBackend,
+    id: Id,
+    placeholder: &'a str,
+    value: &'a str,
+) -> Field<'a, Message> {
     Field {
+        backend,
         id,
         placeholder,
         value,
@@ -590,10 +597,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Field<'_, Message> {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        let Some(lease) = jfn_platform_abi::try_lease() else {
-            return;
-        };
-        let backend = lease.platform().display();
+        let backend = self.backend;
         let state = tree.state.downcast_mut::<State>();
         state.bounds = layout.bounds();
         if state.take_operation_unfocus() {

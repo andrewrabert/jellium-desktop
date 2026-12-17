@@ -2,8 +2,6 @@
 //! heap workaround) and a VO wait loop that keeps the main CFRunLoop
 //! serviced while mpv brings its window up.
 
-use std::ffi::c_int;
-
 use jfn_platform_abi::{LocalBoxFuture, MpvHost, VoPump, VoWait, WindowDecorations};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
@@ -21,7 +19,9 @@ fn metal_has_mac2_family() -> bool {
     }
 }
 
-pub struct MacosMpvHost;
+pub struct MacosMpvHost {
+    pub(crate) playback: jfn_playback::CoordinatorHandle,
+}
 
 impl MpvHost for MacosMpvHost {
     fn prepare<'a>(
@@ -33,7 +33,12 @@ impl MpvHost for MacosMpvHost {
             // Used by mpv's macOS Cocoa Common to locate the bundle.
             let key = c"MPVBUNDLE";
             let val = c"true";
-            libc::setenv(key.as_ptr(), val.as_ptr(), 1);
+            if libc::setenv(key.as_ptr(), val.as_ptr(), 1) != 0 {
+                let refused = std::io::Error::last_os_error();
+                return Box::pin(std::future::ready(Err(
+                    jfn_platform_abi::PlatformInitError::backend("MPVBUNDLE", refused),
+                )));
+            }
 
             if metal_has_mac2_family() {
                 tracing::debug!(
@@ -43,7 +48,15 @@ impl MpvHost for MacosMpvHost {
             } else {
                 let key = c"MVK_CONFIG_USE_MTLHEAP";
                 let val = c"0";
-                libc::setenv(key.as_ptr(), val.as_ptr(), 1);
+                if libc::setenv(key.as_ptr(), val.as_ptr(), 1) != 0 {
+                    let refused = std::io::Error::last_os_error();
+                    return Box::pin(std::future::ready(Err(
+                        jfn_platform_abi::PlatformInitError::backend(
+                            "MVK_CONFIG_USE_MTLHEAP",
+                            refused,
+                        ),
+                    )));
+                }
                 tracing::info!(
                     target: "Platform",
                     "legacy Metal GPU without Mac2 family; disabled MoltenVK MTLHeap (MVK_CONFIG_USE_MTLHEAP=0)"
@@ -53,14 +66,15 @@ impl MpvHost for MacosMpvHost {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn run_vo_wait<'a>(&'a self, pump: &'a mut dyn VoPump) -> LocalBoxFuture<'a, ()> {
+    fn run_vo_wait<'a>(
+        &'a self,
+        pump: &'a mut dyn VoPump,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
-            unsafe {
-                jfn_mpv::api::jfn_mpv_set_wakeup_callback(
-                    crate::macos_mpv_wakeup_cb,
-                    std::ptr::null_mut(),
-                );
-            }
+            let mpv = self.playback.player().mpv().map_err(|error| {
+                jfn_platform_abi::PlatformInitError::backend("macOS mpv window wait", error)
+            })?;
+            mpv.set_wakeup_callback(crate::dispatch::wake_main_queue);
             // Wait in the main run loop: mpv's blocking wait would starve it.
             loop {
                 // Pump first: pumping after the check could consume the last wake.
@@ -70,17 +84,12 @@ impl MpvHost for MacosMpvHost {
                 }
                 crate::backend::macos_wait_for_source();
             }
-            jfn_mpv::api::jfn_mpv_clear_wakeup_callback();
+            mpv.set_wakeup_callback(|| {});
+            Ok(())
         })
     }
 
     fn logical_content_size(&self) -> Option<jfn_platform_abi::LogicalSize> {
-        let mut w: c_int = 0;
-        let mut h: c_int = 0;
-        if crate::init::jfn_macos_query_logical_content_size(&mut w, &mut h) {
-            Some(jfn_platform_abi::LogicalSize { w, h })
-        } else {
-            None
-        }
+        crate::init::logical_content_size()
     }
 }

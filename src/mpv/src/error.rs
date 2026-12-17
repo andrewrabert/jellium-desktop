@@ -18,6 +18,11 @@ impl Error {
         Self { code }
     }
 
+    #[must_use]
+    pub const fn uninitialized() -> Self {
+        Self::new(sys::mpv_error::MPV_ERROR_UNINITIALIZED)
+    }
+
     /// Human-readable error string from libmpv. Never null — libmpv falls
     /// back to "unknown error" for out-of-range codes.
     #[must_use]
@@ -43,6 +48,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Wrap a libmpv return code into `Result<()>`. libmpv contract: `>= 0` on
 /// success, negative on failure.
+///
+/// # Errors
+/// The mpv error `code` stands for.
 pub const fn check(code: i32) -> Result<()> {
     if code >= 0 {
         Ok(())

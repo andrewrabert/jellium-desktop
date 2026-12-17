@@ -5,9 +5,8 @@
 //! copies the data out so the caller can drop the loan immediately.
 
 use crate::log::LogLevel;
-use crate::node::Node;
+use crate::node::{DecodeError, Node, text_from_raw};
 use crate::sys;
-use std::ffi::CStr;
 
 /// User-assigned ID passed as `reply_userdata` to
 /// `mpv_observe_property`. Re-emitted on `Event::PropertyChange` so callers
@@ -57,33 +56,31 @@ impl PropertyValue {
     /// # Safety
     /// `p` must point to a valid `mpv_event_property` whose `data` (if
     /// non-null) matches the declared `format`.
-    #[must_use]
-    pub unsafe fn from_raw(p: *const sys::mpv_event_property) -> Self {
+    ///
+    /// # Errors
+    /// Fails when the payload has no owned Rust form.
+    pub unsafe fn from_raw(p: *const sys::mpv_event_property) -> Result<Self, DecodeError> {
         if p.is_null() {
-            return Self::None;
+            return Ok(Self::None);
         }
         let p = unsafe { &*p };
         if p.data.is_null() {
-            return Self::None;
+            return Ok(Self::None);
         }
-        match p.format {
+        Ok(match p.format {
             sys::mpv_format::MPV_FORMAT_FLAG => Self::Flag(unsafe { *(p.data as *const i32) } != 0),
             sys::mpv_format::MPV_FORMAT_INT64 => Self::Int(unsafe { *(p.data as *const i64) }),
             sys::mpv_format::MPV_FORMAT_DOUBLE => Self::Double(unsafe { *(p.data as *const f64) }),
             sys::mpv_format::MPV_FORMAT_STRING => unsafe {
                 let pp = p.data as *const *const std::os::raw::c_char;
-                let s = *pp;
-                if s.is_null() {
-                    Self::String(String::new())
-                } else {
-                    Self::String(CStr::from_ptr(s).to_string_lossy().into_owned())
-                }
+                Self::String(text_from_raw(*pp)?)
             },
             sys::mpv_format::MPV_FORMAT_NODE => {
-                Self::Node(unsafe { Node::from_raw(p.data as *const sys::mpv_node) })
+                Self::Node(unsafe { Node::from_raw(p.data as *const sys::mpv_node) }?)
             }
-            _ => Self::None,
-        }
+            sys::mpv_format::MPV_FORMAT_NONE => Self::None,
+            other => return Err(DecodeError::UnsupportedFormat(i64::from(other))),
+        })
     }
 }
 
@@ -96,6 +93,8 @@ pub struct LogMessage {
 
 /// Reply identifier carried by async command/property events.
 pub type ReplyUserdata = u64;
+
+pub const FIRE_AND_FORGET_REPLY: ReplyUserdata = 0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -145,22 +144,24 @@ impl Event {
     /// `ev` must reference a valid `mpv_event` returned by `mpv_wait_event`.
     /// All borrowed pointers are copied; the caller may invoke
     /// `mpv_wait_event` again immediately after this returns.
+    ///
+    /// # Errors
+    /// Fails when the event's payload has no owned Rust form.
     #[allow(clippy::unnecessary_cast)] // mpv_event_id::Type is i32 on windows, u32 on linux
-    #[must_use]
-    pub unsafe fn from_raw(ev: *const sys::mpv_event) -> Self {
+    pub unsafe fn from_raw(ev: *const sys::mpv_event) -> Result<Self, DecodeError> {
         if ev.is_null() {
-            return Self::None;
+            return Ok(Self::None);
         }
         let ev = unsafe { &*ev };
-        match ev.event_id {
+        Ok(match ev.event_id {
             sys::mpv_event_id::MPV_EVENT_NONE => Self::None,
             sys::mpv_event_id::MPV_EVENT_SHUTDOWN => Self::Shutdown,
             sys::mpv_event_id::MPV_EVENT_LOG_MESSAGE => unsafe {
                 let m = &*(ev.data as *const sys::mpv_event_log_message);
                 Self::LogMessage(LogMessage {
-                    prefix: cstr_to_string(m.prefix),
+                    prefix: text_from_raw(m.prefix)?,
                     level: LogLevel::from_raw(m.log_level),
-                    text: cstr_to_string(m.text),
+                    text: text_from_raw(m.text)?,
                 })
             },
             sys::mpv_event_id::MPV_EVENT_GET_PROPERTY_REPLY => unsafe {
@@ -168,12 +169,12 @@ impl Event {
                 let name = if p.is_null() {
                     String::new()
                 } else {
-                    cstr_to_string((*p).name)
+                    text_from_raw((*p).name)?
                 };
                 Self::GetPropertyReply {
                     reply: ev.reply_userdata,
                     error: ev.error,
-                    value: PropertyValue::from_raw(p),
+                    value: PropertyValue::from_raw(p)?,
                     name,
                 }
             },
@@ -193,11 +194,11 @@ impl Event {
             sys::mpv_event_id::MPV_EVENT_FILE_LOADED => Self::FileLoaded,
             sys::mpv_event_id::MPV_EVENT_CLIENT_MESSAGE => unsafe {
                 let m = &*(ev.data as *const sys::mpv_event_client_message);
-                let len = usize::try_from(m.num_args).unwrap_or(0);
+                let len = usize::try_from(m.num_args)?;
                 let mut args = Vec::with_capacity(len);
                 for i in 0..len {
                     let p = *m.args.add(i);
-                    args.push(cstr_to_string(p));
+                    args.push(text_from_raw(p)?);
                 }
                 Self::ClientMessage(args)
             },
@@ -210,12 +211,12 @@ impl Event {
                 let name = if p.is_null() {
                     String::new()
                 } else {
-                    cstr_to_string((*p).name)
+                    text_from_raw((*p).name)?
                 };
                 Self::PropertyChange {
                     id: ev.reply_userdata,
                     name,
-                    value: PropertyValue::from_raw(p),
+                    value: PropertyValue::from_raw(p)?,
                 }
             },
             sys::mpv_event_id::MPV_EVENT_QUEUE_OVERFLOW => Self::QueueOverflow,
@@ -223,18 +224,10 @@ impl Event {
                 let h = &*(ev.data as *const sys::mpv_event_hook);
                 Self::Hook {
                     reply: h.id,
-                    name: cstr_to_string(h.name),
+                    name: text_from_raw(h.name)?,
                 }
             },
             other => Self::Other(other as u32),
-        }
-    }
-}
-
-unsafe fn cstr_to_string(p: *const std::os::raw::c_char) -> String {
-    if p.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        })
     }
 }

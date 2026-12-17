@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::Inner;
+use super::accel::UnusableFrame;
 use crate::paint_scheduler::Verdict;
-use crate::platform_ops::{PaintFrame, PhysicalSize, Superseded};
+use jfn_platform_abi::PlatformError;
+use jfn_platform_abi::{PaintFrame, PhysicalSize, Superseded};
 
 impl Inner {
     pub(crate) fn view_size(&self) -> (i32, i32) {
@@ -32,23 +34,28 @@ impl Inner {
         w: i32,
         h: i32,
     ) {
-        if buffer.is_null() || w <= 0 || h <= 0 {
+        if buffer.is_null() {
+            self.surface()
+                .platform()
+                .failed(PlatformError::new("browser paint", UnusableFrame::NoPixels));
             return;
         }
-        let Some(len) = usize::try_from(w)
+        let len = usize::try_from(w)
             .ok()
             .and_then(|w| w.checked_mul(usize::try_from(h).ok()?))
             .and_then(|pixels| pixels.checked_mul(4))
-        else {
+            .filter(|len| *len > 0);
+        let Some(len) = len else {
+            self.surface().platform().failed(PlatformError::new(
+                "browser paint",
+                UnusableFrame::Size { w, h },
+            ));
             return;
         };
         let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
         let size = PhysicalSize { w, h };
         if is_popup {
-            if !matches!(
-                self.dropdown(),
-                crate::platform_ops::MenuDelivery::Composited
-            ) {
+            if !matches!(self.dropdown(), jfn_platform_abi::MenuDelivery::Composited) {
                 return;
             }
             let (popup_width, popup_height) = self.popup_rect();
@@ -84,17 +91,20 @@ impl Inner {
         info: &cef::AcceleratedPaintInfo,
     ) {
         if is_popup {
-            if !matches!(
-                self.dropdown(),
-                crate::platform_ops::MenuDelivery::Composited
-            ) {
+            if !matches!(self.dropdown(), jfn_platform_abi::MenuDelivery::Composited) {
                 return;
             }
             let (popup_width, popup_height) = self.popup_rect();
             // Acquire last: this dups a fd per plane, and every gate above drops
             // frames.
-            let Some(texture) = super::accel::acquire(info) else {
-                return;
+            let texture = match super::accel::acquire(info) {
+                Ok(texture) => texture,
+                Err(e) => {
+                    self.surface()
+                        .platform()
+                        .failed(PlatformError::new("browser accelerated paint", e));
+                    return;
+                }
             };
             let frame = PaintFrame::accelerated(self.frame_source(), texture);
             let _: Superseded = match self
@@ -108,8 +118,14 @@ impl Inner {
         }
         // Acquire last: this dups a fd per plane, and every gate above drops
         // frames.
-        let Some(texture) = super::accel::acquire(info) else {
-            return;
+        let texture = match super::accel::acquire(info) {
+            Ok(texture) => texture,
+            Err(e) => {
+                self.surface()
+                    .platform()
+                    .failed(PlatformError::new("browser accelerated paint", e));
+                return;
+            }
         };
         let navigation = self.witness_navigation();
         let frame = PaintFrame::accelerated(self.frame_source(), texture);

@@ -2,114 +2,100 @@
 
 use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 
 use x11rb::connection::Connection as X11rbConnection;
 use x11rb::cursor::Handle as X11rbCursorHandle;
+use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux as X11rbChangeWindowAttributesAux,
-    ConnectionExt as X11rbXprotoConnection,
+    ConnectionExt as X11rbXprotoConnection, Cursor, Window,
 };
 use x11rb::resource_manager::new_from_default;
 use x11rb::rust_connection::RustConnection;
 use xcb::{Xid, XidNew, x};
 use xkbcommon::xkb::{self, x11 as xkb_x11};
 
-use jfn_input::{
-    HistoryDirection, PointerFocus, jfn_input_dispatch_char, jfn_input_dispatch_history_nav,
-    jfn_input_dispatch_mouse_button, jfn_input_dispatch_mouse_leave, jfn_input_dispatch_mouse_move,
-    jfn_input_dispatch_scroll,
-};
-use jfn_linux_util::input::{compose_feed, compose_pending, jfn_input_dispatch_key_raw};
-use jfn_playback::shutdown::jfn_shutdown_subscribe;
+use jfn_input::{HistoryDirection, PointerFocus, Router};
+use jfn_linux_util::input::{Compose, ComposeError, jfn_input_dispatch_key_raw};
+use jfn_playback::Shutdown;
 
-use crate::conn_source::XcbSource;
+use crate::conn_source::{XcbSource, XcbSourceError};
+use crate::selection::{SelectionError, Selections};
+use crate::x11_state::{HostServices, PaintServices};
 
 use jfn_input::buttons;
 use jfn_linux_util::xkb::to_cef_mods;
-use jfn_platform_abi::ExtentError;
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::event_flags::{
     EVENTFLAG_LEFT_MOUSE_BUTTON, EVENTFLAG_MIDDLE_MOUSE_BUTTON, EVENTFLAG_RIGHT_MOUSE_BUTTON,
 };
+use jfn_platform_abi::{DetachError, ExtentError};
 
 const XKB_KEY_XF86BACK: u32 = 0x1008_ff26;
 const XKB_KEY_XF86FORWARD: u32 = 0x1008_ff27;
 
 #[derive(Clone)]
 pub struct CursorChannel {
-    tx: UnboundedSender<CursorShape>,
-    latest: Arc<AtomicU32>,
+    latest: watch::Sender<CursorShape>,
 }
 
 impl CursorChannel {
-    fn new() -> (Self, UnboundedReceiver<CursorShape>) {
-        let (tx, rx) = unbounded_channel();
-        let ch = Self {
-            tx,
-            latest: Arc::new(AtomicU32::new(
-                CursorShape::Pointer.as_raw().cast_unsigned(),
-            )),
-        };
-        (ch, rx)
+    fn new() -> (Self, watch::Receiver<CursorShape>) {
+        let (latest, shapes) = watch::channel(CursorShape::Pointer);
+        (Self { latest }, shapes)
     }
 
-    fn set(&self, shape: CursorShape) {
+    fn set(&self, shape: CursorShape) -> Result<(), InputError> {
         self.latest
-            .store(shape.as_raw().cast_unsigned(), Ordering::Release);
-        let _ = self.tx.send(shape);
+            .send(shape)
+            .map_err(|_| InputError::CursorClosed)
     }
 
-    fn resend_latest(&self) {
-        let shape = CursorShape::from_cef(self.latest.load(Ordering::Acquire).cast_signed())
-            .unwrap_or(CursorShape::Pointer);
-        let _ = self.tx.send(shape);
+    fn resend_latest(&self) -> Result<(), InputError> {
+        let shape = *self.latest.borrow();
+        self.set(shape)
     }
 }
 
 pub struct Handle {
-    join: Option<std::thread::JoinHandle<()>>,
-    cursor_join: Option<std::thread::JoinHandle<()>>,
-    input_join: Option<std::thread::JoinHandle<()>>,
-    cursor: Option<CursorChannel>,
-    dispatch: Option<UnboundedSender<QueuedInputEvent>>,
-    /// Stops the input loop the way the shutdown fan-out does. A stored
-    /// permit covers a loop that has not reached its wait yet.
+    join: std::thread::JoinHandle<Result<(), InputError>>,
+    cursor_join: std::thread::JoinHandle<Result<(), InputError>>,
+    input_join: std::thread::JoinHandle<Result<(), InputError>>,
+    cursor: CursorChannel,
+    dispatch: UnboundedSender<QueuedInputEvent>,
+    /// Ends the input loop. A stored permit covers a loop that has not reached
+    /// its wait yet.
     stop: Arc<Notify>,
 }
 
 impl Handle {
-    /// An error is the panic of one of the three threads.
-    pub fn join(&mut self) -> std::thread::Result<()> {
-        self.stop.notify_one();
+    pub fn set_cursor(&self, shape: CursorShape) -> Result<(), InputError> {
+        self.cursor.set(shape)
+    }
+
+    pub fn join(self) -> Result<(), DetachError> {
+        let Self {
+            join,
+            cursor_join,
+            input_join,
+            cursor,
+            dispatch,
+            stop,
+        } = self;
+        stop.notify_one();
         // The input thread is the producer for both channels, so it must be
         // gone before either sender drops — otherwise a queued event is lost.
-        let input = self
-            .join
-            .take()
-            .map_or(Ok(()), std::thread::JoinHandle::join);
-        self.cursor = None;
-        self.dispatch = None;
-        let cursor = self
-            .cursor_join
-            .take()
-            .map_or(Ok(()), std::thread::JoinHandle::join);
-        let dispatch = self
-            .input_join
-            .take()
-            .map_or(Ok(()), std::thread::JoinHandle::join);
-        input.and(cursor).and(dispatch)
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if self.join().is_err() {
-            eprintln!("[x11] an input thread panicked");
-        }
+        let input = DetachError::finished("X11 input", join.join());
+        drop(cursor);
+        drop(dispatch);
+        DetachError::first([
+            input,
+            DetachError::finished("X11 cursor", cursor_join.join()),
+            DetachError::finished("X11 input dispatch", input_join.join()),
+        ])
     }
 }
 
@@ -162,7 +148,11 @@ enum QueuedInputEvent {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum KeymapError {
+pub enum KeymapError {
+    #[error("no usable XKB extension")]
+    Extension,
+    #[error("no core keyboard device")]
+    Keyboard,
     #[error("no keymap for the xkb device")]
     Keymap,
     #[error("no keyboard state for the xkb device")]
@@ -170,13 +160,41 @@ enum KeymapError {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum InputError {
+pub enum InputError {
+    #[error("thread or runtime: {0}")]
+    Runtime(#[from] std::io::Error),
     #[error(transparent)]
     Keymap(#[from] KeymapError),
     #[error(transparent)]
     Extent(#[from] ExtentError),
     #[error("input dispatch thread gone")]
     DispatchClosed,
+    #[error("cursor thread gone")]
+    CursorClosed,
+    #[error("the input threads are not running")]
+    NotRunning,
+    #[error("input request: {0:?}")]
+    Request(#[from] xcb::ConnError),
+    #[error("input events: {0}")]
+    Source(#[from] XcbSourceError),
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
+    #[error(transparent)]
+    Compose(#[from] ComposeError),
+    #[error("cursor request: {0}")]
+    CursorRequest(#[from] ConnectionError),
+    #[error("cursor theme: {0}")]
+    CursorTheme(#[from] ReplyError),
+    #[error("cursor: {0}")]
+    Cursor(#[from] ReplyOrIdError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OverlayInputError {
+    #[error("selecting pointer events: {0:?}")]
+    Select(#[source] xcb::ProtocolError),
+    #[error("grabbing buttons: {0:?}")]
+    Grab(#[source] xcb::ProtocolError),
 }
 
 fn queue(
@@ -188,16 +206,15 @@ fn queue(
 
 struct State {
     conn: Arc<xcb::Connection>,
-    window: u32,
-    root: u32,
-    net_active_window: u32,
-    screen_num: i32,
+    host: Arc<HostServices>,
+    selections: Arc<Selections>,
     xkb_ctx: xkb::Context,
     xkb_kmap: Option<xkb::Keymap>,
     xkb_st: Option<xkb::State>,
     xkb_device_id: i32,
     xkb_base_event: u8,
     modifiers: u32,
+    compose: Compose,
 
     ptr_x: i32,
     ptr_y: i32,
@@ -209,7 +226,7 @@ struct State {
 
 unsafe impl Send for State {}
 
-fn setup_xkb(conn: &xcb::Connection, st: &mut State) -> bool {
+fn setup_xkb(conn: &xcb::Connection, st: &mut State) -> Result<(), KeymapError> {
     let mut major = 0u16;
     let mut minor = 0u16;
     let mut base_event = 0u8;
@@ -224,24 +241,24 @@ fn setup_xkb(conn: &xcb::Connection, st: &mut State) -> bool {
         &mut base_event,
         &mut base_error,
     ) {
-        return false;
+        return Err(KeymapError::Extension);
     }
     st.xkb_base_event = base_event;
 
     let device_id = xkb_x11::get_core_keyboard_device_id(conn);
     if device_id < 0 {
-        return false;
+        return Err(KeymapError::Keyboard);
     }
     st.xkb_device_id = device_id;
 
     let kmap =
         xkb_x11::keymap_new_from_device(&st.xkb_ctx, conn, device_id, xkb::KEYMAP_COMPILE_NO_FLAGS);
     if kmap.get_raw_ptr().is_null() {
-        return false;
+        return Err(KeymapError::Keymap);
     }
     let state = xkb_x11::state_new_from_device(&kmap, conn, device_id);
     if state.get_raw_ptr().is_null() {
-        return false;
+        return Err(KeymapError::State);
     }
     st.xkb_kmap = Some(kmap);
     st.xkb_st = Some(state);
@@ -266,7 +283,7 @@ fn setup_xkb(conn: &xcb::Connection, st: &mut State) -> bool {
         map: required_map,
         details: &[],
     });
-    true
+    Ok(())
 }
 
 fn update_keymap(conn: &xcb::Connection, st: &mut State) -> Result<(), KeymapError> {
@@ -296,26 +313,21 @@ const fn cef_modifiers(st: &State) -> u32 {
     st.modifiers | st.mouse_button_modifiers
 }
 
-/// The pointer position in the space the window's logical size names; the
-/// identity before the geometry thread has published an extent.
-fn view_point(x: i32, y: i32) -> Result<jfn_platform_abi::LogicalPoint, ExtentError> {
-    let extent = crate::x11_state::published_parent()
-        .map(|s| {
-            crate::scale::extent(
-                jfn_platform_abi::PhysicalSize {
-                    w: s.width,
-                    h: s.height,
-                },
-                s.scale,
-            )
-        })
-        .transpose()?;
-    let p = jfn_platform_abi::PhysicalPoint { x, y };
-    Ok(
-        extent.map_or(jfn_platform_abi::LogicalPoint { x: p.x, y: p.y }, |e| {
-            e.to_logical_point(p)
-        }),
-    )
+/// The pointer position in the space the window's logical size names.
+fn view_point(
+    host: &HostServices,
+    x: i32,
+    y: i32,
+) -> Result<jfn_platform_abi::LogicalPoint, ExtentError> {
+    let parent = host.parent.load();
+    let extent = crate::scale::extent(
+        jfn_platform_abi::PhysicalSize {
+            w: parent.width,
+            h: parent.height,
+        },
+        parent.scale,
+    )?;
+    Ok(extent.to_logical_point(jfn_platform_abi::PhysicalPoint { x, y }))
 }
 
 fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputError> {
@@ -363,7 +375,7 @@ fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputErro
     );
 
     if pressed && queued.is_ok() {
-        if let Some(text) = compose_feed(sym) {
+        if let Some(text) = st.compose.feed(sym) {
             queued = queue(
                 &st.dispatch,
                 QueuedInputEvent::Text {
@@ -371,7 +383,7 @@ fn handle_key(st: &mut State, detail: u8, pressed: bool) -> Result<(), InputErro
                     modifiers: st.modifiers,
                 },
             );
-        } else if !compose_pending() {
+        } else if !st.compose.pending() {
             let cp = xst.key_get_utf32(kc);
             if cp > 0 {
                 queued = queue(
@@ -406,7 +418,7 @@ fn handle_button(
     pressed: bool,
 ) -> Result<(), InputError> {
     let button = u32::from(detail);
-    let point = view_point(i32::from(event_x), i32::from(event_y));
+    let point = view_point(&st.host, i32::from(event_x), i32::from(event_y));
 
     if (4..=7).contains(&button) {
         if !pressed {
@@ -468,7 +480,7 @@ fn handle_button(
     };
     let point = point?;
     if pressed {
-        activate_parent(st);
+        activate_parent(st)?;
     }
     queue(
         &st.dispatch,
@@ -482,26 +494,23 @@ fn handle_button(
     )
 }
 
-fn activate_parent(st: &State) {
-    if st.root == 0 || st.net_active_window == 0 {
-        return;
-    }
+fn activate_parent(st: &State) -> Result<(), xcb::ConnError> {
     let ev = x::ClientMessageEvent::new(
-        x::Window::new(st.window),
-        x::Atom::new(st.net_active_window),
+        x::Window::new(st.host.toplevel),
+        x::Atom::new(st.host.atoms.net_active_window),
         x::ClientMessageData::Data32([2, 0, 0, 0, 0]),
     );
     st.conn.send_request(&x::SendEvent {
         propagate: false,
-        destination: x::SendEventDest::Window(x::Window::new(st.root)),
+        destination: x::SendEventDest::Window(x::Window::new(st.host.root)),
         event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_REDIRECT,
         event: &ev,
     });
-    let _ = st.conn.flush();
+    st.conn.flush()
 }
 
 fn handle_motion(st: &mut State, ev: &xcb::x::MotionNotifyEvent) -> Result<(), InputError> {
-    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
+    let point = view_point(&st.host, i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     st.ptr_x = point.x;
     st.ptr_y = point.y;
     queue(
@@ -515,8 +524,8 @@ fn handle_motion(st: &mut State, ev: &xcb::x::MotionNotifyEvent) -> Result<(), I
 }
 
 fn handle_enter(st: &mut State, ev: &xcb::x::EnterNotifyEvent) -> Result<(), InputError> {
-    st.cursor.resend_latest();
-    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
+    st.cursor.resend_latest()?;
+    let point = view_point(&st.host, i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     st.ptr_x = point.x;
     st.ptr_y = point.y;
     queue(
@@ -530,7 +539,7 @@ fn handle_enter(st: &mut State, ev: &xcb::x::EnterNotifyEvent) -> Result<(), Inp
 }
 
 fn handle_leave(st: &State, ev: &xcb::x::LeaveNotifyEvent) -> Result<(), InputError> {
-    let point = view_point(i32::from(ev.event_x()), i32::from(ev.event_y()))?;
+    let point = view_point(&st.host, i32::from(ev.event_x()), i32::from(ev.event_y()))?;
     queue(
         &st.dispatch,
         QueuedInputEvent::MouseLeave {
@@ -557,49 +566,39 @@ fn handle_xkb_state_notify(st: &mut State, ev: &xcb::xkb::StateNotifyEvent) {
 
 struct CursorState {
     conn: Arc<RustConnection>,
-    window: u32,
+    host: Arc<HostServices>,
     // Never freed: `load_cursor` caches by name and hands back the same id, so
     // freeing leaves a dangling id the next lookup would re-hand out.
-    cache: std::collections::HashMap<CursorShape, u32>,
-    cursor_handle: Option<X11rbCursorHandle>,
+    cache: std::collections::HashMap<CursorShape, Cursor>,
+    cursor_handle: X11rbCursorHandle,
 }
 
 unsafe impl Send for CursorState {}
 
-fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
+fn apply_cursor(st: &mut CursorState, shape: CursorShape) -> Result<(), InputError> {
     let conn = &st.conn;
     // Pointer sits over the grabbed overlay windows, so the cursor must be set on
     // them, not the mpv window beneath.
-    let windows = crate::x11_state::overlay_windows().as_ref().clone();
+    let windows = st.host.overlay_windows.load_full();
     if windows.is_empty() {
-        return;
+        return Ok(());
     }
 
     let cursor_id = if let Some(&id) = st.cache.get(&shape) {
         id
     } else {
         let id = if shape == CursorShape::None {
-            let Ok(pix) = conn.generate_id() else {
-                return;
-            };
-            let _ = conn.create_pixmap(1, pix, st.window, 1, 1);
-            let Ok(blank) = conn.generate_id() else {
-                let _ = conn.free_pixmap(pix);
-                return;
-            };
-            let _ = conn.create_cursor(blank, pix, pix, 0, 0, 0, 0, 0, 0, 0, 0);
-            let _ = conn.free_pixmap(pix);
+            let pix = conn.generate_id()?;
+            conn.create_pixmap(1, pix, st.host.toplevel, 1, 1)?;
+            let blank = conn.generate_id()?;
+            conn.create_cursor(blank, pix, pix, 0, 0, 0, 0, 0, 0, 0, 0)?;
+            conn.free_pixmap(pix)?;
             blank
         } else {
-            let Some(cursor_handle) = st.cursor_handle.as_ref() else {
-                return;
-            };
             let name = jfn_linux_util::cursor::icon_for(shape).name();
-            let Ok(id) = cursor_handle.load_cursor(&**conn, name) else {
-                return;
-            };
-            if id == 0 {
-                return;
+            let id = st.cursor_handle.load_cursor(&**conn, name)?;
+            if id == x11rb::NONE {
+                return Ok(());
             }
             id
         };
@@ -607,27 +606,16 @@ fn apply_cursor(st: &mut CursorState, shape: CursorShape) {
         id
     };
 
-    for w in &windows {
+    for w in windows.iter() {
         let aux = X11rbChangeWindowAttributesAux::new().cursor(cursor_id);
-        let _ = conn.change_window_attributes(*w, &aux);
+        conn.change_window_attributes(*w, &aux)?;
     }
-    let _ = conn.flush();
+    conn.flush()?;
+    Ok(())
 }
 
-/// Resolves once the process-wide shutdown has fanned out, including when it
-/// had already done so before the receiver was taken. Each X11 loop waits on
-/// its own receiver.
-pub async fn shutdown_fanned_out(shutdown: &mut watch::Receiver<bool>) {
-    if shutdown.wait_for(|fanned_out| *fanned_out).await.is_err() {
-        // No sender is left to announce a shutdown.
-        std::future::pending::<()>().await;
-    }
-}
-
-fn input_thread_body(mut st: State, stop: &Notify) {
-    if !setup_xkb(&st.conn.clone(), &mut st) {
-        eprintln!("[x11] xkb setup failed; key input disabled");
-    }
+fn input_thread_body(mut st: State, stop: &Notify, shutdown: &Shutdown) -> Result<(), InputError> {
+    setup_xkb(&st.conn.clone(), &mut st)?;
 
     // No STRUCTURE_NOTIFY here: window structure (geometry/map state) is watched
     // on a separate connection by the geometry thread. Select these events on
@@ -641,109 +629,72 @@ fn input_thread_body(mut st: State, stop: &Notify) {
         | x::EventMask::LEAVE_WINDOW
         | x::EventMask::FOCUS_CHANGE;
     st.conn.send_request(&x::ChangeWindowAttributes {
-        window: x::Window::new(st.window),
+        window: x::Window::new(st.host.toplevel),
         value_list: &[x::Cw::EventMask(mask)],
     });
-    if let Err(e) = st.conn.flush() {
-        eprintln!("[x11] input event mask flush failed: {e}");
-    }
-    crate::selection::install(&st.conn, st.screen_num);
+    st.conn.flush()?;
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[x11] failed to create input event loop: {e}");
-            return;
-        }
-    };
+        .build()?;
     runtime.block_on(async {
-        let mut shutdown = jfn_shutdown_subscribe();
-        let mut source = match XcbSource::new(st.conn.clone()) {
-            Ok(source) => source,
-            Err(e) => {
-                eprintln!("[x11] failed to register xcb event source: {e}");
-                return;
-            }
-        };
+        let mut source = XcbSource::new(st.conn.clone())?;
 
         loop {
             tokio::select! {
-                ev = source.next() => match ev {
-                    Ok(ev) => {
-                        if let Err(e) = handle_event(&mut st, ev) {
-                            tracing::error!(target: "x11::input", "input event: {e}");
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[x11] input event loop exited: {e}");
-                        break;
-                    }
-                },
-                () = shutdown_fanned_out(&mut shutdown) => break,
-                () = stop.notified() => break,
+                ev = source.next() => handle_event(&mut st, ev?)?,
+                () = shutdown.teardown() => return Ok(()),
+                () = stop.notified() => return Ok(()),
             }
         }
-    });
+    })
 }
 
-fn cursor_thread_body(screen_num: i32, window: u32, mut requests: UnboundedReceiver<CursorShape>) {
-    let Some(conn) = crate::x11_state::x11rb_conn() else {
-        return;
-    };
-    let cursor_handle = new_from_default(&*conn)
-        .map_err(|e| e.to_string())
-        .and_then(|db| {
-            X11rbCursorHandle::new(&*conn, screen_num as usize, &db)
-                .map_err(|e| e.to_string())?
-                .reply()
-                .map_err(|e| e.to_string())
-        })
-        .inspect_err(|e| eprintln!("[x11] x11rb cursor handle creation failed: {e}"))
-        .ok();
+fn cursor_thread_body(
+    host: Arc<HostServices>,
+    paint: &PaintServices,
+    mut shapes: watch::Receiver<CursorShape>,
+) -> Result<(), InputError> {
+    let conn = Arc::clone(&paint.control);
+    let resources = new_from_default(&*conn)?;
+    let cursor_handle = X11rbCursorHandle::new(&*conn, paint.screen.into(), &resources)?.reply()?;
 
     let mut st = CursorState {
         conn,
-        window,
+        host,
         cache: std::collections::HashMap::new(),
         cursor_handle,
     };
 
-    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[x11] failed to create cursor event loop: {e}");
-            return;
-        }
-    };
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(async {
-        while let Some(shape) = requests.recv().await {
-            apply_cursor(&mut st, shape);
+        while shapes.changed().await.is_ok() {
+            let shape = *shapes.borrow_and_update();
+            apply_cursor(&mut st, shape)?;
         }
-    });
+        Ok(())
+    })
 }
 
-fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
+fn dispatch_input_event(router: &Router, focus: &mut PointerFocus, ev: QueuedInputEvent) {
     match ev {
         QueuedInputEvent::KeyRaw {
             sym,
             native,
             modifiers,
             pressed,
-        } => jfn_input_dispatch_key_raw(sym, native, modifiers, pressed),
+        } => jfn_input_dispatch_key_raw(router, sym, native, modifiers, pressed),
         QueuedInputEvent::Char {
             cp,
             modifiers,
             native,
-        } => jfn_input_dispatch_char(cp, modifiers, native),
+        } => router.typed(cp, modifiers, native),
         QueuedInputEvent::Text { text, modifiers } => {
-            jfn_input::jfn_input_dispatch_text(&text, modifiers);
+            router.composed(&text, modifiers);
         }
-        QueuedInputEvent::HistoryNav { direction } => jfn_input_dispatch_history_nav(direction),
+        QueuedInputEvent::HistoryNav { direction } => router.history_nav(direction),
         QueuedInputEvent::KeyboardFocus { gained } => {
-            jfn_input::jfn_input_dispatch_keyboard_focus(c_int::from(gained));
+            router.keyboard_focus(c_int::from(gained));
         }
         QueuedInputEvent::MouseButton {
             code,
@@ -751,12 +702,12 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
             x,
             y,
             modifiers,
-        } => jfn_input_dispatch_mouse_button(code, pressed, window_point(x, y), modifiers),
+        } => router.mouse_button(code, pressed, window_point(x, y), modifiers),
         QueuedInputEvent::MouseMove { x, y, modifiers } => {
-            jfn_input_dispatch_mouse_move(focus, window_point(x, y), modifiers);
+            router.mouse_move(focus, window_point(x, y), modifiers);
         }
         QueuedInputEvent::MouseLeave { x, y, modifiers } => {
-            jfn_input_dispatch_mouse_leave(focus, window_point(x, y), modifiers);
+            router.mouse_leave(focus, window_point(x, y), modifiers);
         }
         QueuedInputEvent::Scroll {
             x,
@@ -764,24 +715,22 @@ fn dispatch_input_event(focus: &mut PointerFocus, ev: QueuedInputEvent) {
             dx,
             dy,
             modifiers,
-        } => jfn_input_dispatch_scroll(window_point(x, y), dx, dy, modifiers),
+        } => router.scroll(window_point(x, y), dx, dy, modifiers),
     }
 }
 
-fn input_dispatch_thread_body(mut events: UnboundedReceiver<QueuedInputEvent>) {
-    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[x11] failed to create input dispatch event loop: {e}");
-            return;
-        }
-    };
+fn input_dispatch_thread_body(
+    router: &Router,
+    mut events: UnboundedReceiver<QueuedInputEvent>,
+) -> Result<(), InputError> {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut focus = PointerFocus::new();
     runtime.block_on(async {
         while let Some(ev) = events.recv().await {
-            dispatch_input_event(&mut focus, ev);
+            dispatch_input_event(router, &mut focus, ev);
         }
     });
+    Ok(())
 }
 
 /// A focus change the window itself took or lost. A `NotifyGrab` or
@@ -819,22 +768,10 @@ fn handle_event(st: &mut State, ev: xcb::Event) -> Result<(), InputError> {
         Event::X(x::Event::MotionNotify(e)) => handle_motion(st, &e),
         Event::X(x::Event::FocusIn(e)) => handle_focus(st, e.mode(), e.detail(), true),
         Event::X(x::Event::FocusOut(e)) => handle_focus(st, e.mode(), e.detail(), false),
-        Event::X(x::Event::SelectionRequest(e)) => {
-            if let Some(selections) = crate::selection::selections() {
-                selections.on_selection_request(&e);
-            }
-            Ok(())
-        }
-        Event::X(x::Event::SelectionNotify(e)) => {
-            if let Some(selections) = crate::selection::selections() {
-                selections.on_selection_notify(&e);
-            }
-            Ok(())
-        }
+        Event::X(x::Event::SelectionRequest(e)) => Ok(st.selections.on_selection_request(&e)?),
+        Event::X(x::Event::SelectionNotify(e)) => Ok(st.selections.on_selection_notify(&e)?),
         Event::X(x::Event::SelectionClear(e)) => {
-            if let Some(selections) = crate::selection::selections() {
-                selections.on_selection_clear(&e);
-            }
+            st.selections.on_selection_clear(&e);
             Ok(())
         }
         Event::X(x::Event::EnterNotify(e)) => handle_enter(st, &e),
@@ -857,27 +794,27 @@ fn handle_event(st: &mut State, ev: xcb::Event) -> Result<(), InputError> {
     }
 }
 
-pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
-    let Some(conn) = crate::x11_state::xcb_conn() else {
-        eprintln!("[x11] xcb input connection unavailable");
-        return None;
-    };
-    let (cursor, cursor_requests) = CursorChannel::new();
+/// Any of the threads failing requests the shutdown.
+pub fn start(
+    host: Arc<HostServices>,
+    paint: Arc<PaintServices>,
+    selections: Arc<Selections>,
+    router: Arc<Router>,
+    shutdown: &Shutdown,
+) -> Result<Handle, InputError> {
+    let (cursor, cursor_shapes) = CursorChannel::new();
     let (dispatch, dispatch_events) = unbounded_channel();
-    let (root, net_active_window) =
-        crate::x11_state::host().map_or((0, 0), |h| (h.root, h.atoms.net_active_window));
     let st = State {
-        conn,
-        window: parent,
-        root,
-        net_active_window,
-        screen_num,
+        conn: Arc::clone(&paint.input),
+        host: Arc::clone(&host),
+        selections,
         xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb_kmap: None,
         xkb_st: None,
         xkb_device_id: -1,
         xkb_base_event: 0,
         modifiers: 0,
+        compose: Compose::for_locale()?,
         ptr_x: 0,
         ptr_y: 0,
         mouse_button_modifiers: 0,
@@ -885,47 +822,40 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
         dispatch: dispatch.clone(),
     };
 
-    let input_join = match std::thread::Builder::new()
+    let input_join = std::thread::Builder::new()
         .name("jfn-x11-input-dispatch".into())
-        .spawn(move || input_dispatch_thread_body(dispatch_events))
-    {
-        Ok(j) => j,
-        Err(e) => {
-            eprintln!("[x11] failed to spawn input dispatch thread: {e}");
-            return None;
-        }
-    };
+        .spawn({
+            let shutdown = shutdown.clone();
+            move || {
+                input_dispatch_thread_body(&router, dispatch_events)
+                    .inspect_err(|_| shutdown.request())
+            }
+        })?;
 
-    let cursor_join = match std::thread::Builder::new()
+    let cursor_join = std::thread::Builder::new()
         .name("jfn-x11-cursor".into())
-        .spawn(move || cursor_thread_body(screen_num, parent, cursor_requests))
-    {
-        Ok(j) => j,
-        Err(e) => {
-            eprintln!("[x11] failed to spawn cursor thread: {e}");
-            return None;
-        }
-    };
+        .spawn({
+            let shutdown = shutdown.clone();
+            move || {
+                cursor_thread_body(host, &paint, cursor_shapes).inspect_err(|_| shutdown.request())
+            }
+        })?;
 
     let stop = Arc::new(Notify::new());
     let loop_stop = stop.clone();
-    let join = match std::thread::Builder::new()
+    let join = std::thread::Builder::new()
         .name("jfn-x11-input".into())
-        .spawn(move || input_thread_body(st, &loop_stop))
-    {
-        Ok(j) => j,
-        Err(e) => {
-            eprintln!("[x11] failed to spawn input thread: {e}");
-            return None;
-        }
-    };
+        .spawn({
+            let shutdown = shutdown.clone();
+            move || input_thread_body(st, &loop_stop, &shutdown).inspect_err(|_| shutdown.request())
+        })?;
 
-    Some(Handle {
-        join: Some(join),
-        cursor_join: Some(cursor_join),
-        input_join: Some(input_join),
-        cursor: Some(cursor),
-        dispatch: Some(dispatch),
+    Ok(Handle {
+        join,
+        cursor_join,
+        input_join,
+        cursor,
+        dispatch,
         stop,
     })
 }
@@ -936,10 +866,7 @@ pub fn start(screen_num: i32, parent: u32) -> Option<Handle> {
 /// because only one client may select `ButtonPress` on a window and the WM may
 /// already hold it — a grab is independent of selection and cannot conflict.
 /// Must use the same xcb connection the input thread polls.
-pub fn grab_overlay_input(window: u32) {
-    let Some(conn) = crate::x11_state::xcb_conn() else {
-        return;
-    };
+pub fn grab_overlay_input(conn: &xcb::Connection, window: Window) -> Result<(), OverlayInputError> {
     let w = x::Window::new(window);
     let mask =
         x::EventMask::POINTER_MOTION | x::EventMask::ENTER_WINDOW | x::EventMask::LEAVE_WINDOW;
@@ -960,16 +887,8 @@ pub fn grab_overlay_input(window: u32) {
         button: x::ButtonIndex::Any,
         modifiers: x::ModMask::ANY,
     });
-    if let Err(e) = conn.check_request(attr_cookie) {
-        tracing::error!(target: "x11::input", "grab_overlay_input: select events on 0x{window:x} failed: {e:?}");
-    }
-    if let Err(e) = conn.check_request(grab_cookie) {
-        tracing::error!(target: "x11::input", "grab_overlay_input: GrabButton on 0x{window:x} failed: {e:?}");
-    }
-}
-
-pub fn set_cursor(handle: &Handle, shape: CursorShape) {
-    if let Some(cursor) = handle.cursor.as_ref() {
-        cursor.set(shape);
-    }
+    conn.check_request(attr_cookie)
+        .map_err(OverlayInputError::Select)?;
+    conn.check_request(grab_cookie)
+        .map_err(OverlayInputError::Grab)
 }

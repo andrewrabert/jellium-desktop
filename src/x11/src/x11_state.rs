@@ -1,13 +1,62 @@
-use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
-use jfn_compositor_core::transition::TransitionGate;
+use arc_swap::ArcSwap;
+use jfn_gpu_paint::WindowTarget;
 use memmap2::MmapMut;
+use x11rb::errors::ConnectError;
 use x11rb::protocol::shm;
+use x11rb::protocol::sync::Counter;
+use x11rb::protocol::xproto::{Atom, Colormap, Visualid, Window};
 use x11rb::rust_connection::RustConnection;
+
+use crate::paint::PaintTier;
+
+/// The X server of the user's session, as `DISPLAY` names it before the mpv
+/// proxy repoints the variable at itself.
+#[derive(Clone, Debug)]
+pub struct RealDisplay(Option<String>);
+
+impl RealDisplay {
+    pub fn from_env() -> Self {
+        Self(std::env::var("DISPLAY").ok())
+    }
+
+    pub fn connect(&self) -> Result<(RustConnection, usize), ConnectError> {
+        RustConnection::connect(self.0.as_deref())
+    }
+}
+
+/// The number of a screen on the display, counted from 0.
+#[derive(Copy, Clone, Debug)]
+pub struct ScreenNumber(u8);
+
+impl TryFrom<usize> for ScreenNumber {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(index: usize) -> Result<Self, Self::Error> {
+        Ok(Self(u8::try_from(index)?))
+    }
+}
+
+impl From<ScreenNumber> for usize {
+    fn from(screen: ScreenNumber) -> Self {
+        Self::from(screen.0)
+    }
+}
+
+impl From<ScreenNumber> for i32 {
+    fn from(screen: ScreenNumber) -> Self {
+        Self::from(screen.0)
+    }
+}
+
+impl std::fmt::Display for ScreenNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Owns one MIT-SHM segment plus its mapping. Two per surface so the renderer
 /// can double-buffer.
@@ -68,57 +117,83 @@ impl Default for ShmBuffer {
 
 #[derive(Copy, Clone)]
 pub struct Atoms {
-    pub net_wm_window_type: u32,
-    pub net_wm_window_type_normal: u32,
-    pub net_wm_state: u32,
-    pub net_wm_state_skip_taskbar: u32,
-    pub net_wm_state_skip_pager: u32,
-    pub net_wm_state_fullscreen: u32,
-    pub net_wm_state_maximized_vert: u32,
-    pub net_wm_state_maximized_horz: u32,
-    pub wm_protocols: u32,
-    pub wm_delete_window: u32,
-    // Consumed by the Phase 3 `_NET_WM_SYNC_REQUEST` handshake.
-    pub net_wm_sync_request: u32,
-    pub net_wm_sync_request_counter: u32,
-    pub cardinal: u32,
-    pub motif_wm_hints: u32,
-    pub net_active_window: u32,
-    pub clipboard: u32,
-    pub primary: u32,
-    pub targets: u32,
-    pub timestamp: u32,
-    pub utf8_string: u32,
-    pub text: u32,
-    pub text_plain_utf8: u32,
-    pub incr: u32,
+    pub net_wm_window_type: Atom,
+    pub net_wm_window_type_normal: Atom,
+    pub net_wm_state: Atom,
+    pub net_wm_state_skip_taskbar: Atom,
+    pub net_wm_state_skip_pager: Atom,
+    pub net_wm_state_fullscreen: Atom,
+    pub net_wm_state_maximized_vert: Atom,
+    pub net_wm_state_maximized_horz: Atom,
+    pub wm_protocols: Atom,
+    pub wm_delete_window: Atom,
+    pub net_wm_sync_request: Atom,
+    pub net_wm_sync_request_counter: Atom,
+    pub cardinal: Atom,
+    pub motif_wm_hints: Atom,
+    pub net_active_window: Atom,
+    pub clipboard: Atom,
+    pub primary: Atom,
+    pub targets: Atom,
+    pub timestamp: Atom,
+    pub utf8_string: Atom,
+    pub text: Atom,
+    pub text_plain_utf8: Atom,
+    pub incr: Atom,
     /// The property a conversion is delivered into.
-    pub jfn_selection: u32,
+    pub jfn_selection: Atom,
 }
 
-/// Immutable host-window facts, set once by [`crate::lifecycle::ensure_host_window`].
+#[derive(Copy, Clone, Debug)]
+pub enum ResizeSync {
+    Unadvertised,
+    Advertised { counter: Counter },
+}
+
+/// The app's host window on the real display, and the geometry the geometry
+/// thread last published for it.
 pub struct HostServices {
-    pub screen_num: i32,
-    pub root: u32,
+    pub screen: ScreenNumber,
+    pub root: Window,
     /// App-owned WM-managed top-level; carries the identity/title and owns
     /// fullscreen.
-    pub toplevel: u32,
+    pub toplevel: Window,
     /// App-owned child of [`Self::toplevel`] filling its client area at the
     /// bottom of the stack; mpv embeds into it via `--wid`.
-    pub video_host: u32,
+    pub video_host: Window,
     pub atoms: Atoms,
-    /// `XSync` counter advertised via `_NET_WM_SYNC_REQUEST_COUNTER`, or 0 when the
-    /// full handshake could not be established (then the protocol is NOT
-    /// advertised and resizes degrade to same-pass chase).
-    pub sync_counter: u32,
+    pub sync: ResizeSync,
+    pub parent: ArcSwap<PublishedParent>,
+    /// Bottom-to-top live overlay windows, republished by the geometry thread
+    /// on every create/destroy for the cursor thread.
+    pub overlay_windows: ArcSwap<Vec<Window>>,
 }
 
-/// Immutable visual facts, set once by [`crate::lifecycle::init`] once the ARGB
-/// visual is found. The composite tier is not here — [`crate::paint`] owns it.
+/// What overlays are painted with: the connections they are drawn over, the
+/// visual their windows have and the tier their frames take.
 pub struct PaintServices {
-    pub argb_visual: u32,
+    pub tier: PaintTier,
+    pub screen: ScreenNumber,
+    /// Carries the content requests, the cursor and fullscreen.
+    pub control: Arc<RustConnection>,
+    /// Carries input, the selections and the GPU swapchains.
+    pub input: Arc<xcb::Connection>,
+    pub argb_visual: Visualid,
     pub argb_depth: u8,
-    pub colormap: u32,
+    pub colormap: Colormap,
+}
+
+impl PaintServices {
+    /// The swapchain target `window` is, or `None` when the input connection
+    /// has no native handle.
+    pub fn window_target(&self, window: Window) -> Option<WindowTarget> {
+        Some(WindowTarget::Xcb {
+            connection: NonNull::new(self.input.get_raw_conn().cast::<c_void>())?,
+            window,
+            screen: self.screen.into(),
+            visual: self.argb_visual,
+        })
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -132,114 +207,6 @@ pub struct PublishedParent {
     pub scale: jfn_platform_abi::Scale,
 }
 
-static HOST: OnceLock<HostServices> = OnceLock::new();
-static PAINT: OnceLock<PaintServices> = OnceLock::new();
-static PARENT: OnceLock<ArcSwapOption<PublishedParent>> = OnceLock::new();
-/// Bottom-to-top live overlay window ids, republished by the geometry thread on
-/// every create/destroy so the cursor thread can target them lock-free.
-static OVERLAY_WINDOWS: OnceLock<ArcSwap<Vec<u32>>> = OnceLock::new();
-
-/// Resize transition gate. Drops stale-size frames during a resize so the last
-/// good frame holds. Small dedicated lock (the [`TransitionGate`] is a pure
-/// value type).
-pub static GATE: Mutex<TransitionGate> = Mutex::new(TransitionGate::new());
-
-/// X11's resize-transition gate: it captures the published parent size when a
-/// transition begins, so a stale-size frame is dropped until the window
-/// settles.
-pub struct X11ResizeGate;
-
-pub static X11_RESIZE_GATE: X11ResizeGate = X11ResizeGate;
-
-impl jfn_platform_abi::ResizeGate for X11ResizeGate {
-    fn begin(&self) {
-        let Some(parent) = published_parent() else {
-            tracing::warn!(target: "Platform", "no published geometry; nothing to gate");
-            return;
-        };
-        GATE.lock().begin_capturing((parent.width, parent.height));
-    }
-
-    /// Ends the gate only; the geometry thread is the sole owner of overlay
-    /// structure, so nothing is re-applied here.
-    fn end(&self) {
-        GATE.lock().end();
-    }
-
-    fn in_transition(&self) -> bool {
-        GATE.lock().in_transition()
-    }
-
-    fn set_expected(&self, size: jfn_platform_abi::PhysicalSize) {
-        GATE.lock().set_expected((size.w, size.h));
-    }
-}
-
-static CONN: OnceLock<Arc<xcb::Connection>> = OnceLock::new();
-pub static X11RB_CONN: OnceLock<Arc<RustConnection>> = OnceLock::new();
-
-pub fn set_host_services(h: HostServices) -> bool {
-    HOST.set(h).is_ok()
-}
-
-pub fn host() -> Option<&'static HostServices> {
-    HOST.get()
-}
-
-pub fn set_paint_services(p: PaintServices) -> bool {
-    PAINT.set(p).is_ok()
-}
-
-pub fn paint() -> Option<&'static PaintServices> {
-    PAINT.get()
-}
-
-fn parent_cell() -> &'static ArcSwapOption<PublishedParent> {
-    PARENT.get_or_init(ArcSwapOption::empty)
-}
-
-pub fn publish_parent(parent: PublishedParent) {
-    parent_cell().store(Some(Arc::new(parent)));
-}
-
-/// Lock-free read of the latest published parent geometry. `None` until the
-/// geometry thread has published one.
-pub fn published_parent() -> Option<Arc<PublishedParent>> {
-    parent_cell().load_full()
-}
-
-fn overlay_windows_cell() -> &'static ArcSwap<Vec<u32>> {
-    OVERLAY_WINDOWS.get_or_init(|| ArcSwap::from_pointee(Vec::new()))
-}
-
-/// Publish the live overlay window ids. Called only by the geometry thread.
-pub fn publish_overlay_windows(windows: Vec<u32>) {
-    overlay_windows_cell().store(Arc::new(windows));
-}
-
-/// Lock-free read of the live overlay window ids.
-pub fn overlay_windows() -> Arc<Vec<u32>> {
-    overlay_windows_cell().load_full()
-}
-
-pub fn open_xcb_connection() -> Result<Arc<xcb::Connection>, String> {
-    let conn = xcb::Connection::connect(None)
-        .map(|(conn, _)| Arc::new(conn))
-        .map_err(|e| format!("{e:?}"))?;
-    CONN.set(conn.clone())
-        .map_err(|_| "xcb connection already initialized".to_string())?;
-    Ok(conn)
-}
-
-pub fn xcb_conn() -> Option<Arc<xcb::Connection>> {
-    CONN.get().cloned()
-}
-
-pub fn x11rb_conn() -> Option<Arc<RustConnection>> {
-    X11RB_CONN.get().cloned()
-}
-
-pub fn raw_xcb_connection() -> Option<NonNull<c_void>> {
-    let conn = CONN.get()?;
-    NonNull::new(conn.get_raw_conn().cast::<c_void>())
-}
+#[derive(Debug, thiserror::Error)]
+#[error("already initialized")]
+pub struct AlreadyInitialized;

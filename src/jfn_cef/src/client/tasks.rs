@@ -8,6 +8,7 @@ use super::Inner;
 use crate::frame_rate::FrameRate;
 use crate::ui_task::{UiTaskRejected, post_ui, post_ui_delayed};
 use crate::web_overlay::CloseDeliveryError;
+use jfn_platform_abi::PlatformError;
 
 #[derive(Clone)]
 struct ApplyResizeTask {
@@ -34,11 +35,10 @@ impl cef::ImplTask for ApplyResizeTask {
             .session
             .dispatch(|| self.inner.apply_pending_resize())
         {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("pending resize: {e}"),
-            );
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("pending resize", e));
         }
     }
 
@@ -127,7 +127,16 @@ impl cef::rc::Rc for PasteJsTask {
 
 impl cef::ImplTask for PasteJsTask {
     fn execute(&self) {
-        let text = jfn_js_json::to_js_json(&self.text).unwrap_or_else(|| "\"\"".to_string());
+        let text = match jfn_js_json::to_js_json(&self.text) {
+            Ok(text) => text,
+            Err(e) => {
+                self.inner
+                    .surface()
+                    .platform()
+                    .failed(PlatformError::new("paste", e));
+                return;
+            }
+        };
         let js = format!("document.execCommand('insertText',false,{text});");
         self.inner
             .session
@@ -178,15 +187,19 @@ impl cef::ImplTask for CloseTask {
     fn execute(&self) {
         // One step on TID_UI: hide, wait for the Hidden commit to land,
         // close. No other UI-thread work runs in between.
-        let _ = self
-            .inner
+        self.inner
             .surface()
             .set_visibility(&self.inner.session, jfn_platform_abi::Visibility::Hidden);
         self.inner.menu_reset();
         self.inner.close_browser_force();
         let delivered = self.delivered.lock().take();
-        if let Some(delivered) = delivered {
-            let _ = delivered.send(());
+        if let Some(delivered) = delivered
+            && delivered.send(()).is_err()
+        {
+            self.inner.surface().platform().failed(PlatformError::new(
+                "web overlay close",
+                CloseDeliveryError::Abandoned,
+            ));
         }
     }
 
@@ -200,12 +213,8 @@ impl cef::ImplTask for CloseTask {
 /// accepts the task and then cancels it, the dropped reply sender reports that.
 /// If the task is delivered, this waits for the client's owner channel to
 /// close, which happens after `OnBeforeClose`.
-pub async fn post_close_and_wait(
-    inner: Arc<Inner>,
-    deadline: std::time::Instant,
-) -> Result<(), CloseDeliveryError> {
+pub async fn post_close_and_wait(inner: Arc<Inner>) -> Result<(), CloseDeliveryError> {
     let owner_disconnected = inner.owner_disconnection();
-    let session = Arc::clone(&inner.session);
     let (delivered, delivery) = oneshot::channel();
     let accepted = {
         let mut task = cef::Task::new(CloseTask {
@@ -218,24 +227,18 @@ pub async fn post_close_and_wait(
     if !accepted {
         return Err(CloseDeliveryError::PostRejected);
     }
-    wait_for_close(&session, delivery, owner_disconnected, deadline).await
+    wait_for_close(delivery, owner_disconnected).await
 }
 
 async fn wait_for_close(
-    session: &crate::runtime::Session,
     delivery: oneshot::Receiver<()>,
     owner_disconnected: UnboundedSender<Infallible>,
-    deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
-    match session.wait_until(deadline, delivery).await {
-        None => return Err(CloseDeliveryError::Timeout("close delivery")),
-        Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
-        Some(Ok(())) => {}
-    }
-    session
-        .wait_until(deadline, owner_disconnected.closed())
+    delivery
         .await
-        .ok_or(CloseDeliveryError::Timeout("browser owner release"))
+        .map_err(|_| CloseDeliveryError::TaskCanceled)?;
+    owner_disconnected.closed().await;
+    Ok(())
 }
 
 #[derive(Clone)]

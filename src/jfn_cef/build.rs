@@ -25,7 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dirty = std::env::var("JFN_GIT_DIRTY").as_deref() == Ok("1");
             (h, dirty)
         }
-        _ => git_info(repo_root),
+        Ok(_) | Err(std::env::VarError::NotPresent) => git_info(repo_root)?,
+        Err(error) => return Err(error.into()),
     };
     let version_full = if !version.contains('-') || git_hash.is_empty() {
         version.to_string()
@@ -35,35 +36,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("{version}+{git_hash}")
     };
     println!("cargo:rustc-env=JFN_APP_VERSION_FULL={version_full}");
-    track_git_refs(repo_root);
+    track_git_refs(repo_root)?;
 
     let web_dir = repo_root.join("src").join("web");
-    for entry in std::fs::read_dir(&web_dir)?.flatten() {
-        let p = entry.path();
+    for entry in std::fs::read_dir(&web_dir)? {
+        let p = entry?.path();
         println!("cargo:rerun-if-changed={}", p.display());
     }
     Ok(())
 }
 
 /// Fallback for bare `cargo build` (no xtask). Empty hash when there is no repo.
-fn git_info(repo_root: &std::path::Path) -> (String, bool) {
-    let Ok(repo) = gix::discover(repo_root) else {
-        return (String::new(), false);
-    };
-    let hash = repo
-        .head_id()
-        .ok()
-        .map_or_default(|id| id.to_hex_with_len(7).to_string());
-    let dirty = repo.is_dirty().unwrap_or(false);
-    (hash, dirty)
+fn git_info(repo_root: &std::path::Path) -> Result<(String, bool), Box<dyn std::error::Error>> {
+    if !repo_root.join(".git").try_exists()? {
+        return Ok((String::new(), false));
+    }
+    let repo = gix::discover(repo_root)?;
+    let hash = repo.head_id()?.to_hex_with_len(7).to_string();
+    Ok((hash, repo.is_dirty()?))
 }
 
 /// Re-run when HEAD moves. `git_dir` holds HEAD; `common_dir` holds refs/packed-refs
 /// (they differ under a linked worktree).
-fn track_git_refs(repo_root: &std::path::Path) {
-    let Ok(repo) = gix::discover(repo_root) else {
-        return;
-    };
+fn track_git_refs(repo_root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !repo_root.join(".git").try_exists()? {
+        return Ok(());
+    }
+    let repo = gix::discover(repo_root)?;
     println!(
         "cargo:rerun-if-changed={}",
         repo.git_dir().join("HEAD").display()
@@ -72,11 +71,12 @@ fn track_git_refs(repo_root: &std::path::Path) {
         "cargo:rerun-if-changed={}",
         repo.common_dir().join("packed-refs").display()
     );
-    if let Ok(Some(r)) = repo.head_ref() {
+    if let Some(r) = repo.head_ref()? {
         let name = r.name().as_bstr().to_string();
         println!(
             "cargo:rerun-if-changed={}",
             repo.common_dir().join(name).display()
         );
     }
+    Ok(())
 }

@@ -1,13 +1,94 @@
-use jfn_platform_abi::{LocalBoxFuture, MpvHost, WindowDecorations};
+use std::sync::{Arc, OnceLock};
 
+use jfn_compositor_core::transition::TransitionGate;
+use jfn_platform_abi::{
+    BootGeometry, LocalBoxFuture, MpvHost, PlatformInitError, WindowDecorations,
+};
+use jfn_playback::CoordinatorHandle;
+use parking_lot::Mutex;
+
+use crate::lifecycle::{AppWindow, HostWindowError};
+use crate::mpv_proxy::{MpvProxy, SharedEmbed};
+use crate::paint::PaintTier;
+use crate::paint_override::X11PaintOverride;
+use crate::registry::Overlays;
+use crate::x11_state::{AlreadyInitialized, HostServices, RealDisplay};
+
+/// Hosts mpv on X11: owns the app's window, which mpv embeds into, and the
+/// proxy mpv reaches the X server through.
 pub struct X11MpvHost {
     /// The shared runtime: the proxy's accept loop is a task on it.
     rt: tokio::runtime::Handle,
+    playback: CoordinatorHandle,
+    overlays: Arc<Overlays>,
+    display: RealDisplay,
+    paint_override: Option<X11PaintOverride>,
+    paint_tier: OnceLock<PaintTier>,
+    embed: Arc<SharedEmbed>,
+    /// `Some` from [`MpvHost::prepare`] until the cleanup.
+    pub(crate) proxy: Mutex<Option<MpvProxy>>,
+    pub(crate) boot: Mutex<Option<BootGeometry>>,
+    window: OnceLock<AppWindow>,
+    /// Drops stale-size frames during a resize so the last good frame holds.
+    pub(crate) resize: Mutex<TransitionGate>,
 }
 
 impl X11MpvHost {
-    pub(crate) fn new(rt: &tokio::runtime::Handle) -> Self {
-        Self { rt: rt.clone() }
+    pub(crate) fn new(
+        rt: &tokio::runtime::Handle,
+        playback: CoordinatorHandle,
+        overlays: Arc<Overlays>,
+        display: RealDisplay,
+        paint_override: Option<X11PaintOverride>,
+    ) -> Self {
+        Self {
+            rt: rt.clone(),
+            playback,
+            overlays,
+            display,
+            paint_override,
+            paint_tier: OnceLock::new(),
+            embed: Arc::new(SharedEmbed::new()),
+            proxy: Mutex::new(None),
+            boot: Mutex::new(None),
+            window: OnceLock::new(),
+            resize: Mutex::new(TransitionGate::new()),
+        }
+    }
+
+    /// The tier overlays are painted with, `None` before [`MpvHost::prepare`].
+    pub(crate) fn paint_tier(&self) -> Option<PaintTier> {
+        self.paint_tier.get().copied()
+    }
+
+    /// The app's window, `None` until it has been created.
+    pub(crate) fn window(&self) -> Option<&AppWindow> {
+        self.window.get()
+    }
+
+    /// What the app knows of its window, `None` until it has been created.
+    pub(crate) fn services(&self) -> Option<&Arc<HostServices>> {
+        self.window.get().map(|window| &window.services)
+    }
+
+    fn create_window(&self) -> Result<(), HostWindowError> {
+        if self.window.get().is_some() {
+            return Ok(());
+        }
+        let boot = self
+            .boot
+            .lock()
+            .clone()
+            .ok_or(HostWindowError::BootGeometryMissing)?;
+        let window = AppWindow::create(
+            &boot,
+            &self.display,
+            &self.embed,
+            &self.overlays,
+            &self.playback,
+        )?;
+        self.window.set(window).map_err(|_| AlreadyInitialized)?;
+        Ok(())
     }
 }
 
@@ -16,28 +97,40 @@ impl MpvHost for X11MpvHost {
         &'a self,
         _configured: Option<WindowDecorations>,
         gpu: &'a jfn_gpu_paint::Surfaces,
-    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+    ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>> {
         Box::pin(async move {
-            // Resolve the paint tier before the proxy repoints DISPLAY, so its
-            // probe of the X display reaches the real server. See `crate::paint`.
-            crate::paint::resolve_and_store(gpu);
-            if !crate::mpv_proxy::start(&self.rt) {
-                tracing::error!(target: "Main", "x11 mpv proxy failed to start; mpv will connect directly");
+            let mut proxy = self.proxy.lock();
+            if proxy.is_some() {
+                return Ok(());
             }
+            // Resolve the paint tier before the proxy repoints DISPLAY, so its
+            // probe of the X display reaches the real server.
+            let tier = PaintTier::resolve(gpu, self.paint_override)
+                .map_err(|e| PlatformInitError::backend("X11 paint tier", e))?;
+            self.paint_tier
+                .set(tier)
+                .map_err(|_| PlatformInitError::backend("X11 paint tier", AlreadyInitialized))?;
+            let started = MpvProxy::start(
+                &self.rt,
+                Arc::clone(&self.embed),
+                self.playback.shutdown().clone(),
+            )
+            .map_err(|e| PlatformInitError::backend("X11 mpv proxy", e))?;
+            *proxy = Some(started);
+            drop(proxy);
             Ok(())
         })
     }
 
-    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, Result<(), PlatformInitError>> {
         Box::pin(async {
-            if !crate::lifecycle::ensure_host_window() {
-                tracing::error!(target: "Main", "x11 host window creation failed");
-            }
+            self.create_window()
+                .map_err(|e| PlatformInitError::backend("X11 host window creation", e))
         })
     }
 
     fn embed_wid(&self) -> Option<i64> {
-        crate::x11_state::host().map(|h| i64::from(h.video_host))
+        self.services().map(|host| i64::from(host.video_host))
     }
 
     // mpv is embedded and passive here; its `osd-dimensions` is the authority
@@ -47,6 +140,6 @@ impl MpvHost for X11MpvHost {
     }
 
     fn host_ready(&self) -> bool {
-        crate::x11_state::host().is_some()
+        self.window.get().is_some()
     }
 }

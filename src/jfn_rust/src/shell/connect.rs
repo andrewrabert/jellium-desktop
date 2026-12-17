@@ -2,20 +2,19 @@
 //!
 //! It renders [`crate::connection::Screen`] and holds nothing else: no URL, no probe,
 //! no navigation, and no clock that retires it.
-//!
-//! Ported from the former `web/overlay.html`, `web/overlay.js` and
-//! `web/connectivityHelper.js`.
 
 use std::time::Instant;
 
 use iced_core::widget::Id;
 use iced_core::{Alignment, Color, Element, Length, Padding};
 use iced_widget::{Widget as _, button, column, container, image, text};
+use jfn_gpu_paint::DisplayRefresh;
+use jfn_platform_abi::DisplayBackend;
 
 use crate::connection::{FADE, Screen};
 
 use crate::shell::actor::Deadline;
-use crate::shell::lang::strings;
+use crate::shell::lang::Strings;
 use crate::shell::theme::{self, Theme};
 
 pub const URL_FIELD: Id = Id::new("shell-connect-url");
@@ -28,20 +27,20 @@ pub enum Message {
 }
 
 pub struct Connect {
+    backend: DisplayBackend,
+    strings: Strings,
+    display: DisplayRefresh,
     /// Owned here so a widget-cache rebuild does not restart the turn.
     spinner_started: Instant,
 }
 
-impl Default for Connect {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Connect {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(backend: DisplayBackend, strings: Strings, display: DisplayRefresh) -> Self {
         Self {
+            backend,
+            strings,
+            display,
             spinner_started: Instant::now(),
         }
     }
@@ -52,9 +51,9 @@ impl Connect {
         screen: &'a Screen,
     ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
         let body: Element<'a, Message, Theme, iced_wgpu::Renderer> = match screen {
-            Screen::Failed => Self::failure_view(),
+            Screen::Failed => self.failure_view(),
             Screen::Working { .. } | Screen::Retiring { .. } => self.spinner_view(screen),
-            Screen::Form { url } => Self::form_view(url),
+            Screen::Form { address } => self.form_view(address),
             Screen::Gone => iced_widget::space::horizontal().boxed(),
         };
         container(body)
@@ -67,18 +66,18 @@ impl Connect {
             .boxed()
     }
 
-    fn form_view(url: &str) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+    fn form_view<'a>(&self, url: &'a str) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
         let submit = (!url.trim().is_empty()).then_some(Message::Submit);
         column![
             image(crate::shell::logo::handle())
                 .width(Length::Fixed(crate::shell::logo::CONNECT_WIDTH)),
-            text(strings().server_host).size(24),
-            crate::shell::field::field(URL_FIELD, strings().server_host_help, url)
+            text(self.strings.server_host).size(24),
+            crate::shell::field::field(self.backend, URL_FIELD, self.strings.server_host_help, url)
                 .on_input(Message::UrlEdited)
                 .on_submit(Message::Submit)
                 .padding(Padding::from([10, 13]))
                 .size(16),
-            button(text(strings().connect).center())
+            button(text(self.strings.connect).center())
                 .on_press_maybe(submit)
                 .width(Length::Fill)
                 .padding(Padding::from([12, 24])),
@@ -107,13 +106,13 @@ impl Connect {
         .boxed()
     }
 
-    fn failure_view() -> Element<'static, Message, Theme, iced_wgpu::Renderer> {
+    fn failure_view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         column![
-            text(strings().connection_failure).size(24),
-            container(text(strings().unable_to_connect).center())
+            text(self.strings.connection_failure).size(24),
+            container(text(self.strings.unable_to_connect).center())
                 .width(Length::Fixed(350.0))
                 .padding(Padding::from([0, 24])),
-            button(text(strings().got_it).center()).on_press(Message::DismissFailure),
+            button(text(self.strings.got_it).center()).on_press(Message::DismissFailure),
         ]
         .spacing(32)
         .align_x(Alignment::Center)
@@ -133,7 +132,7 @@ impl Connect {
     #[must_use]
     pub fn deadline(&self, screen: &Screen) -> Deadline {
         let spinning = matches!(screen, Screen::Working { .. } | Screen::Retiring { .. });
-        match (spinning, jfn_gpu_paint::refresh_interval()) {
+        match (spinning, self.display.interval()) {
             (true, Some(interval)) => Deadline::at(Instant::now() + interval),
             _ => Deadline::none(),
         }

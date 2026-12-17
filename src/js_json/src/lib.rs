@@ -8,12 +8,13 @@ use serde::Serialize;
 /// string literal reads as line terminators, are escaped by the formatter
 /// below.
 ///
-/// `None` when the value's `Serialize` impl fails.
-pub fn to_js_json<T: Serialize + ?Sized>(value: &T) -> Option<String> {
+/// # Errors
+/// Fails when the value's `Serialize` impl fails.
+pub fn to_js_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut out, JsSourceFormatter);
-    value.serialize(&mut ser).ok()?;
-    String::from_utf8(out).ok()
+    value.serialize(&mut ser)?;
+    String::from_utf8(out).map_err(serde::ser::Error::custom)
 }
 
 struct JsSourceFormatter;

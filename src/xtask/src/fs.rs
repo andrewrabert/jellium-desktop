@@ -33,7 +33,12 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if ty.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if ty.is_symlink() {
-            let _ = std::fs::remove_file(&dst_path);
+            match std::fs::remove_file(&dst_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("remove_file {}", dst_path.display()));
+                }
+                _ => {}
+            }
             #[cfg(unix)]
             {
                 let target = std::fs::read_link(&src_path)?;

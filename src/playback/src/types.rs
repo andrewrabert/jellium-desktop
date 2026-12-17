@@ -1,7 +1,8 @@
 //! Pure data types shared between the state machine and coordinator.
 //!
-//! These are internal Rust types. The FFI-facing shapes live in `ffi.rs`
-//! and are populated from these at sink-delivery time.
+//! These are internal Rust types.
+
+use jfn_mpv::api::TrackSelection;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
@@ -153,13 +154,15 @@ impl PlaybackEvent {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlaybackActionKind {
-    ApplyPendingTrackSelectionAndPlay = 0,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebTransport {
+    Next,
+    Previous,
+    SeekToMs(i64),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PlaybackAction {
-    pub kind: PlaybackActionKind,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaybackAction {
+    ApplyTrackSelectionAndPlay(TrackSelection),
+    WebTransport(WebTransport),
 }

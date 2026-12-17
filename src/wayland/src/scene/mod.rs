@@ -95,13 +95,11 @@ pub fn reduce(scene: &mut Scene, ev: SceneEvent) -> Vec<Effect> {
 
 pub fn dispatch(rt: &'static crate::runtime::WlRuntime, st: &mut WlState, ev: SceneEvent) {
     let effects = reduce(&mut st.scene, ev);
-    {
-        let mut s = sink::WlSink::new(rt);
-        for e in &effects {
-            s.apply(e);
-        }
+    let mut s = sink::WlSink::new(rt);
+    for e in &effects {
+        s.apply(e);
     }
-    st.flush();
+    rt.root().wake();
 }
 
 #[cfg(test)]

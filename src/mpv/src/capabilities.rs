@@ -11,11 +11,9 @@
 //! mpv routes all decoding through libavcodec, so the resulting codec set
 //! is identical to what mpv's `decoder-list` would report.
 
-use crate::handle::Handle;
-use crate::node::Node;
-use crate::sys;
+use crate::handle::{Handle, ReadError};
+use crate::node::{DecodeError, text_from_raw};
 use std::collections::HashSet;
-use std::ffi::CStr;
 
 #[allow(
     non_camel_case_types,
@@ -51,50 +49,29 @@ pub struct Capabilities {
     pub demuxers: Vec<String>,
 }
 
-#[must_use]
-pub fn query(handle: Option<&Handle>) -> Capabilities {
-    unsafe { query_raw(handle.map_or(std::ptr::null_mut(), Handle::raw)) }
-}
-
-/// Same as [`query`], but takes a raw `mpv_handle*` (non-owning). Used by
-/// the C FFI. `raw` may be NULL — in that case the demuxer list is empty.
+/// Reads `demuxer-lavf-list` synchronously; must not be called from an mpv
+/// event callback.
 ///
-/// # Safety
-/// `raw`, if non-NULL, must point to a live `mpv_handle` for the
-/// duration of the call. Reads `demuxer-lavf-list` via `mpv_get_property`.
-pub unsafe fn query_raw(raw: *mut sys::mpv_handle) -> Capabilities {
-    let mut caps = Capabilities {
-        decoders: enumerate_decoders(),
-        demuxers: Vec::new(),
-    };
-    if raw.is_null() {
-        return caps;
-    }
-    let name = c"demuxer-lavf-list";
-    let mut node: sys::mpv_node = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        sys::mpv_get_property(
-            raw,
-            name.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_NODE,
-            (&raw mut node).cast::<std::os::raw::c_void>(),
-        )
-    };
-    if rc < 0 {
-        tracing::warn!(
-            target: "mpv",
-            "mpv_get_property(demuxer-lavf-list) failed: {}",
-            rc
-        );
-        return caps;
-    }
-    let owned = unsafe { Node::from_raw(&raw const node) };
-    unsafe { sys::mpv_free_node_contents(&raw mut node) };
-    caps.demuxers = parse_string_list(&owned);
-    caps
+/// # Errors
+/// Fails when mpv does not report its demuxers, or when a name is not UTF-8.
+pub fn query(handle: &Handle) -> Result<Capabilities, ReadError> {
+    const DEMUXERS: &str = "demuxer-lavf-list";
+    let demuxers = handle.get_property_node(DEMUXERS)?;
+    Ok(Capabilities {
+        decoders: enumerate_decoders()?,
+        demuxers: demuxers
+            .as_array()
+            .and_then(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .ok_or(DecodeError::NotNames(DEMUXERS))?,
+    })
 }
 
-fn enumerate_decoders() -> Vec<Codec> {
+fn enumerate_decoders() -> Result<Vec<Codec>, DecodeError> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut iter: *mut std::os::raw::c_void = std::ptr::null_mut();
@@ -116,31 +93,10 @@ fn enumerate_decoders() -> Vec<Codec> {
         if !seen.insert(codec_ref.id) {
             continue;
         }
-        let name_ptr = unsafe { avcodec_sys::avcodec_get_name(codec_ref.id) };
-        if name_ptr.is_null() {
-            continue;
-        }
-        let name = unsafe { CStr::from_ptr(name_ptr) }
-            .to_string_lossy()
-            .into_owned();
-        if name.is_empty() {
-            continue;
-        }
+        let name = unsafe { text_from_raw(avcodec_sys::avcodec_get_name(codec_ref.id)) }?;
         out.push(Codec { name, kind });
     }
-    out
-}
-
-fn parse_string_list(root: &Node) -> Vec<String> {
-    let Some(arr) = root.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|v| match v {
-            Node::String(s) if !s.is_empty() => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -41,35 +41,30 @@ pub fn complete(app: &Path) -> Result<()> {
     let cef_fw_lib = fw_dir
         .join(format!("{CEF_FRAMEWORK_NAME}.framework"))
         .join(CEF_FRAMEWORK_NAME);
-    if cef_fw_lib.exists() {
-        let old = format!(
-            "@executable_path/Frameworks/{CEF_FRAMEWORK_NAME}.framework/{CEF_FRAMEWORK_NAME}"
-        );
-        let new = format!(
-            "@executable_path/../Frameworks/{CEF_FRAMEWORK_NAME}.framework/{CEF_FRAMEWORK_NAME}"
-        );
-        println!("Fixing CEF framework paths...");
-        install_name_tool(&["-id", &new, &cef_fw_lib.to_string_lossy()])?;
-        let bin = macos_dir.join("jellium-desktop");
-        install_name_tool(&["-change", &old, &new, &bin.to_string_lossy()])?;
-    } else {
-        eprintln!(
-            "warning: CEF framework not found at {}",
-            cef_fw_lib.display()
-        );
+    if !cef_fw_lib.try_exists()? {
+        bail!("CEF framework not found at {}", cef_fw_lib.display());
     }
+    let old =
+        format!("@executable_path/Frameworks/{CEF_FRAMEWORK_NAME}.framework/{CEF_FRAMEWORK_NAME}");
+    let new = format!(
+        "@executable_path/../Frameworks/{CEF_FRAMEWORK_NAME}.framework/{CEF_FRAMEWORK_NAME}"
+    );
+    println!("Fixing CEF framework paths...");
+    install_name_tool(&["-id", &new, &cef_fw_lib.to_string_lossy()])?;
+    let bin = macos_dir.join("jellium-desktop");
+    install_name_tool(&["-change", &old, &new, &bin.to_string_lossy()])?;
 
     // Bundle MoltenVK (loaded via ICD discovery, not linked).
     bundle_moltenvk(&fw_dir, &brew_prefix)?;
 
     // Iterative dep walk: fix all dylibs in MacOS/ + Frameworks/* + main exec.
-    let mut framework_libs: HashSet<String> = std::fs::read_dir(&fw_dir)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.ends_with(".dylib").then_some(n)
-        })
-        .collect();
+    let mut framework_libs: HashSet<String> = HashSet::new();
+    for entry in std::fs::read_dir(&fw_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".dylib") {
+            framework_libs.insert(name);
+        }
+    }
 
     let mut queue: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&macos_dir)? {
@@ -91,7 +86,7 @@ pub fn complete(app: &Path) -> Result<()> {
         let mut seen = HashSet::new();
         for lib in batch {
             let key = lib.to_string_lossy().into_owned();
-            if !seen.insert(key) || !lib.exists() {
+            if !seen.insert(key) {
                 continue;
             }
             let name = lib.file_name().unwrap_or(lib.as_os_str());
@@ -101,11 +96,7 @@ pub fn complete(app: &Path) -> Result<()> {
     }
     println!("Library path fixing complete ({iter} passes)");
 
-    let mut bundled: Vec<_> = std::fs::read_dir(&fw_dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".dylib"))
-        .collect();
+    let mut bundled: Vec<_> = framework_libs.iter().collect();
     bundled.sort();
     println!("=== Bundled libraries ===");
     for n in &bundled {
@@ -116,7 +107,14 @@ pub fn complete(app: &Path) -> Result<()> {
     codesign(app, &fw_dir, &macos_dir, &entitlements)?;
 
     // Strip quarantine.
-    let _ = Command::new("xattr").args(["-cr"]).arg(app).status();
+    let status = Command::new("xattr")
+        .args(["-cr"])
+        .arg(app)
+        .status()
+        .context("spawn xattr")?;
+    if !status.success() {
+        bail!("xattr -cr {} failed", app.display());
+    }
 
     println!("Bundle complete: {}", app.display());
     Ok(())
@@ -131,11 +129,11 @@ fn fix_lib_deps(
 ) -> Result<()> {
     let output = Command::new("otool").arg("-L").arg(lib).output()?;
     if !output.status.success() {
-        return Ok(());
+        bail!("otool -L {} failed", lib.display());
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8(output.stdout)?;
 
-    for raw_line in text.lines() {
+    for raw_line in text.lines().filter(|line| line.starts_with('\t')) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -150,15 +148,16 @@ fn fix_lib_deps(
             Some((p, _)) => p.trim().to_string(),
             None => line.to_string(),
         };
-        let Some(resolved) = resolve_dependency(&dep_path, brew_prefix) else {
-            eprintln!("warning: could not resolve: {dep_path}");
+        if Path::new(&dep_path).file_name() == lib.file_name() {
             continue;
-        };
-        let Some(dep_name) = Path::new(&resolved).file_name() else {
-            eprintln!("warning: dependency has no file name: {resolved}");
-            continue;
-        };
-        let dep_name = dep_name.to_string_lossy().into_owned();
+        }
+        let resolved = resolve_dependency(&dep_path, brew_prefix)?
+            .with_context(|| format!("{} needs {dep_path}, not found", lib.display()))?;
+        let dep_name = Path::new(&resolved)
+            .file_name()
+            .with_context(|| format!("dependency has no file name: {resolved}"))?
+            .to_string_lossy()
+            .into_owned();
         let target = format!("@executable_path/../Frameworks/{dep_name}");
 
         if !framework_libs.contains(&dep_name) {
@@ -177,41 +176,47 @@ fn fix_lib_deps(
     Ok(())
 }
 
-fn resolve_dependency(dep_path: &str, brew_prefix: &Path) -> Option<String> {
+fn resolve_dependency(dep_path: &str, brew_prefix: &Path) -> Result<Option<String>> {
     let brew_lib = brew_prefix.join("lib");
-    if let Some(name) = dep_path.strip_prefix("@rpath/") {
-        if brew_lib.join(name).exists() {
-            return Some(brew_lib.join(name).to_string_lossy().into_owned());
+    let base = if let Some(name) = dep_path.strip_prefix("@rpath/") {
+        Some(Path::new(name))
+    } else if let Some(name) = dep_path.strip_prefix("@loader_path/") {
+        Path::new(name).file_name().map(Path::new)
+    } else {
+        None
+    };
+    if let Some(base) = base {
+        let linked = brew_lib.join(base);
+        if linked.try_exists()? {
+            return Ok(Some(linked.to_string_lossy().into_owned()));
         }
-        return search_cellar(brew_prefix, name);
+        return search_cellar(brew_prefix, base);
     }
-    if let Some(name) = dep_path.strip_prefix("@loader_path/") {
-        let base = Path::new(name).file_name()?.to_string_lossy().into_owned();
-        if brew_lib.join(&base).exists() {
-            return Some(brew_lib.join(&base).to_string_lossy().into_owned());
-        }
-        return search_cellar(brew_prefix, &base);
+    if dep_path.starts_with('/') && Path::new(dep_path).try_exists()? {
+        return Ok(Some(dep_path.to_string()));
     }
-    if dep_path.starts_with('/') && Path::new(dep_path).exists() {
-        return Some(dep_path.to_string());
-    }
-    None
+    Ok(None)
 }
 
-fn search_cellar(brew_prefix: &Path, name: &str) -> Option<String> {
+fn search_cellar(brew_prefix: &Path, name: &Path) -> Result<Option<String>> {
     // Equivalent to `file(GLOB ${brew}/Cellar/*/*/lib/${name})` — take first hit.
     let cellar = brew_prefix.join("Cellar");
-    let formulas = std::fs::read_dir(&cellar).ok()?;
-    for f in formulas.flatten() {
-        let versions = std::fs::read_dir(f.path()).ok()?;
-        for v in versions.flatten() {
-            let candidate = v.path().join("lib").join(name);
+    if !cellar.try_exists()? {
+        return Ok(None);
+    }
+    for formula in std::fs::read_dir(&cellar)? {
+        let formula = formula?.path();
+        if !formula.is_dir() {
+            continue;
+        }
+        for version in std::fs::read_dir(&formula)? {
+            let candidate = version?.path().join("lib").join(name);
             if candidate.exists() {
-                return Some(candidate.to_string_lossy().into_owned());
+                return Ok(Some(candidate.to_string_lossy().into_owned()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn bundle_moltenvk(fw_dir: &Path, brew_prefix: &Path) -> Result<()> {
@@ -237,12 +242,14 @@ fn bundle_moltenvk(fw_dir: &Path, brew_prefix: &Path) -> Result<()> {
             break;
         }
         let cellar = prefix.join("Cellar").join("molten-vk");
-        if let Ok(versions) = std::fs::read_dir(&cellar) {
-            let mut cands: Vec<PathBuf> = versions
-                .filter_map(|e| e.ok())
-                .map(|e| e.path().join("lib").join("libMoltenVK.dylib"))
-                .filter(|p| p.exists())
-                .collect();
+        if cellar.try_exists()? {
+            let mut cands: Vec<PathBuf> = Vec::new();
+            for version in std::fs::read_dir(&cellar)? {
+                let candidate = version?.path().join("lib").join("libMoltenVK.dylib");
+                if candidate.exists() {
+                    cands.push(candidate);
+                }
+            }
             cands.sort();
             if let Some(last) = cands.pop() {
                 source = Some(last);
@@ -251,20 +258,16 @@ fn bundle_moltenvk(fw_dir: &Path, brew_prefix: &Path) -> Result<()> {
         }
     }
 
-    if let Some(src) = source {
-        let real = std::fs::canonicalize(&src)?;
-        println!("Bundling MoltenVK: {}", real.display());
-        let dst = fw_dir.join("libMoltenVK.dylib");
-        copy_writable(&real, &dst)?;
-        install_name_tool(&[
-            "-id",
-            "@executable_path/../Frameworks/libMoltenVK.dylib",
-            &dst.to_string_lossy(),
-        ])?;
-    } else {
-        eprintln!("warning: MoltenVK not found - Vulkan will not work without system MoltenVK");
-    }
-    Ok(())
+    let src = source.context("MoltenVK not found")?;
+    let real = std::fs::canonicalize(&src)?;
+    println!("Bundling MoltenVK: {}", real.display());
+    let dst = fw_dir.join("libMoltenVK.dylib");
+    copy_writable(&real, &dst)?;
+    install_name_tool(&[
+        "-id",
+        "@executable_path/../Frameworks/libMoltenVK.dylib",
+        &dst.to_string_lossy(),
+    ])
 }
 
 fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) -> Result<()> {
@@ -273,12 +276,11 @@ fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) ->
 
     if cef_fw.exists() {
         // Nested dylibs inside CEF framework first.
-        if let Ok(entries) = std::fs::read_dir(cef_fw.join("Libraries")) {
-            for e in entries.flatten() {
-                if e.path().extension().and_then(|s| s.to_str()) == Some("dylib") {
-                    println!("  Signing CEF nested: {}", e.path().display());
-                    sign(&e.path(), Some(entitlements))?;
-                }
+        for e in std::fs::read_dir(cef_fw.join("Libraries"))? {
+            let p = e?.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("dylib") {
+                println!("  Signing CEF nested: {}", p.display());
+                sign(&p, Some(entitlements))?;
             }
         }
         let cef_bin = cef_fw.join(CEF_FRAMEWORK_NAME);
@@ -289,8 +291,8 @@ fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) ->
     }
 
     // Other frameworks.
-    for e in std::fs::read_dir(fw_dir)?.flatten() {
-        let p = e.path();
+    for e in std::fs::read_dir(fw_dir)? {
+        let p = e?.path();
         if p.extension().and_then(|s| s.to_str()) == Some("framework") && p != cef_fw {
             println!("  Signing framework: {}", p.display());
             sign(&p, Some(entitlements))?;
@@ -298,8 +300,8 @@ fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) ->
     }
 
     // Loose dylibs in Frameworks/.
-    for e in std::fs::read_dir(fw_dir)?.flatten() {
-        let p = e.path();
+    for e in std::fs::read_dir(fw_dir)? {
+        let p = e?.path();
         if p.extension().and_then(|s| s.to_str()) == Some("dylib") {
             println!("  Signing: {}", p.display());
             sign(&p, Some(entitlements))?;
@@ -307,13 +309,17 @@ fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) ->
     }
 
     // Standalone Mach-O binaries in Frameworks/.
-    for e in std::fs::read_dir(fw_dir)?.flatten() {
-        let p = e.path();
+    for e in std::fs::read_dir(fw_dir)? {
+        let p = e?.path();
         if p.is_file() && p.extension().and_then(|s| s.to_str()) != Some("dylib") {
-            let ft = Command::new("file").arg(&p).output();
-            if let Ok(out) = ft
-                && String::from_utf8_lossy(&out.stdout).contains("Mach-O")
-            {
+            let out = Command::new("file")
+                .arg(&p)
+                .output()
+                .context("spawn file")?;
+            if !out.status.success() {
+                bail!("file {} failed", p.display());
+            }
+            if String::from_utf8_lossy(&out.stdout).contains("Mach-O") {
                 println!("  Signing binary: {}", p.display());
                 sign(&p, Some(entitlements))?;
             }
@@ -321,8 +327,8 @@ fn codesign(app: &Path, fw_dir: &Path, macos_dir: &Path, entitlements: &Path) ->
     }
 
     // Dylibs in MacOS/.
-    for e in std::fs::read_dir(macos_dir)?.flatten() {
-        let p = e.path();
+    for e in std::fs::read_dir(macos_dir)? {
+        let p = e?.path();
         if p.extension().and_then(|s| s.to_str()) == Some("dylib") {
             println!("  Signing: {}", p.display());
             sign(&p, None)?;
@@ -344,7 +350,10 @@ fn sign(path: &Path, entitlements: Option<&Path>) -> Result<()> {
         cmd.arg("--entitlements").arg(e);
     }
     cmd.arg(path);
-    let _ = cmd.status();
+    let status = cmd.status().context("spawn codesign")?;
+    if !status.success() {
+        bail!("codesign {} failed", path.display());
+    }
     Ok(())
 }
 

@@ -34,10 +34,12 @@ use jfn_compositor_core::transition::TransitionGate;
 use jfn_gpu_paint::{
     FrameSize, Pixels, PresentFailed, SharedTexture, Surface as Painter, Surfaces, WindowTarget,
 };
-use jfn_platform_abi::{Ack, JfnRect, PhysicalSize, Presented, Visibility, VisibilityCommit};
+use jfn_platform_abi::{
+    Ack, AllocError, DetachError, JfnRect, PhysicalSize, Presented, Visibility, VisibilityCommit,
+};
 
 use crate::dispatch::{is_main_thread, run_on_main_async, run_on_main_sync};
-use crate::init::{jfn_macos_get_input_view, jfn_macos_get_window};
+use crate::init::{CallbackFailures, WindowError, jfn_macos_get_input_view, jfn_macos_get_window};
 
 // =====================================================================
 // Per-surface state. One per CefLayer (allocated by macos_alloc_surface,
@@ -197,15 +199,46 @@ unsafe fn create_content_layer(
     }
 }
 
+fn attach_content_layer() -> Result<(*mut AnyObject, *mut AnyObject), AllocError> {
+    let win = jfn_macos_get_window();
+    if win.is_null() {
+        return Err(AllocError::Uninitialized);
+    }
+    let scale = crate::backend::macos_scale().map_err(AllocError::backend)?;
+    unsafe {
+        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
+        if content_view.is_null() {
+            return Err(AllocError::backend(WindowError::NoContentView));
+        }
+        let frame: NSRect = objc2::msg_send![content_view, bounds];
+        Ok(create_content_layer(
+            content_view,
+            frame,
+            scale,
+            Visibility::Hidden,
+        ))
+    }
+}
+
 // =====================================================================
 // Vtable-exposed compositor functions
 // =====================================================================
 
 /// `gpu` is the process's GPU device; the surface's painter is built on it.
-pub fn macos_alloc_surface(overlay: jfn_platform_abi::Overlay, gpu: Arc<Surfaces>) -> *mut c_void {
-    // Allocate the Surface up front; the AppKit setup happens on the
-    // main thread but writes into this stable heap address.
-    let surf_ptr = Box::into_raw(Box::new(Surface::new(gpu)));
+pub fn macos_alloc_surface(
+    overlay: jfn_platform_abi::Overlay,
+    gpu: Arc<Surfaces>,
+) -> Result<*mut c_void, AllocError> {
+    let mut surface = Surface::new(gpu);
+    let mut attached = Err(AllocError::Uninitialized);
+    run_on_main_sync(|| {
+        attached = attach_content_layer().map(|(view, layer)| {
+            surface.view = view;
+            surface.layer = layer;
+        });
+    });
+    attached?;
+    let surf_ptr = Box::into_raw(Box::new(surface));
     {
         let mut stack = G_SURFACE_STACK.lock();
         stack.register(SurfacePtr(surf_ptr));
@@ -216,28 +249,7 @@ pub fn macos_alloc_surface(overlay: jfn_platform_abi::Overlay, gpu: Arc<Surfaces
         stack.replace_stack(&order);
     }
 
-    let s_addr = surf_ptr as usize;
-    run_on_main_sync(move || unsafe {
-        let win = jfn_macos_get_window();
-        if win.is_null() {
-            return;
-        }
-        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-        if content_view.is_null() {
-            return;
-        }
-        let frame: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
-        let (view, layer) = create_content_layer(
-            content_view,
-            frame,
-            crate::backend::macos_scale(),
-            Visibility::Hidden,
-        );
-        let surf = &mut *(s_addr as *mut Surface);
-        surf.view = view;
-        surf.layer = layer;
-    });
-    let apply = move || unsafe {
+    let apply = || unsafe {
         let order: Vec<usize> = G_SURFACE_STACK
             .lock()
             .stack()
@@ -246,11 +258,11 @@ pub fn macos_alloc_surface(overlay: jfn_platform_abi::Overlay, gpu: Arc<Surfaces
             .collect();
         let win = jfn_macos_get_window();
         if win.is_null() {
-            return;
+            return Err(WindowError::NoWindow);
         }
         let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
         if content_view.is_null() {
-            return;
+            return Err(WindowError::NoContentView);
         }
         let mut prev: *mut AnyObject = ptr::null_mut();
         for raw in &order {
@@ -276,9 +288,12 @@ pub fn macos_alloc_surface(overlay: jfn_platform_abi::Overlay, gpu: Arc<Surfaces
                 relativeTo: prev,
             ];
         }
+        Ok(())
     };
-    run_on_main_sync(apply);
-    surf_ptr as *mut c_void
+    let mut applied = Ok(());
+    run_on_main_sync(|| applied = apply());
+    applied.map_err(AllocError::backend)?;
+    Ok(surf_ptr as *mut c_void)
 }
 
 pub fn macos_free_surface(s: *mut c_void) {
@@ -312,21 +327,33 @@ pub fn macos_free_surface(s: *mut c_void) {
     unsafe { drop(Box::from_raw(s_ptr)) };
 }
 
-pub fn macos_surface_present(s: *mut c_void, tex: &SharedTexture) -> Option<Presented> {
-    present_frame(s, tex.coded(), |painter| painter.present_shared(tex, || {}))
+pub(crate) fn macos_surface_present(
+    s: *mut c_void,
+    tex: &SharedTexture,
+    failures: &CallbackFailures,
+) -> Option<Presented> {
+    present_frame(s, failures, tex.coded(), |painter| {
+        painter.present_shared(tex, || {})
+    })
 }
 
-pub fn macos_surface_present_software(
+pub(crate) fn macos_surface_present_software(
     s: *mut c_void,
     pixels: &[u8],
     size: PhysicalSize,
     dirty: &[JfnRect],
+    failures: &CallbackFailures,
 ) -> Option<Presented> {
     if pixels.is_empty() || size.w <= 0 || size.h <= 0 {
+        failures.fail(DetachError::new(
+            "overlay rendering",
+            "the frame carries no picture",
+        ));
         return None;
     }
     present_frame(
         s,
+        failures,
         FrameSize {
             w: size.w,
             h: size.h,
@@ -356,6 +383,7 @@ pub fn macos_surface_present_software(
 /// The painter lock is released before the registry locks are taken again.
 fn present_frame(
     s: *mut c_void,
+    failures: &CallbackFailures,
     size: FrameSize,
     present: impl FnOnce(&mut Painter) -> Result<Presented, PresentFailed>,
 ) -> Option<Presented> {
@@ -385,25 +413,25 @@ fn present_frame(
         if surf.external.load(Ordering::Acquire) {
             return None;
         }
+        let layer = NonNull::new(surf.layer.cast::<c_void>())?;
         let mut painter = surf.painter.lock();
-        if painter.is_none() {
-            *painter = build_painter(surf, size);
-        }
-        match painter.as_mut() {
-            Some(painter) => match present(painter) {
-                Ok(_presented) => {}
-                // The frame never entered the commit stream; `None` asks CEF
-                // for its successor.
-                Err(PresentFailed::Deferred(_) | PresentFailed::Import | PresentFailed::Kind) => {
-                    return None;
-                }
-                Err(e) => {
-                    tracing::error!("[GPU] present failed: {e}");
-                    return None;
-                }
-            },
-            None => {
-                tracing::warn!("[GPU] present skipped: no painter");
+        let built = if painter.is_none() {
+            surf.gpu
+                .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
+                .map(|built| *painter = Some(built))
+                .map_err(PresentFailed::from)
+        } else {
+            Ok(())
+        };
+        let presented = built.and_then(|()| painter.as_mut().map(present).transpose());
+        drop(painter);
+        match presented {
+            Ok(Some(_presented)) => {}
+            // The frame never entered the commit stream; `None` asks CEF
+            // for its successor.
+            Ok(None) | Err(PresentFailed::Deferred(_)) => return None,
+            Err(e) => {
+                failures.fail(DetachError::new("overlay rendering", e));
                 return None;
             }
         }
@@ -421,22 +449,6 @@ fn warn_once_if_off_main() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !is_main_thread() && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!("[GPU] present arrived off the main thread");
-    }
-}
-
-/// Builds the surface's swapchain on its `CAMetalLayer`. Runs on the layer's
-/// owner thread — the same main thread every present arrives on.
-fn build_painter(surf: &Surface, size: FrameSize) -> Option<Painter> {
-    let layer = NonNull::new(surf.layer.cast::<c_void>())?;
-    match surf
-        .gpu
-        .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
-    {
-        Ok(painter) => Some(painter),
-        Err(e) => {
-            tracing::error!("[GPU] surface creation failed: {e}");
-            None
-        }
     }
 }
 
@@ -460,7 +472,11 @@ pub fn macos_surface_window_target(s: *mut c_void) -> Option<WindowTarget> {
     Some(WindowTarget::CoreAnimationLayer { layer })
 }
 
-pub fn macos_surface_resize(s: *mut c_void, size: jfn_platform_abi::SurfaceSize) {
+pub(crate) fn macos_surface_resize(
+    s: *mut c_void,
+    size: jfn_platform_abi::SurfaceSize,
+    failures: CallbackFailures,
+) {
     if s.is_null() {
         return;
     }
@@ -479,10 +495,15 @@ pub fn macos_surface_resize(s: *mut c_void, size: jfn_platform_abi::SurfaceSize)
         let win = jfn_macos_get_window();
         if !win.is_null() {
             let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-            if !content_view.is_null() {
-                let bounds: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
-                let _: () = objc2::msg_send![surf.view, setFrame: bounds];
+            if content_view.is_null() {
+                failures.fail(DetachError::new(
+                    "overlay resize",
+                    WindowError::NoContentView,
+                ));
+                return;
             }
+            let bounds: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
+            let _: () = objc2::msg_send![surf.view, setFrame: bounds];
         }
         let _: () = objc2::msg_send![surf.layer, setContentsScale: size.extent.scale().as_f64()];
         if pw > 0 && ph > 0 {

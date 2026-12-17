@@ -14,5 +14,12 @@ fn main() {
         default_hook(info);
     }));
 
-    std::process::exit(jfn_rust::app::jfn_app_main());
+    let code = jfn_rust::app::jfn_app_main();
+    match jfn_logging::jfn_log_shutdown() {
+        Ok(()) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(jfn_rust::app::EXIT_FAILURE);
+        }
+    }
 }

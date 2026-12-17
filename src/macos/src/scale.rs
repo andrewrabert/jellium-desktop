@@ -1,9 +1,9 @@
 //! The macOS scale rule: the `backingScaleFactor` `AppKit` reports, turned into
-//! an exact [`Scale`], and this backend's own decision when it cannot be.
+//! an exact [`Scale`].
 
 use jfn_platform_abi::Scale;
 #[cfg(target_os = "macos")]
-use jfn_platform_abi::WindowPos;
+use jfn_platform_abi::{WindowPos, WindowStateError};
 
 /// The exact value of a `backingScaleFactor`. `None` for a non-positive one.
 #[must_use]
@@ -11,37 +11,12 @@ pub fn scale_from_backing(factor: f64) -> Option<Scale> {
     Scale::from_f64(factor)
 }
 
-/// The scale macOS reports for the `backingScaleFactor` `source` gave.
-///
-/// `None` names a source that gave no factor at all. Logs the raw `CGFloat`
-/// beside the value reported whenever the exact conversion rejects it, and
-/// names the silent source when there is none; [`Scale::ONE`] is what this
-/// backend reports in both cases.
-pub fn report_backing(source: &str, factor: Option<f64>) -> Scale {
-    if let Some(scale) = factor.and_then(scale_from_backing) {
-        return scale;
-    }
-    let reported = Scale::ONE;
-    if let Some(factor) = factor {
-        tracing::warn!(
-            target: "Main",
-            "{source} backingScaleFactor {factor} is not a scale; macOS reports {reported}"
-        );
-    } else {
-        tracing::warn!(
-            target: "Main",
-            "{source} reported no backingScaleFactor; macOS reports {reported}"
-        );
-    }
-    reported
-}
-
 /// The scale macOS reports for `at`.
 ///
 /// A position in backing pixels names no `NSScreen` without screen-identity
 /// persistence, so every position names the main screen's scale.
 #[cfg(target_os = "macos")]
-pub fn display_scale(at: Option<WindowPos>) -> Scale {
+pub fn display_scale(at: Option<WindowPos>) -> Result<Scale, WindowStateError> {
     tracing::trace!(
         target: "Main",
         "a backing-pixel position names no NSScreen, so {at:?} names the main screen's scale"

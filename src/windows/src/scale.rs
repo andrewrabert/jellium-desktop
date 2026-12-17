@@ -21,28 +21,12 @@ pub fn scale_from_dpi(dpi: u32) -> Option<Scale> {
     Scale::from_ratio(u64::from(dpi), BASE_DPI)
 }
 
-/// The scale Windows reports for a raw `GetDpiFor*` result.
-///
-/// Logs the raw DPI beside the value reported whenever the exact conversion
-/// rejects it; [`Scale::ONE`] is what this backend reports then.
-pub fn report_dpi(source: &str, dpi: u32) -> Scale {
-    if let Some(scale) = scale_from_dpi(dpi) {
-        return scale;
-    }
-    let reported = Scale::ONE;
-    tracing::warn!(
-        target: "platform",
-        "{source} reported {dpi} DPI; Windows reports {reported}"
-    );
-    reported
-}
-
 /// The scale Windows reports for `at`.
 ///
 /// The system DPI is per-process, not per-display, so every position names
 /// the same scale.
 #[cfg(target_os = "windows")]
-pub fn display_scale(at: Option<WindowPos>) -> Scale {
+pub fn display_scale(at: Option<WindowPos>) -> Result<Scale, WindowStateError> {
     tracing::trace!(
         target: "platform",
         "the Windows system DPI is per-process, so {at:?} names the scale Windows reports"

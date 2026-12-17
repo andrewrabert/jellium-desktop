@@ -4,6 +4,7 @@ use iced_core::widget::Id;
 use iced_core::widget::operation::scrollable::AbsoluteOffset;
 use iced_core::{Alignment, Color, Element, Length, Padding};
 use iced_widget::{Container, Widget as _, button, column, container, mouse_area, row, text};
+use jfn_platform_abi::PlatformLease;
 
 use crate::shell::about::About;
 use crate::shell::controls;
@@ -51,24 +52,24 @@ pub struct SettingsOverlay {
 }
 
 impl SettingsOverlay {
-    #[must_use]
-    pub fn new(active: Tab, metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
-        Self::with_settings(active, metadata, Settings::new())
-    }
-
-    pub(crate) fn with_settings(
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::DeviceNameError`] when this machine's own
+    /// name cannot be read.
+    pub fn new(
         active: Tab,
         metadata: crate::shell::metadata::ApplicationMetadata,
-        settings: Settings,
-    ) -> Self {
-        Self {
-            settings,
-            about: About::new(metadata),
+        platform: PlatformLease,
+        save: jfn_config::SaveRequests,
+    ) -> Result<Self, jfn_config::DeviceNameError> {
+        Ok(Self {
+            settings: Settings::new(platform.clone(), save)?,
+            about: About::new(metadata, platform),
             active,
             settings_focus: None,
             settings_scroll: AbsoluteOffset::default(),
             restore_settings: false,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -121,29 +122,36 @@ impl SettingsOverlay {
         })
     }
 
-    pub fn dismiss(&mut self) -> Outcome {
-        let _ = self.settings.dismiss();
-        Outcome::Dismiss
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn dismiss(&mut self) -> Result<Outcome, jfn_config::SettingsError> {
+        self.settings.dismiss()?;
+        Ok(Outcome::Dismiss)
     }
 
-    pub fn update(&mut self, message: Message) -> Outcome {
-        match message {
-            Message::Dismiss => self.dismiss(),
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn update(&mut self, message: Message) -> Result<Outcome, jfn_config::SettingsError> {
+        Ok(match message {
+            Message::Dismiss => self.dismiss()?,
             Message::Swallow => Outcome::None,
             Message::Select(tab) => {
                 self.select(tab);
                 Outcome::None
             }
-            Message::Settings(message) => match self.settings.update(message) {
+            Message::Settings(message) => match self.settings.update(message)? {
                 settings::Outcome::None => Outcome::None,
-                settings::Outcome::Dismiss => Outcome::Dismiss,
                 settings::Outcome::ResetSavedServer => Outcome::ResetSavedServer,
             },
             Message::About(crate::shell::about::Message::OpenPath(path)) => {
                 self.about.open(&path);
                 Outcome::None
             }
-        }
+        })
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {

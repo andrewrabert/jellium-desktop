@@ -1,4 +1,4 @@
-use jfn_platform_abi::MenuItem;
+use jfn_platform_abi::{MenuItem, MenuOutcome};
 
 use crate::menu::render::Layout;
 
@@ -10,15 +10,9 @@ pub const XK_UP: u32 = 0xff52;
 pub const XK_DOWN: u32 = 0xff54;
 pub const XK_SPACE: u32 = 0x0020;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct MenuState {
-    pub active: i32,
-}
-
-impl Default for MenuState {
-    fn default() -> Self {
-        Self { active: -1 }
-    }
+    pub active: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,7 +25,7 @@ pub enum MenuEvent {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuEffect {
     Redraw,
-    Close(i32),
+    Close(MenuOutcome),
 }
 
 pub fn step(
@@ -45,10 +39,7 @@ pub fn step(
             let Some(layout) = layout else {
                 return vec![];
             };
-            let hit = layout
-                .row_at(x, y)
-                .and_then(|i| i32::try_from(i).ok())
-                .unwrap_or(-1);
+            let hit = layout.row_at(x, y);
             if hit == s.active {
                 vec![]
             } else {
@@ -61,22 +52,19 @@ pub fn step(
                 return vec![];
             };
             if !layout.contains(x, y) {
-                return vec![MenuEffect::Close(-1)];
+                return vec![MenuEffect::Close(MenuOutcome::Dismissed)];
             }
             // In-bounds press on a separator/disabled row or the padding band is
             // ignored, not a dismiss.
             layout
                 .row_at(x, y)
-                .and_then(|idx| items.get(idx))
-                .map_or_else(Vec::new, |item| vec![MenuEffect::Close(item.id)])
+                .map_or_else(Vec::new, |row| choose(items, row))
         }
         MenuEvent::Key(keysym) => match keysym {
-            XK_ESCAPE | XK_TAB => vec![MenuEffect::Close(-1)],
-            XK_RETURN | XK_KP_ENTER | XK_SPACE => usize::try_from(s.active)
-                .ok()
-                .and_then(|i| items.get(i))
-                .filter(|i| i.enabled && !i.separator)
-                .map_or_else(Vec::new, |i| vec![MenuEffect::Close(i.id)]),
+            XK_ESCAPE | XK_TAB => vec![MenuEffect::Close(MenuOutcome::Dismissed)],
+            XK_RETURN | XK_KP_ENTER | XK_SPACE => {
+                s.active.map_or_else(Vec::new, |row| choose(items, row))
+            }
             XK_DOWN | XK_UP => {
                 let Some(layout) = layout else {
                     return vec![];
@@ -91,6 +79,17 @@ pub fn step(
             }
             _ => vec![],
         },
+    }
+}
+
+/// Closes the menu on the command in `row`; a separator or disabled row leaves
+/// it open.
+fn choose(items: &[MenuItem], row: usize) -> Vec<MenuEffect> {
+    match items.get(row) {
+        Some(MenuItem::Command {
+            id, enabled: true, ..
+        }) => vec![MenuEffect::Close(MenuOutcome::Chosen(*id))],
+        _ => Vec::new(),
     }
 }
 

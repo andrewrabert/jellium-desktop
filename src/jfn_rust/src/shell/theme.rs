@@ -1,5 +1,3 @@
-//! The overlay's palette, ported from the former `web/overlay.css`.
-
 use iced_core::Color;
 
 /// Every opaque pixel the shell overlay puts on screen belongs to a widget:

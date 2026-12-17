@@ -632,6 +632,8 @@ pub enum ClampError {
     Monitors,
     #[error("a monitor's info could not be read")]
     MonitorInfo,
+    #[error("the screen's scale could not be read")]
+    Scale,
 }
 
 /// Saved window geometry: size plus an optional top-left position. `None`

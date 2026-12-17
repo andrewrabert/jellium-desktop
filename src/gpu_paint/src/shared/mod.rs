@@ -15,16 +15,15 @@ mod backend;
 mod backend;
 
 #[cfg(windows)]
-pub(crate) use backend::adapter_luid;
+pub use backend::adapter_luid;
 pub use backend::{Importer, acquire_barrier, open_device};
 #[cfg(target_os = "linux")]
 pub use backend::{RenderNode, adapter_matches};
 
 /// A shared-texture import that did not work.
 ///
-/// Deliberately not a [`crate::SurfaceLost`]: a shared frame has no CPU pixels,
-/// so there is nothing to fall back to. The frame is logged and dropped and the
-/// surface stays usable, which is why this never reaches a caller.
+/// Deliberately not a [`crate::SurfaceLost`]: the surface stays usable. It
+/// reaches the caller as [`crate::PresentFailed::Import`].
 #[derive(Debug, thiserror::Error)]
 #[error("shared-texture import failed: {0}")]
 pub struct ImportFailed(pub(crate) &'static str);

@@ -124,8 +124,12 @@ impl PollConn for RustConnection {
 /// `xcb::Error`'s own `Display` names only the category, so the cause is
 /// formatted with `Debug` here and carried as `source()`.
 #[derive(Debug, thiserror::Error)]
-#[error("xcb connection error: {0:?}")]
-pub struct XcbSourceError(#[source] xcb::Error);
+pub enum XcbSourceError {
+    #[error("xcb connection error: {0:?}")]
+    Connection(#[source] xcb::Error),
+    #[error("xcb socket i/o error: {0}")]
+    Io(#[source] std::io::Error),
+}
 
 impl PollConn for xcb::Connection {
     type Event = xcb::Event;
@@ -136,11 +140,10 @@ impl PollConn for xcb::Connection {
     }
 
     fn next_event(&self) -> Result<Option<xcb::Event>, XcbSourceError> {
-        self.poll_for_event().map_err(XcbSourceError)
+        self.poll_for_event().map_err(XcbSourceError::Connection)
     }
 
     fn readiness_error(error: std::io::Error) -> XcbSourceError {
-        tracing::error!(target: "x11", "xcb socket readiness: {error}");
-        XcbSourceError(xcb::Error::Connection(xcb::ConnError::Connection))
+        XcbSourceError::Io(error)
     }
 }

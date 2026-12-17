@@ -6,60 +6,104 @@
 
 use cef::{ImplListValue, ListValue};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::business_common::{apply_setting_value, js_cstr_or_warn};
+use crate::business_common::{SettingValueError, apply_setting_value};
 use crate::client::Inner;
-use crate::ipc::{BrowserMessage, list_int, list_string};
-use jfn_color::Rgb;
-use jfn_mpv::api::{
-    jfn_mpv_audio_add, jfn_mpv_load_file, jfn_mpv_pause, jfn_mpv_play, jfn_mpv_seek_absolute,
-    jfn_mpv_set_aspect_mode, jfn_mpv_set_audio_delay, jfn_mpv_set_audio_track, jfn_mpv_set_muted,
-    jfn_mpv_set_speed, jfn_mpv_set_subtitle_delay, jfn_mpv_set_subtitle_track, jfn_mpv_set_volume,
-    jfn_mpv_stop, jfn_mpv_sub_add,
-};
-use jfn_mpv::boot::jfn_mpv_handle_get;
-use jfn_playback::ingest_driver::jfn_playback_fullscreen;
-use jfn_playback::shutdown::jfn_shutdown_initiate;
-use jfn_playback::{Input as PbInput, MediaType as PbMediaType, post as pb_post};
+use crate::ipc::{ArgumentError, BrowserMessage, list_bool, list_double, list_int, list_string};
+use jfn_color::{MalformedColor, Rgb};
+use jfn_config::SaveRequests;
+use jfn_mpv::api::{AudioSelection, TRACK_DISABLE, TrackSelection};
+use jfn_platform_abi::{PlatformError, PlatformLease};
+use jfn_playback::{CoordinatorHandle, Input, MediaMetadata, MediaType};
 
-use jfn_mpv::api::JfnMpvLoadOptions;
-
-// MediaType matching jfn-playback's enum: Unknown=0, Audio=1, Video=2.
-const MT_UNKNOWN: u8 = 0;
-const MT_AUDIO: u8 = 1;
-const MT_VIDEO: u8 = 2;
-
-#[derive(Default)]
-struct MediaMetadata {
-    id: String,
-    title: String,
-    artist: String,
-    album: String,
-    track_number: i32,
-    duration_us: i64,
-    media_type: u8,
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct JellyfinItem {
+    id: Option<String>,
+    name: Option<String>,
+    series_name: Option<String>,
+    artists: Option<Vec<String>>,
+    season_name: Option<String>,
+    album: Option<String>,
+    index_number: Option<i32>,
+    run_time_ticks: Option<f64>,
+    r#type: Option<String>,
 }
 
-/// Whether the window was already fullscreen when jellyfin-web raised the video
-/// OSD, so dismissing the OSD only leaves fullscreen if the OSD put us there.
-static WAS_FULLSCREEN_BEFORE_OSD: Mutex<bool> = Mutex::new(false);
+#[derive(Debug, thiserror::Error)]
+enum WebMessageError {
+    #[error("not a message this app takes")]
+    Unknown,
+    #[error("sent without arguments")]
+    NoArguments,
+    #[error(transparent)]
+    Argument(#[from] ArgumentError),
+    #[error("media metadata: {0}")]
+    Metadata(#[from] serde_json::Error),
+    #[error("theme color: {0}")]
+    ThemeColor(#[from] MalformedColor),
+    #[error(transparent)]
+    Setting(#[from] SettingValueError),
+    #[error(transparent)]
+    Save(#[from] jfn_config::SettingsError),
+    #[error("mpv: {0}")]
+    Mpv(#[from] jfn_mpv::Error),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{name}: {source}")]
+struct FailedWebMessage {
+    name: String,
+    source: WebMessageError,
+}
+
+struct WebMessages {
+    platform: PlatformLease,
+    open_client_settings: Arc<dyn Fn() + Send + Sync>,
+    page_color: watch::Sender<Rgb>,
+    playback: CoordinatorHandle,
+    save_settings: SaveRequests,
+    fullscreen_before_osd: Mutex<bool>,
+}
 
 pub(crate) fn install(
     client: &Arc<Inner>,
     application_menu: crate::ApplicationMenu,
+    open_client_settings: Arc<dyn Fn() + Send + Sync>,
     page_color: watch::Sender<Rgb>,
+    playback: CoordinatorHandle,
+    save_settings: SaveRequests,
 ) {
-    client.set_created_callback(Some(Arc::new(|| {
+    let input = Arc::clone(client.input());
+    client.set_created_callback(Some(Arc::new(move || {
         // The router owns this browser's CEF focus: it is live here, and a
         // focus published before it existed reached nothing.
-        jfn_input::web_became_live();
+        input.web_became_live();
     })));
 
+    let messages = WebMessages {
+        platform: client.surface().platform().clone(),
+        open_client_settings,
+        page_color,
+        playback,
+        save_settings,
+        fullscreen_before_osd: Mutex::new(false),
+    };
     client.set_message_handler(Some(Box::new(move |message| {
-        handle_message(&message, &page_color)
+        if let Err(source) = messages.handle(&message) {
+            messages.platform.failed(PlatformError::new(
+                "jellyfin-web message",
+                FailedWebMessage {
+                    name: message.name().to_owned(),
+                    source,
+                },
+            ));
+        }
     })));
 
     client.set_context_menu_builder(Some(crate::app_menu::build_closure(application_menu.items)));
@@ -67,323 +111,270 @@ pub(crate) fn install(
     client.set_context_menu_dispatcher(Some(Box::new(move |id| on_selected(id))));
 }
 
-fn parse_metadata_json(json: &str) -> MediaMetadata {
-    let mut out = MediaMetadata::default();
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return out;
-    };
-    let Value::Object(d) = v else { return out };
-
-    let get_str = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-
-    out.id = get_str("Id");
-    out.title = get_str("Name");
-    out.artist = get_str("SeriesName");
-    if out.artist.is_empty()
-        && let Some(arr) = d.get("Artists").and_then(Value::as_array)
-        && let Some(first) = arr.first().and_then(Value::as_str)
-    {
-        out.artist = first.to_string();
-    }
-    out.album = get_str("SeasonName");
-    if out.album.is_empty() {
-        out.album = get_str("Album");
-    }
-    if let Some(n) = d
-        .get("IndexNumber")
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
-    {
-        out.track_number = n;
-    }
-    if let Some(t) = d.get("RunTimeTicks") {
-        let ticks = t
-            .as_i64()
-            .or_else(|| t.as_f64().map(|f| f as i64))
-            .unwrap_or(0);
-        out.duration_us = ticks / 10;
-    }
-    out.media_type = match get_str("Type").as_str() {
-        "Audio" => MT_AUDIO,
-        "Movie" | "Episode" | "Video" | "MusicVideo" => MT_VIDEO,
-        _ => MT_UNKNOWN,
-    };
-    out
-}
-
-fn post_metadata(meta: &MediaMetadata) {
-    pb_post(PbInput::Metadata(jfn_playback::MediaMetadata {
-        id: meta.id.clone(),
-        title: meta.title.clone(),
-        artist: meta.artist.clone(),
-        album: meta.album.clone(),
-        track_number: meta.track_number,
-        duration_us: meta.duration_us,
+fn parse_metadata_json(json: &str) -> Result<MediaMetadata, serde_json::Error> {
+    let item: JellyfinItem = serde_json::from_str(json)?;
+    Ok(MediaMetadata {
+        id: item.id.unwrap_or_default(),
+        title: item.name.unwrap_or_default(),
+        artist: item
+            .series_name
+            .filter(|series| !series.is_empty())
+            .or_else(|| item.artists.into_iter().flatten().next())
+            .unwrap_or_default(),
+        album: item
+            .season_name
+            .filter(|season| !season.is_empty())
+            .or(item.album)
+            .unwrap_or_default(),
+        track_number: item.index_number.unwrap_or_default(),
+        duration_us: item.run_time_ticks.unwrap_or_default() as i64 / 10,
         art_url: String::new(),
         art_data_uri: String::new(),
-        media_type: match meta.media_type {
-            MT_AUDIO => PbMediaType::Audio,
-            MT_VIDEO => PbMediaType::Video,
-            _ => PbMediaType::Unknown,
+        media_type: match item.r#type.as_deref() {
+            Some("Audio") => MediaType::Audio,
+            Some("Movie" | "Episode" | "Video" | "MusicVideo") => MediaType::Video,
+            _ => MediaType::Unknown,
         },
-    }));
+    })
 }
 
-fn handle_player_load(args: &ListValue) {
-    let url = list_string(args, 0);
-    let start_ms = if args.size() > 1 {
-        list_int(args, 1)
-    } else {
-        0
-    };
-    let video_idx = i64::from(list_int(args, 2));
-    let audio_idx = i64::from(list_int(args, 3));
-    let sub_idx = i64::from(list_int(args, 4));
-    let metadata_json = if args.size() > 5 {
-        list_string(args, 5)
-    } else {
-        String::new()
-    };
-    let external_audio_url = if args.size() > 6 {
-        list_string(args, 6)
-    } else {
-        String::new()
-    };
-    let external_sub_url = if args.size() > 7 {
-        list_string(args, 7)
-    } else {
-        String::new()
-    };
-    let is_infinite_stream = if args.size() > 8 {
-        args.bool(8) != 0
-    } else {
-        false
-    };
+fn report_metadata(playback: &CoordinatorHandle, metadata: MediaMetadata) {
+    playback
+        .chrome()
+        .set_video_active(metadata.media_type == MediaType::Video);
+    playback.enqueue(Input::Metadata(metadata));
+}
+
+fn handle_player_load(
+    args: &ListValue,
+    playback: &CoordinatorHandle,
+) -> Result<(), WebMessageError> {
+    let url = list_string(args, 0)?;
+    let start_ms = list_int(args, 1)?;
+    let video = i64::from(list_int(args, 2)?);
+    let audio_track = i64::from(list_int(args, 3)?);
+    let subtitle = i64::from(list_int(args, 4)?);
+    let metadata = parse_metadata_json(&list_string(args, 5)?)?;
+    let external_audio_url = Some(list_string(args, 6)?).filter(|url| !url.is_empty());
+    let external_sub_url = Some(list_string(args, 7)?).filter(|url| !url.is_empty());
+    let is_infinite_stream = list_bool(args, 8)?;
     jfn_logging::log(
         jfn_logging::Category::Cef,
         jfn_logging::Level::Info,
         &format!(
-            "playerLoad: video={video_idx} audio={audio_idx} sub={sub_idx} \
+            "playerLoad: video={video} audio={audio_track} sub={subtitle} \
              start={start_ms}ms infinite={is_infinite_stream} \
-             extAudio={external_audio_url} extSub={external_sub_url} url={url}"
+             extAudio={} extSub={} url={url}",
+            external_audio_url.as_deref().unwrap_or_default(),
+            external_sub_url.as_deref().unwrap_or_default(),
         ),
     );
 
-    let meta = if metadata_json.is_empty() {
-        MediaMetadata::default()
-    } else {
-        parse_metadata_json(&metadata_json)
-    };
+    let audio =
+        if is_infinite_stream && audio_track == TRACK_DISABLE && external_audio_url.is_none() {
+            AudioSelection::Demuxer
+        } else {
+            AudioSelection::Track(audio_track)
+        };
 
     // Atomic pre-load posts so MPRIS/JS see start position before
     // mpv has opened the file.
-    pb_post(PbInput::LoadStarting(meta.id.clone()));
-    pb_post(PbInput::Position(i64::from(start_ms) * 1000));
+    playback.enqueue(Input::LoadStarting {
+        item_id: metadata.id.clone(),
+        tracks: TrackSelection {
+            video,
+            audio,
+            subtitle,
+            external_audio_url,
+            external_sub_url,
+        },
+    });
+    playback.enqueue(Input::Position(i64::from(start_ms) * 1000));
+    report_metadata(playback, metadata);
 
-    if !metadata_json.is_empty() {
-        jfn_playback::chrome::set_video_active(meta.media_type == MT_VIDEO);
-        post_metadata(&meta);
-    }
-
-    let Some(url_c) = js_cstr_or_warn("playerLoad url", &url) else {
-        return;
-    };
-    let Some(ext_audio_c) = js_cstr_or_warn("playerLoad ext audio", &external_audio_url) else {
-        return;
-    };
-    let Some(ext_sub_c) = js_cstr_or_warn("playerLoad ext sub", &external_sub_url) else {
-        return;
-    };
-    let opts = JfnMpvLoadOptions {
-        start_secs: f64::from(start_ms) / 1000.0,
-        video_track: video_idx,
-        audio_track: audio_idx,
-        sub_track: sub_idx,
-        external_audio_url: ext_audio_c.as_ptr(),
-        external_sub_url: ext_sub_c.as_ptr(),
-        is_infinite_stream,
-    };
-    unsafe { jfn_mpv_load_file(url_c.as_ptr(), &raw const opts) };
+    Ok(playback
+        .player()
+        .mpv()?
+        .load_file(&url, f64::from(start_ms) / 1000.0, audio)?)
 }
 
-/// Run `f` if the IPC arrived with an args list. Always returns `true` —
-/// every arm using this is considered "handled" even when args are
-/// missing, matching the prior behaviour.
-fn with_args(args: Option<&ListValue>, f: impl FnOnce(&ListValue)) -> bool {
-    if let Some(a) = args {
-        f(a);
-    }
-    true
+fn with_args(
+    args: Option<&ListValue>,
+    f: impl FnOnce(&ListValue) -> Result<(), WebMessageError>,
+) -> Result<(), WebMessageError> {
+    f(args.ok_or(WebMessageError::NoArguments)?)
 }
 
-fn handle_message(message: &BrowserMessage, page_color: &watch::Sender<Rgb>) -> bool {
-    let args = message.args();
+impl WebMessages {
+    fn handle(&self, message: &BrowserMessage) -> Result<(), WebMessageError> {
+        let playback = &self.playback;
+        let args = message.args();
 
-    if message.name() == "openClientSettings" {
-        jfn_platform_abi::request_client_settings();
-        return true;
+        if message.name() == "openClientSettings" {
+            (self.open_client_settings)();
+            return Ok(());
+        }
+
+        match message.name() {
+            "toggleFullscreen" => {
+                self.platform.toggle_fullscreen()?;
+                Ok(())
+            }
+            "saveServerUrl" => with_args(args, |a| {
+                jfn_config::set_server_url(&list_string(a, 0)?);
+                Ok(self.save_settings.request()?)
+            }),
+            "setSettingValue" => with_args(args, |a| {
+                let section = list_string(a, 0)?;
+                let key = list_string(a, 1)?;
+                let value = match a.get_type(2).as_ref() {
+                    cef::sys::cef_value_type_t::VTYPE_NULL
+                    | cef::sys::cef_value_type_t::VTYPE_INVALID => None,
+                    _ => Some(list_string(a, 2)?),
+                };
+                Ok(apply_setting_value(
+                    &section,
+                    &key,
+                    value.as_deref(),
+                    &self.save_settings,
+                )?)
+            }),
+            "themeColor" => with_args(args, |a| {
+                let color = list_string(a, 0)?;
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Debug,
+                    &format!("themeColor IPC: {color}"),
+                );
+                self.page_color.send_replace(Rgb::from_css(&color)?);
+                Ok(())
+            }),
+            "setOsdVisible" => with_args(args, |a| {
+                playback.chrome().set_osd_visible(list_bool(a, 0)?);
+                Ok(())
+            }),
+            "notifyMetadata" => with_args(args, |a| {
+                report_metadata(playback, parse_metadata_json(&list_string(a, 0)?)?);
+                Ok(())
+            }),
+            "notifyArtwork" => with_args(args, |a| {
+                playback.enqueue(Input::Artwork(list_string(a, 0)?));
+                Ok(())
+            }),
+            "notifyQueueChange" => with_args(args, |a| {
+                playback.enqueue(Input::QueueCaps {
+                    can_go_next: list_bool(a, 0)?,
+                    can_go_prev: list_bool(a, 1)?,
+                });
+                Ok(())
+            }),
+            "notifyPlaybackState" | "notifyPosition" | "notifyRateChange" => {
+                // mpv is the authoritative source via coordinator; ignore JS hint.
+                Ok(())
+            }
+            "notifySeek" => with_args(args, |a| {
+                playback.enqueue(Input::Seeked(i64::from(list_int(a, 0)?) * 1000));
+                Ok(())
+            }),
+            "appExit" => {
+                playback.shutdown().request();
+                Ok(())
+            }
+            "openConfigDir" => {
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Info,
+                    "Opening mpv home directory",
+                );
+                let mpv_home = jfn_paths::mpv_home()
+                    .map_err(|e| PlatformError::new("mpv config directory", e))?;
+                self.platform.open_path(&mpv_home)?;
+                Ok(())
+            }
+            name => self.handle_player_command(name, args),
+        }
     }
 
-    // mpv handle not yet initialised — return false so CEF treats the message as unhandled.
-    if jfn_mpv_handle_get().is_null() {
-        return false;
-    }
-
-    match message.name() {
-        "toggleFullscreen" => {
-            if let Some(platform) = jfn_platform_abi::try_lease() {
-                platform.toggle_fullscreen();
+    fn handle_player_command(
+        &self,
+        name: &str,
+        args: Option<&ListValue>,
+    ) -> Result<(), WebMessageError> {
+        let playback = &self.playback;
+        let player = playback.player();
+        match name {
+            "playerLoad" => with_args(args, |a| handle_player_load(a, playback)),
+            "playerStop" => Ok(player.mpv()?.stop()?),
+            "playerPause" => Ok(player.mpv()?.pause()?),
+            "playerPlay" => Ok(player.mpv()?.play()?),
+            "playerSeek" => with_args(args, |a| {
+                Ok(player
+                    .mpv()?
+                    .seek_absolute(f64::from(list_int(a, 0)?) / 1000.0)?)
+            }),
+            "playerSetVolume" => with_args(args, |a| {
+                Ok(player.mpv()?.set_volume(f64::from(list_int(a, 0)?))?)
+            }),
+            "playerSetMuted" => {
+                with_args(args, |a| Ok(player.mpv()?.set_muted(list_bool(a, 0)?)?))
             }
-            true
+            "playerSetSpeed" => with_args(args, |a| {
+                Ok(player
+                    .mpv()?
+                    .set_speed(f64::from(list_int(a, 0)?) / 1000.0)?)
+            }),
+            "playerSetSubtitle" => with_args(args, |a| {
+                let id = i64::from(list_int(a, 0)?);
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Info,
+                    &format!("playerSetSubtitle: {id}"),
+                );
+                Ok(player.mpv()?.set_subtitle_track(id)?)
+            }),
+            "playerAddSubtitle" => with_args(args, |a| {
+                let url = list_string(a, 0)?;
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Info,
+                    &format!("playerAddSubtitle: {url}"),
+                );
+                Ok(player.mpv()?.sub_add(&url)?)
+            }),
+            "playerSetAudio" => with_args(args, |a| {
+                Ok(player.mpv()?.set_audio_track(i64::from(list_int(a, 0)?))?)
+            }),
+            "playerAddAudio" => with_args(args, |a| {
+                let url = list_string(a, 0)?;
+                jfn_logging::log(
+                    jfn_logging::Category::Cef,
+                    jfn_logging::Level::Info,
+                    &format!("playerAddAudio: {url}"),
+                );
+                Ok(player.mpv()?.audio_add(&url)?)
+            }),
+            "playerSetAudioDelay" => with_args(args, |a| {
+                Ok(player.mpv()?.set_audio_delay(list_double(a, 0)?)?)
+            }),
+            "playerSetSubtitleDelay" => with_args(args, |a| {
+                Ok(player.mpv()?.set_subtitle_delay(list_double(a, 0)?)?)
+            }),
+            "playerSetAspectMode" => with_args(args, |a| {
+                Ok(player.mpv()?.set_aspect_mode(&list_string(a, 0)?)?)
+            }),
+            "playerOsdActive" => with_args(args, |a| {
+                let active = list_bool(a, 0)?;
+                if active {
+                    *self.fullscreen_before_osd.lock() = playback.fullscreen();
+                    return Ok(());
+                }
+                let was_fullscreen = *self.fullscreen_before_osd.lock();
+                if !was_fullscreen {
+                    self.platform.set_fullscreen(false)?;
+                }
+                Ok(())
+            }),
+            _ => Err(WebMessageError::Unknown),
         }
-        "saveServerUrl" => with_args(args, |a| {
-            jfn_config::set_server_url(&list_string(a, 0));
-            jfn_config::settings_save_async();
-        }),
-        "setSettingValue" => with_args(args, |a| {
-            let section = list_string(a, 0);
-            let key = list_string(a, 1);
-            let value = if a.get_type(2).as_ref() == &cef::sys::cef_value_type_t::VTYPE_STRING {
-                Some(list_string(a, 2))
-            } else {
-                None
-            };
-            apply_setting_value(&section, &key, value.as_deref());
-        }),
-        "themeColor" => with_args(args, |a| {
-            let color = list_string(a, 0);
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Debug,
-                &format!("themeColor IPC: {color}"),
-            );
-            page_color.send_replace(Rgb::from_css(&color));
-        }),
-        "setOsdVisible" => with_args(args, |a| {
-            jfn_playback::chrome::set_osd_visible(a.bool(0) != 0);
-        }),
-        "notifyMetadata" => with_args(args, |a| {
-            let meta = parse_metadata_json(&list_string(a, 0));
-            jfn_playback::chrome::set_video_active(meta.media_type == MT_VIDEO);
-            post_metadata(&meta);
-        }),
-        "notifyArtwork" => with_args(args, |a| {
-            pb_post(PbInput::Artwork(list_string(a, 0)));
-        }),
-        "notifyQueueChange" => with_args(args, |a| {
-            pb_post(PbInput::QueueCaps {
-                can_go_next: a.bool(0) != 0,
-                can_go_prev: a.bool(1) != 0,
-            });
-        }),
-        "notifyPlaybackState" => {
-            // mpv is the authoritative source via coordinator; ignore JS hint.
-            true
-        }
-        "notifySeek" => with_args(args, |a| {
-            pb_post(PbInput::Seeked(i64::from(list_int(a, 0)) * 1000));
-        }),
-        "appExit" => {
-            jfn_shutdown_initiate();
-            true
-        }
-        "openConfigDir" => {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                "Opening mpv home directory",
-            );
-            if let Some(p) = crate::platform_ops::ops() {
-                p.open_path(&jfn_paths::mpv_home());
-            }
-            true
-        }
-        name => handle_player_command(name, args),
-    }
-}
-
-/// jellyfin-web's player commands, each carried to mpv; `false` for a name
-/// that is not one.
-fn handle_player_command(name: &str, args: Option<&ListValue>) -> bool {
-    match name {
-        "playerLoad" => with_args(args, handle_player_load),
-        "playerStop" => {
-            jfn_mpv_stop();
-            true
-        }
-        "playerPause" => {
-            jfn_mpv_pause();
-            true
-        }
-        "playerPlay" => {
-            jfn_mpv_play();
-            true
-        }
-        "playerSeek" => with_args(args, |a| {
-            jfn_mpv_seek_absolute(f64::from(list_int(a, 0)) / 1000.0);
-        }),
-        "playerSetVolume" => with_args(args, |a| {
-            jfn_mpv_set_volume(f64::from(list_int(a, 0)));
-        }),
-        "playerSetMuted" => with_args(args, |a| {
-            jfn_mpv_set_muted(a.bool(0) != 0);
-        }),
-        "playerSetSpeed" => with_args(args, |a| {
-            jfn_mpv_set_speed(f64::from(list_int(a, 0)) / 1000.0);
-        }),
-        "playerSetSubtitle" => with_args(args, |a| {
-            let id = i64::from(list_int(a, 0));
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerSetSubtitle: {id}"),
-            );
-            jfn_mpv_set_subtitle_track(id);
-        }),
-        "playerAddSubtitle" => with_args(args, |a| {
-            let url = list_string(a, 0);
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerAddSubtitle: {url}"),
-            );
-            if let Some(c) = js_cstr_or_warn("playerAddSubtitle url", &url) {
-                unsafe { jfn_mpv_sub_add(c.as_ptr()) };
-            }
-        }),
-        "playerSetAudio" => with_args(args, |a| {
-            jfn_mpv_set_audio_track(i64::from(list_int(a, 0)));
-        }),
-        "playerAddAudio" => with_args(args, |a| {
-            let url = list_string(a, 0);
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Info,
-                &format!("playerAddAudio: {url}"),
-            );
-            if let Some(c) = js_cstr_or_warn("playerAddAudio url", &url) {
-                unsafe { jfn_mpv_audio_add(c.as_ptr()) };
-            }
-        }),
-        "playerSetAudioDelay" => with_args(args, |a| jfn_mpv_set_audio_delay(a.double(0))),
-        "playerSetSubtitleDelay" => with_args(args, |a| jfn_mpv_set_subtitle_delay(a.double(0))),
-        "playerSetAspectMode" => with_args(args, |a| {
-            let mode = list_string(a, 0);
-            if let Some(c) = js_cstr_or_warn("playerSetAspectMode", &mode) {
-                unsafe { jfn_mpv_set_aspect_mode(c.as_ptr()) };
-            }
-        }),
-        "playerOsdActive" => with_args(args, |a| {
-            let active = a.bool(0) != 0;
-            if active {
-                *WAS_FULLSCREEN_BEFORE_OSD.lock() = jfn_playback_fullscreen();
-                return;
-            }
-            let was_fullscreen = *WAS_FULLSCREEN_BEFORE_OSD.lock();
-            if !was_fullscreen && let Some(platform) = jfn_platform_abi::try_lease() {
-                platform.set_fullscreen(false);
-            }
-        }),
-        _ => false,
     }
 }

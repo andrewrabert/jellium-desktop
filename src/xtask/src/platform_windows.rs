@@ -17,9 +17,7 @@ pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if src.exists() {
-        xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
     Ok(())
 }
 
@@ -59,8 +57,6 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if scripts_src.exists() {
-        xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
     Ok(prefix.to_path_buf())
 }

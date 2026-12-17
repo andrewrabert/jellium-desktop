@@ -3,8 +3,10 @@ use cef::*;
 use std::os::raw::c_int;
 use std::sync::Arc;
 
-use crate::cef_string::userfree_to_string;
+use crate::cef_bool::CefBool;
+use crate::cef_string::{UrlError, loaded_url};
 use crate::client::Inner;
+use jfn_platform_abi::PlatformError;
 
 #[derive(Clone)]
 pub struct JfnLoadHandlerBuilder {
@@ -32,9 +34,17 @@ impl cef::ImplLoadHandler for JfnLoadHandlerBuilder {
         http_status_code: c_int,
     ) {
         let Some(f) = frame else { return };
-        let is_main = f.is_main() == 1;
-        let url = userfree_to_string(&f.url());
-        self.inner.on_load_end(is_main, http_status_code, &url);
+        let is_main = CefBool::from(f.is_main()) == CefBool::True;
+        match loaded_url(Some(&CefString::from(&f.url()))) {
+            Ok(url) => self
+                .inner
+                .on_load_end(is_main, http_status_code, url.as_ref()),
+            Err(e) => self
+                .inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("loaded page's URL", e)),
+        }
     }
     fn on_load_error(
         &self,
@@ -45,11 +55,23 @@ impl cef::ImplLoadHandler for JfnLoadHandlerBuilder {
         failed_url: Option<&CefString>,
     ) {
         let code: sys::cef_errorcode_t = error_code.into();
-        let text = error_text.map_or_default(std::string::ToString::to_string);
-        let url = failed_url.map_or_default(std::string::ToString::to_string);
-        let is_main = frame.is_some_and(|f| f.is_main() == 1);
-        self.inner
-            .on_load_error(is_main, code as c_int, &text, &url);
+        let is_main = frame.is_some_and(|f| CefBool::from(f.is_main()) == CefBool::True);
+        let failure = error_text
+            .and_then(CefString::as_slice)
+            .map_or_else(|| Ok(String::new()), String::from_utf16)
+            .map_err(UrlError::from)
+            .and_then(|text| Ok((text, loaded_url(failed_url)?)));
+        match failure {
+            Ok((text, url)) => {
+                self.inner
+                    .on_load_error(is_main, code as c_int, &text, url.as_ref());
+            }
+            Err(e) => self
+                .inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("page load error", e)),
+        }
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_load_handler_t {
