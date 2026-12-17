@@ -704,8 +704,8 @@ fn normalize_device_name(raw: &str, platform_default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LogicalSize, PhysicalSize, ScreenName, SettingsData, SettingsFile, WindowDecorations,
-        WindowPlacement, WindowPos, default_device_name, normalize_device_name,
+        LogicalSize, PhysicalSize, ScreenName, SettingsData, SettingsFile, UnusableGeometry,
+        WindowDecorations, WindowPlacement, WindowPos, default_device_name, normalize_device_name,
     };
 
     const PLATFORM: &str = "platform-host";
@@ -746,7 +746,7 @@ mod tests {
     fn loaded(json: &str) -> SettingsData {
         let file: SettingsFile = serde_json::from_str(json).expect("valid json");
         let mut data = SettingsData::default();
-        data.overlay(file);
+        data.overlay(file).expect("usable geometry");
         data
     }
 
@@ -836,14 +836,20 @@ mod tests {
     }
 
     #[test]
-    fn wrong_typed_key_is_ignored_and_rest_of_file_loads() {
-        let data = loaded(concat!(
-            r#"{"windowWidth":"wide","windowHeight":900,"#,
-            r#""serverUrl":"http://host","hideScrollbar":7}"#,
-        ));
-        assert_eq!(data.window.physical, None);
-        assert!(data.chrome.hide_scrollbar);
-        assert_eq!(data.server_url, "http://host");
+    fn a_wrong_typed_key_fails_the_load() {
+        for (json, reason) in [
+            (
+                r#"{"windowWidth":"wide","windowHeight":900,"serverUrl":"http://host"}"#,
+                r#"invalid type: string "wide", expected i32"#,
+            ),
+            (
+                r#"{"serverUrl":"http://host","hideScrollbar":7}"#,
+                "invalid type: integer `7`, expected a boolean",
+            ),
+        ] {
+            let error = serde_json::from_str::<SettingsFile>(json).expect_err(json);
+            assert!(error.to_string().starts_with(reason), "{json}: {error}");
+        }
     }
 
     #[test]
@@ -855,18 +861,32 @@ mod tests {
         assert_eq!(data.window.physical, Some(PhysicalSize { w: 1600, h: 900 }));
         assert_eq!(data.window.logical, Some(LogicalSize { w: 1280, h: 720 }));
 
-        for json in [
-            r#"{"windowWidth":1600,"windowLogicalWidth":1280}"#,
-            concat!(
-                r#"{"windowWidth":0,"windowHeight":900,"#,
-                r#""windowLogicalWidth":1280,"windowLogicalHeight":0}"#,
+        for (json, unusable) in [
+            (r#"{"windowWidth":1600}"#, UnusableGeometry::PhysicalSize),
+            (
+                r#"{"windowLogicalWidth":1280}"#,
+                UnusableGeometry::LogicalSize,
             ),
-            concat!(
-                r#"{"windowWidth":-1600,"windowHeight":900,"#,
-                r#""windowLogicalWidth":1280,"windowLogicalHeight":-720}"#,
+            (
+                r#"{"windowWidth":0,"windowHeight":900}"#,
+                UnusableGeometry::PhysicalSize,
+            ),
+            (
+                r#"{"windowLogicalWidth":1280,"windowLogicalHeight":0}"#,
+                UnusableGeometry::LogicalSize,
+            ),
+            (
+                r#"{"windowWidth":-1600,"windowHeight":900}"#,
+                UnusableGeometry::PhysicalSize,
+            ),
+            (
+                r#"{"windowLogicalWidth":1280,"windowLogicalHeight":-720}"#,
+                UnusableGeometry::LogicalSize,
             ),
         ] {
-            let data = loaded(json);
+            let file: SettingsFile = serde_json::from_str(json).expect("valid json");
+            let mut data = SettingsData::default();
+            assert_eq!(data.overlay(file), Err(unusable), "{json}");
             assert_eq!(data.window.physical, None, "{json}");
             assert_eq!(data.window.logical, None, "{json}");
             let text = serde_json::to_string(&data.to_file()).expect("serializes");
@@ -901,30 +921,46 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_or_empty_window_screen_names_the_primary() {
-        for json in [
-            r#"{"windowX":100,"windowY":50}"#,
-            r#"{"windowX":100,"windowY":50,"windowScreen":""}"#,
+    fn an_absent_window_screen_names_the_primary_and_an_unnamed_one_fails_the_load() {
+        let data = loaded(r#"{"windowX":100,"windowY":50}"#);
+        assert_eq!(
+            data.window.placement,
+            Some(WindowPlacement::new(None, WindowPos { x: 100, y: 50 }))
+        );
+        let text = serde_json::to_string(&data.to_file()).expect("serializes");
+        assert!(!text.contains("windowScreen"));
+
+        let file: SettingsFile =
+            serde_json::from_str(r#"{"windowX":100,"windowY":50,"windowScreen":""}"#)
+                .expect("valid json");
+        let mut data = SettingsData::default();
+        assert_eq!(data.overlay(file), Err(UnusableGeometry::Screen));
+        assert_eq!(data.window.placement, None);
+
+        let error = serde_json::from_str::<SettingsFile>(
             r#"{"windowX":100,"windowY":50,"windowScreen":7}"#,
-        ] {
-            let data = loaded(json);
-            assert_eq!(
-                data.window.placement,
-                Some(WindowPlacement::new(None, WindowPos { x: 100, y: 50 })),
-                "{json}"
-            );
-            let text = serde_json::to_string(&data.to_file()).expect("serializes");
-            assert!(!text.contains("windowScreen"), "{json}");
-        }
+        )
+        .expect_err("a screen name is a string");
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid type: integer `7`, expected a string"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn a_window_screen_without_a_position_is_ignored() {
-        for json in [
-            r#"{"windowScreen":"DISPLAY2"}"#,
-            r#"{"windowX":100,"windowScreen":"DISPLAY2"}"#,
+    fn a_window_screen_without_a_position_fails_the_load() {
+        for (json, unusable) in [
+            (r#"{"windowScreen":"DISPLAY2"}"#, UnusableGeometry::Screen),
+            (
+                r#"{"windowX":100,"windowScreen":"DISPLAY2"}"#,
+                UnusableGeometry::Position,
+            ),
         ] {
-            let data = loaded(json);
+            let file: SettingsFile = serde_json::from_str(json).expect("valid json");
+            let mut data = SettingsData::default();
+            assert_eq!(data.overlay(file), Err(unusable), "{json}");
             assert_eq!(data.window.placement, None, "{json}");
             let text = serde_json::to_string(&data.to_file()).expect("serializes");
             assert!(!text.contains("windowScreen"), "{json}");
@@ -932,10 +968,19 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_and_unknown_decorations_are_ignored() {
-        let data = loaded(r#"{"nope":1,"windowDecorations":"fancy","serverUrl":"u"}"#);
+    fn unknown_keys_are_ignored_and_unknown_decorations_fail_the_load() {
+        let data = loaded(r#"{"nope":1,"serverUrl":"u"}"#);
         assert_eq!(data.chrome.decorations, None);
         assert_eq!(data.server_url, "u");
+
+        let error = serde_json::from_str::<SettingsFile>(
+            r#"{"windowDecorations":"fancy","serverUrl":"u"}"#,
+        )
+        .expect_err("no such decorations");
+        assert!(
+            error.to_string().starts_with("unknown variant `fancy`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -960,7 +1005,7 @@ mod tests {
             device_name: "box".into(),
             ..SettingsData::default()
         };
-        let text = data.cli_json();
+        let text = data.cli_json().expect("serializes");
         assert_eq!(
             keys(&text),
             [
@@ -977,7 +1022,7 @@ mod tests {
         assert!(text.contains(&format!(r#""hwdecOptions":{options}"#)));
         assert!(text.contains(&format!(
             r#""deviceNameDefault":"{}""#,
-            default_device_name()
+            default_device_name().expect("the hostname is Unicode")
         )));
     }
 

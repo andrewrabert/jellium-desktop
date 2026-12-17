@@ -223,7 +223,13 @@ mod tests {
     #[test]
     fn dropping_unactivated_manager_ends_its_task_before_the_loop() -> std::io::Result<()> {
         let rt = runtime()?;
-        let mut manager = jfn_manager_prepare(rt.handle());
+        let (_lifecycle, events) = tokio::sync::mpsc::unbounded_channel();
+        let mut manager = jfn_manager_prepare(
+            rt.handle(),
+            jfn_platform_abi::LivePlatform::preparing(),
+            events,
+            Shutdown::default(),
+        );
         let worker = manager.worker.take();
         // There is no installed platform or CEF session in this unit test.
         // Entering manager_loop or its wake callback would violate that setup.

@@ -1478,15 +1478,18 @@ pub(crate) const fn point(p: WindowPoint) -> Point {
 
 #[cfg(test)]
 mod tests {
-    fn reporting(
-        body: impl FnOnce() + Send + 'static,
-    ) -> (std::thread::JoinHandle<()>, super::oneshot::Receiver<()>) {
+    fn reporting(body: impl FnOnce() + Send + 'static) -> super::Actor {
+        let (stop, _stopped) = super::oneshot::channel();
         let (exit, exited) = super::oneshot::channel();
         let thread = std::thread::spawn(move || {
             let _exit = exit;
             body();
         });
-        (thread, exited)
+        super::Actor {
+            stop,
+            thread,
+            exited,
+        }
     }
 
     fn private_runtime() -> tokio::runtime::Runtime {
@@ -1497,80 +1500,100 @@ mod tests {
     }
 
     #[test]
-    fn bounded_join_observes_exit_and_panic() {
+    fn join_observes_exit_and_panic() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (thread, exited) = reporting(|| {});
+        assert_eq!(rt.block_on(reporting(|| {}).join()), Ok(()));
         assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
-            super::JoinOutcome::Terminated
-        );
-        let (thread, exited) = reporting(|| std::panic::resume_unwind(Box::new("test panic")));
-        assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
-            super::JoinOutcome::Panicked
+            rt.block_on(reporting(|| std::panic::resume_unwind(Box::new("test panic"))).join()),
+            Err(super::RenderThreadPanicked)
         );
     }
 
     #[test]
-    fn bounded_join_does_not_wait_for_a_blocked_worker() {
+    fn join_waits_for_a_blocked_worker() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, rx) = super::oneshot::channel::<()>();
-        let (thread, exited) = reporting(move || {
-            rx.blocking_recv().unwrap_or_default();
-        });
-        assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::Duration::ZERO)),
-            super::JoinOutcome::TimedOut
+        let mut joined = std::pin::pin!(
+            reporting(move || {
+                rx.blocking_recv().unwrap_or_default();
+            })
+            .join()
         );
-        // Release the worker after the bounded wait returns.
+        assert!(
+            joined
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
         drop(tx);
+        assert_eq!(rt.block_on(joined), Ok(()));
     }
 
     #[test]
     fn target_wait_observes_readiness() {
         let rt = private_runtime();
-        let frame_requested = super::Notify::new();
-        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        frame_requested.notify_one();
-        let mut queries = 0;
-        let target = rt.block_on(super::await_target(
-            &frame_requested,
-            &mut shutdown_rx,
-            super::Instant::now() + super::TARGET_WAIT,
-            || {
-                queries += 1;
-                (queries == 2).then_some(42)
-            },
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let target = rt.block_on(super::window_target(
+            &platform,
+            super::SurfaceHandle::from_id(1),
+            &Arc::new(super::Notify::new()),
         ));
-        assert_eq!(target, Ok(42));
+        assert!(matches!(
+            target,
+            jfn_gpu_paint::WindowTarget::Xcb { window: 42, .. }
+        ));
     }
 
     #[test]
-    fn target_wait_stops_on_shutdown_or_deadline() {
+    fn target_wait_stops_on_shutdown() {
         let rt = private_runtime();
-        let frame_requested = super::Notify::new();
-        let (shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        shutdown_tx.send(()).unwrap();
-        assert_eq!(
-            rt.block_on(super::await_target(
-                &frame_requested,
-                &mut shutdown_rx,
-                super::Instant::now() + super::TARGET_WAIT,
-                || None::<()>
-            )),
-            Err(super::TargetWaitError::Shutdown)
+        let gpu = crate::fake_platform::gpu();
+        let platform = crate::fake_platform::lease(Arc::clone(&gpu));
+        let shutdown = Shutdown::default();
+        let window_changes = jfn_platform_abi::WindowChanges::default();
+        let (lifecycle, _events) = unbounded_channel();
+        let playback = jfn_playback::PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            jfn_playback::lifecycle::Lifecycle::new(lifecycle, shutdown.clone()),
+            shutdown.clone(),
+            window_changes.clone(),
         );
-        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        frame_requested.notify_one();
-        assert_eq!(
-            rt.block_on(super::await_target(
-                &frame_requested,
-                &mut shutdown_rx,
-                super::Instant::now(),
-                || None::<()>
+        let (_theme_color, theme_color) = watch::channel(jfn_color::Rgb::from_packed(0));
+        let (_chrome, chrome) = watch::channel(ChromeInputs::default());
+        let warmup = crate::shell::FontWarmup::start().unwrap();
+        let application = crate::shell::Application {
+            metadata: crate::shell::metadata::ApplicationMetadata::testing(),
+            actions: crate::shell::ApplicationActions {
+                open_menu: Arc::new(|_, _, _| Ok(())),
+            },
+            theme_color,
+            connect_screen: watch::Sender::new(crate::theme_color::ConnectScreen::Showing),
+            chrome,
+            router: Arc::new(jfn_input::Router::new(
+                LivePlatform::preparing(),
+                playback.handle(),
             )),
-            Err(super::TargetWaitError::Timeout)
-        );
+            window_changes,
+            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            fonts: warmup.fonts(),
+        };
+        let (stop, stopped) = super::oneshot::channel();
+        let (on_ready, mut ready) = super::oneshot::channel();
+        drop(stop);
+        rt.block_on(super::run(
+            super::SurfaceHandle::from_id(1),
+            &gpu,
+            Channel::new(LivePlatform::preparing(), shutdown),
+            stopped,
+            application,
+            &platform,
+            on_ready,
+        ));
+        assert!(matches!(
+            ready.try_recv(),
+            Err(super::oneshot::error::TryRecvError::Closed)
+        ));
+        warmup.join().unwrap();
     }
 
     use super::*;
@@ -1654,11 +1677,18 @@ mod tests {
             ))
         ));
 
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::default(),
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(
+                String::new(),
+                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            ),
+            titlebar: Titlebar::new(platform, Shutdown::default()),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1729,11 +1759,18 @@ mod tests {
             ))
         ));
 
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::default(),
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(
+                String::new(),
+                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            ),
+            titlebar: Titlebar::new(platform, Shutdown::default()),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1757,11 +1794,18 @@ mod tests {
 
     #[test]
     fn about_selection_retains_pre_event_settings_focus_and_scroll() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::default(),
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(
+                String::new(),
+                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            ),
+            titlebar: Titlebar::new(platform, Shutdown::default()),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1849,11 +1893,18 @@ mod tests {
 
     #[test]
     fn tab_directions_are_forward_and_backward_in_settings() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::default(),
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(
+                String::new(),
+                jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            ),
+            titlebar: Titlebar::new(platform, Shutdown::default()),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,

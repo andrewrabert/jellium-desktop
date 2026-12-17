@@ -1144,19 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_error_degrades_backend() {
-        assert!(!PresentError::ShmAlloc.is_degrading());
-        assert!(!PresentError::DmabufCreate.is_degrading());
-
-        let mut backend = Backend::Gpu { painter: None };
-        let flag = AtomicBool::new(false);
-        let old = degrade(&mut backend, &flag);
-        assert!(old.is_none());
-        assert!(matches!(backend, Backend::Shm { .. }));
-        assert!(flag.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn first_post_fallback_frame_full_copies() {
         let mb = LayerState::new(vp());
         assert!(mb.needs_full_copy(100, 100));
@@ -1165,7 +1152,8 @@ mod tests {
     #[test]
     fn copy_dirty_rect_clamps_negative_origin() {
         let pixels = vec![0xABu8; 4 * 4 * 4];
-        let r = copy_dirty_rect(&pixels, 16, 4, 4, &rect(-2, -2, 4, 4)).unwrap();
+        let frame = SoftwareFrame::new(&pixels, &[], 4, 4).unwrap();
+        let r = copy_dirty_rect(&frame, &rect(-2, -2, 4, 4)).unwrap();
         assert_eq!((r.x, r.y, r.w, r.h), (0, 0, 2, 2));
         assert_eq!(r.pixels.len(), 2 * 2 * 4);
     }
@@ -1173,37 +1161,40 @@ mod tests {
     #[test]
     fn copy_dirty_rect_clamps_overflow() {
         let pixels = vec![0u8; 4 * 4 * 4];
-        let r = copy_dirty_rect(&pixels, 16, 4, 4, &rect(2, 2, 10, 10)).unwrap();
+        let frame = SoftwareFrame::new(&pixels, &[], 4, 4).unwrap();
+        let r = copy_dirty_rect(&frame, &rect(2, 2, 10, 10)).unwrap();
         assert_eq!((r.w, r.h), (2, 2));
     }
 
     #[test]
     fn copy_dirty_rect_rejects_zero_area() {
         let pixels = vec![0u8; 4 * 4 * 4];
-        assert!(copy_dirty_rect(&pixels, 16, 4, 4, &rect(0, 0, 0, 5)).is_none());
-        assert!(copy_dirty_rect(&pixels, 16, 4, 4, &rect(4, 0, 4, 4)).is_none());
+        let frame = SoftwareFrame::new(&pixels, &[], 4, 4).unwrap();
+        assert!(copy_dirty_rect(&frame, &rect(0, 0, 0, 5)).is_none());
+        assert!(copy_dirty_rect(&frame, &rect(4, 0, 4, 4)).is_none());
     }
 
     #[test]
-    fn copy_dirty_rect_skips_row_past_buffer() {
-        // A stride that lies about the buffer length pushes later rows out of
-        // range; `get` skips them instead of panicking.
+    fn a_frame_with_fewer_rows_than_its_height_is_refused() {
         let pixels = vec![0u8; 8];
-        let r = copy_dirty_rect(&pixels, 1_000, 2, 2, &rect(0, 0, 2, 2)).unwrap();
-        // First row fits (off 0..8); the second (off 1000..) is out of range.
-        assert_eq!(r.pixels.len(), 8);
+        assert!(matches!(
+            SoftwareFrame::new(&pixels, &[], 2, 2),
+            Err(DrawError::ShortPixels { have: 8, need: 16 })
+        ));
     }
 
     #[test]
     fn copy_dirty_rect_extreme_extent_does_not_panic() {
         let pixels = vec![0u8; 4 * 4 * 4];
-        let r = copy_dirty_rect(&pixels, 16, 4, 4, &rect(3, 3, i32::MAX, i32::MAX)).unwrap();
+        let frame = SoftwareFrame::new(&pixels, &[], 4, 4).unwrap();
+        let r = copy_dirty_rect(&frame, &rect(3, 3, i32::MAX, i32::MAX)).unwrap();
         assert_eq!((r.w, r.h), (1, 1));
-        assert!(copy_dirty_rect(&pixels, 16, 4, 4, &rect(i32::MAX, 0, i32::MAX, 4)).is_none());
+        assert!(copy_dirty_rect(&frame, &rect(i32::MAX, 0, i32::MAX, 4)).is_none());
     }
 
     #[test]
-    fn apply_dirty_to_shadow_extreme_offsets_do_not_panic() {
+    #[should_panic(expected = "out of range for slice")]
+    fn apply_dirty_to_shadow_panics_on_extreme_offsets() {
         let mut shadow = vec![0u8; 4 * 2 * 2];
         let rects = vec![ShmRect {
             x: i32::MAX,
@@ -1213,7 +1204,6 @@ mod tests {
             pixels: vec![0xFF; 4],
         }];
         apply_dirty_to_shadow(&mut shadow, 2, &rects);
-        assert_eq!(shadow, vec![0u8; 16]);
     }
 
     #[test]
@@ -1232,7 +1222,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_dirty_to_shadow_skips_rect_exceeding_shadow() {
+    #[should_panic(expected = "out of range for slice")]
+    fn apply_dirty_to_shadow_panics_on_rect_exceeding_shadow() {
         let mut shadow = vec![0u8; 4 * 2 * 2];
         let rects = vec![ShmRect {
             x: 5,
@@ -1242,7 +1233,6 @@ mod tests {
             pixels: vec![0xFF; 4],
         }];
         apply_dirty_to_shadow(&mut shadow, 2, &rects);
-        assert_eq!(shadow, vec![0u8; 16]);
     }
 
     #[test]

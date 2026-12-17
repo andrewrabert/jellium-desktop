@@ -512,7 +512,7 @@ mod tests {
     fn awaiting(base: &str) -> Painting {
         Painting::Awaiting {
             navigation: crate::Navigation::new(1),
-            base: base.to_owned(),
+            base: Url::parse(base).unwrap(),
         }
     }
 
@@ -521,31 +521,38 @@ mod tests {
         let navigation = crate::Navigation::new(1);
         let mut painting = awaiting(SUBPATH_BASE);
         assert!(!painting.mark_presented(navigation));
-        let mut painting = painting.loaded("https://host/jellyfin/web/index.html");
+        let mut painting =
+            painting.loaded(&Url::parse("https://host/jellyfin/web/index.html").unwrap());
         assert!(!painting.mark_presented(crate::Navigation::new(2)));
         assert_eq!(painting.witness(), Some(navigation));
         assert!(painting.mark_presented(navigation));
         assert_eq!(painting.witness(), None);
         assert!(!painting.mark_presented(navigation));
-        assert_eq!(painting.navigation_of(SUBPATH_BASE), Some(navigation));
+        assert_eq!(
+            painting.navigation_of(&Url::parse(SUBPATH_BASE).unwrap()),
+            Some(navigation)
+        );
     }
 
     #[test]
     fn a_subpath_hosted_navigation_is_promoted_by_its_own_page() {
-        let painting = awaiting(SUBPATH_BASE).loaded("https://host/jellyfin/web/index.html");
+        let painting = awaiting(SUBPATH_BASE)
+            .loaded(&Url::parse("https://host/jellyfin/web/index.html").unwrap());
         assert_eq!(painting.witness(), Some(crate::Navigation::new(1)));
     }
 
     #[test]
     fn a_page_of_another_base_promotes_nothing() {
-        let painting = awaiting(SUBPATH_BASE).loaded("https://host/web/index.html");
+        let painting =
+            awaiting(SUBPATH_BASE).loaded(&Url::parse("https://host/web/index.html").unwrap());
         assert_eq!(painting.witness(), None);
     }
 
     #[test]
     fn a_failed_load_of_a_subpath_hosted_page_charges_its_navigation() {
         assert_eq!(
-            awaiting(SUBPATH_BASE).navigation_of("https://host/jellyfin/web/index.html"),
+            awaiting(SUBPATH_BASE)
+                .navigation_of(&Url::parse("https://host/jellyfin/web/index.html").unwrap()),
             Some(crate::Navigation::new(1))
         );
     }

@@ -88,12 +88,16 @@ impl Stack {
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_settings() -> Self {
+    pub(crate) fn testing_settings(platform: PlatformLease) -> Self {
         Self {
-            settings_factory: crate::shell::settings::Settings::testing,
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
+                platform,
             )))],
         }
     }
@@ -277,12 +281,17 @@ impl Stack {
 
 #[cfg(test)]
 mod tests {
+    use jfn_gpu_paint::DisplayRefresh;
+
     use super::{Identity, Message, Stack, Transition, View};
     impl Stack {
         fn transition(&mut self, transition: Transition) {
             self.update(
                 transition,
-                &mut crate::connection::Connection::new(String::new()),
+                &mut crate::connection::Connection::new(
+                    String::new(),
+                    jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+                ),
             );
         }
     }
@@ -292,7 +301,10 @@ mod tests {
     fn each_opener_selects_its_tab() {
         let mut stack = Stack::empty(
             crate::shell::metadata::ApplicationMetadata::testing(),
-            crate::shell::settings::Settings::testing,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+            crate::shell::lang::strings_for("en"),
+            DisplayRefresh::default(),
+            jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
         );
         stack.transition(Transition::OpenClientSettings);
         assert_eq!(stack.active_settings_tab(), Some(Tab::Settings));
@@ -300,7 +312,10 @@ mod tests {
 
         let mut stack = Stack::empty(
             crate::shell::metadata::ApplicationMetadata::testing(),
-            crate::shell::settings::Settings::testing,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+            crate::shell::lang::strings_for("en"),
+            DisplayRefresh::default(),
+            jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
         );
         stack.transition(Transition::OpenAbout);
         assert_eq!(stack.active_settings_tab(), Some(Tab::About));
@@ -309,11 +324,16 @@ mod tests {
 
     #[test]
     fn retargeting_keeps_the_owned_settings() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
-            settings_factory: crate::shell::settings::Settings::testing,
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
+                platform,
             )))],
         };
         stack
@@ -332,11 +352,16 @@ mod tests {
 
     #[test]
     fn escape_closes_the_single_overlay() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
-            settings_factory: crate::shell::settings::Settings::testing,
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::About,
+                platform,
             )))],
         };
         stack.transition(Transition::Escape);
@@ -346,11 +371,15 @@ mod tests {
     #[test]
     fn backdrop_and_x_dismiss_messages_close_the_single_overlay() {
         for tab in [Tab::Settings, Tab::About] {
+            let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
             let mut stack = Stack {
-                settings_factory: crate::shell::settings::Settings::testing,
+                platform: platform.clone(),
+                strings: crate::shell::lang::strings_for("en"),
+                display: DisplayRefresh::default(),
+                save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
                 metadata: crate::shell::metadata::ApplicationMetadata::testing(),
                 views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
-                    tab,
+                    tab, platform,
                 )))],
             };
             stack.transition(Transition::Message(Message::SettingsOverlay(

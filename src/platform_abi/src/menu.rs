@@ -254,21 +254,20 @@ mod tests {
 
     use super::*;
 
-    fn item(id: c_int, enabled: bool, separator: bool) -> MenuItem {
-        MenuItem {
-            id,
+    fn item(id: c_int, enabled: bool) -> MenuItem {
+        MenuItem::Command {
+            id: MenuItemId::new(id),
             label: String::new(),
             enabled,
-            separator,
         }
     }
 
-    fn recorder() -> (Arc<Mutex<Vec<c_int>>>, MenuSelection) {
+    fn recorder() -> (Arc<Mutex<Vec<MenuOutcome>>>, MenuSelection) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let selection = MenuSelection::new(move |id| {
+        let selection = MenuSelection::new(move |outcome| {
             if let Ok(mut v) = sink.lock() {
-                v.push(id);
+                v.push(outcome);
             }
         });
         (seen, selection)
@@ -280,42 +279,33 @@ mod tests {
         drop(sel);
         assert_eq!(
             seen.lock().ok().map(|v| v.clone()),
-            Some(vec![MENU_DISMISSED])
+            Some(vec![MenuOutcome::Dismissed])
         );
     }
 
     #[test]
     fn a_resolved_selection_fires_once_with_its_id() {
         let (seen, sel) = recorder();
-        sel.resolve(7);
-        assert_eq!(seen.lock().ok().map(|v| v.clone()), Some(vec![7]));
+        let chosen = MenuOutcome::Chosen(MenuItemId::new(7));
+        sel.resolve(chosen);
+        assert_eq!(seen.lock().ok().map(|v| v.clone()), Some(vec![chosen]));
     }
 
     #[test]
     fn separators_and_disabled_items_are_not_selectable() {
         assert!(!menu_has_selectable(&[]));
-        assert!(!menu_has_selectable(&[
-            item(0, false, true),
-            item(1, false, false)
-        ]));
-        assert!(!menu_has_selectable(&[item(0, true, true)]));
-        assert!(menu_has_selectable(&[
-            item(0, false, true),
-            item(1, true, false)
-        ]));
+        assert!(!menu_has_selectable(&[MenuItem::Separator, item(1, false)]));
+        assert!(!menu_has_selectable(&[MenuItem::Separator]));
+        assert!(menu_has_selectable(&[MenuItem::Separator, item(1, true)]));
     }
 
     #[test]
     fn an_initial_row_survives_only_when_it_is_selectable() {
-        let items = [
-            item(10, true, false),
-            item(0, false, true),
-            item(20, false, false),
-        ];
-        assert_eq!(menu_initial_row(&items, 0), 0);
-        assert_eq!(menu_initial_row(&items, 1), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, 2), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, 3), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, MENU_DISMISSED), MENU_DISMISSED);
+        let items = [item(10, true), MenuItem::Separator, item(20, false)];
+        let initial_row = |id| menu_initial_row(&items, Some(MenuItemId::new(id)));
+        assert_eq!(initial_row(10), Some(0));
+        assert_eq!(initial_row(20), None);
+        assert_eq!(initial_row(30), None);
+        assert_eq!(menu_initial_row(&items, None), None);
     }
 }

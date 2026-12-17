@@ -486,31 +486,30 @@ mod font_tests {
     use super::*;
     #[test]
     fn warmup_unwind_releases_waiter_with_failure() {
-        let (sender, mut receiver) = oneshot::channel();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            warm_fonts_with(
-                || std::panic::resume_unwind(Box::new("injected font failure")),
-                |result| {
-                    assert!(sender.send(result).is_ok());
-                },
-            );
-        }));
-        assert!(result.is_err());
+        let (progress, fonts) = watch::channel(FontScan::Running);
+        let warmup = FontWarmup {
+            worker: std::thread::spawn(move || {
+                let _progress = progress;
+                std::panic::resume_unwind(Box::new("injected font failure"));
+            }),
+            fonts: Fonts(fonts),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         assert!(matches!(
-            receiver.try_recv(),
-            Ok(Err(FontWarmupError::Panicked))
+            rt.block_on(warmup.fonts().ready()),
+            Err(FontWarmupError::Panicked)
         ));
+        assert!(matches!(warmup.join(), Err(FontWarmupError::Panicked)));
     }
     #[test]
-    fn warmup_success_publishes_readiness_once() {
-        let (sender, mut receiver) = oneshot::channel();
-        warm_fonts_with(
-            || {},
-            |result| {
-                assert!(sender.send(result).is_ok());
-            },
-        );
-        assert!(matches!(receiver.try_recv(), Ok(Ok(()))));
-        assert!(receiver.try_recv().is_err());
+    fn warmup_success_publishes_readiness() {
+        let warmup = FontWarmup::start().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(matches!(rt.block_on(warmup.fonts().ready()), Ok(())));
+        assert!(matches!(warmup.join(), Ok(())));
     }
 }

@@ -758,7 +758,7 @@ mod tests {
     use std::sync::OnceLock;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-    use jfn_platform_abi::Scale;
+    use jfn_platform_abi::{MenuItemId, Scale};
 
     use super::*;
 
@@ -831,7 +831,7 @@ mod tests {
     fn menu_on(surface: Arc<dyn PopupSurface>, alive: bool) -> SoftwareMenu {
         let thread = alive.then(|| std::thread::spawn(|| {}));
         SoftwareMenu {
-            emitter: Emitter::new(surface),
+            emitter: Emitter::new(surface, Shutdown::default()),
             thread: Mutex::new(thread),
         }
     }
@@ -844,32 +844,31 @@ mod tests {
 
     fn request_row(
         items: Vec<MenuItem>,
-        initial: c_int,
-    ) -> (MenuRequest, UnboundedReceiver<c_int>) {
-        let (tx, rx) = unbounded_channel::<c_int>();
+        initial: Option<MenuItemId>,
+    ) -> (MenuRequest, UnboundedReceiver<MenuOutcome>) {
+        let (tx, rx) = unbounded_channel::<MenuOutcome>();
         let req = MenuRequest {
             items,
             anchor: WindowPoint::from_window(0.0, 0.0),
             basis: WindowBasis::FIXED,
             width: 0,
             initial,
-            on_selected: MenuSelection::new(move |id| {
-                let _ = tx.send(id);
+            on_selected: MenuSelection::new(move |outcome| {
+                let _ = tx.send(outcome);
             }),
         };
         (req, rx)
     }
 
-    fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<c_int>) {
-        request_row(items, MENU_DISMISSED)
+    fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<MenuOutcome>) {
+        request_row(items, None)
     }
 
     fn selectable_item() -> MenuItem {
-        MenuItem {
-            id: 1,
+        MenuItem::Command {
+            id: MenuItemId::new(1),
             label: "One".into(),
             enabled: true,
-            separator: false,
         }
     }
 
@@ -931,9 +930,11 @@ mod tests {
         let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         deliver_layout_sized(&menu, 1, 1);
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
+        assert!(menu.emitter.shutdown.is_requested());
+        assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
     #[test]
@@ -975,7 +976,7 @@ mod tests {
         if let Ok(handle) = handle {
             menu.hide(handle).unwrap();
         }
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
     }
 
     #[test]
@@ -985,7 +986,7 @@ mod tests {
         let stale = menu.open(first);
         let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
-        assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(first_rx.try_recv(), Ok(MenuOutcome::Dismissed));
         if let Ok(stale) = stale {
             menu.hide(stale).unwrap();
         }
@@ -998,14 +999,9 @@ mod tests {
         let (_surface, menu) = recorded(true);
         let (live, mut live_rx) = request(vec![selectable_item()]);
         assert!(menu.open(live).is_ok());
-        let (req, mut rx) = request(vec![MenuItem {
-            id: 0,
-            label: String::new(),
-            enabled: false,
-            separator: true,
-        }]);
+        let (req, mut rx) = request(vec![MenuItem::Separator]);
         assert_eq!(menu.open(req), Err(MenuOpenError::NothingSelectable));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(live_rx.try_recv().is_err());
         assert!(menu.is_engaged());
     }
@@ -1015,7 +1011,7 @@ mod tests {
         let (_surface, menu) = recorded(false);
         let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::EngineUnavailable));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
     }
 
@@ -1025,7 +1021,7 @@ mod tests {
         *surface.basis.lock() = WindowBasis::FIXED.next();
         let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::StaleBasis));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
     }
 
@@ -1036,7 +1032,7 @@ mod tests {
         assert!(menu.open(req).is_ok());
         *surface.basis.lock() = WindowBasis::FIXED.next();
         deliver_layout(&menu);
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(surface.seen.lock().is_empty());
     }
 
@@ -1052,9 +1048,11 @@ mod tests {
                 scale: Scale::ONE,
             }),
         );
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
+        assert!(menu.emitter.shutdown.is_requested());
+        assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
     #[test]
@@ -1068,7 +1066,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         *surface.basis.lock() = WindowBasis::FIXED.next();
         menu.window_changed();
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert_eq!(*surface.seen.lock(), vec!["create", "destroy"]);
     }
 
@@ -1092,7 +1090,7 @@ mod tests {
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
         let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
-        assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(first_rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(second_rx.try_recv().is_err());
         deliver_layout(&menu);
         assert_eq!(*surface.seen.lock(), vec!["create", "destroy", "create"]);
@@ -1117,9 +1115,9 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_initial_row_highlights_nothing() {
+    fn an_initial_command_the_menu_lacks_highlights_nothing() {
         let (_surface, menu) = recorded(true);
-        let (req, _rx) = request_row(vec![selectable_item()], 5);
+        let (req, _rx) = request_row(vec![selectable_item()], Some(MenuItemId::new(5)));
         assert!(menu.open(req).is_ok());
         let active = menu
             .emitter
@@ -1128,7 +1126,7 @@ mod tests {
             .session
             .menu()
             .map(|m| m.fsm.active);
-        assert_eq!(active, Some(MENU_DISMISSED));
+        assert_eq!(active, Some(None));
     }
 
     #[test]

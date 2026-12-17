@@ -219,23 +219,32 @@ mod tests {
     #[test]
     fn null_pointer_decodes_to_none() {
         let n = unsafe { Node::from_raw(std::ptr::null()) };
-        assert_eq!(n, Node::None);
+        assert_eq!(n, Ok(Node::None));
     }
 
     #[test]
     fn scalar_formats_round_trip() {
         let n = raw_int(42);
-        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Node::Int(42));
+        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Ok(Node::Int(42)));
         let n = raw_double(2.5);
-        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Node::Double(2.5));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Double(2.5))
+        );
         let n = raw_flag(true);
-        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Node::Flag(true));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Flag(true))
+        );
         let n = raw_flag(false);
-        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Node::Flag(false));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Flag(false))
+        );
     }
 
     #[test]
-    fn map_decodes_keys_and_values() -> Result<(), std::ffi::NulError> {
+    fn map_decodes_keys_and_values() -> Result<(), Box<dyn std::error::Error>> {
         // { "w": 1920, "h": 1080 }
         let mut values = vec![raw_int(1920), raw_int(1080)];
         let key_w = CString::new("w")?;
@@ -251,7 +260,7 @@ mod tests {
         root.format = sys::mpv_format::MPV_FORMAT_NODE_MAP;
         root.u.list = (&raw const list).cast_mut();
 
-        let n = unsafe { Node::from_raw(&raw const root) };
+        let n = unsafe { Node::from_raw(&raw const root) }?;
         assert_eq!(n.get("w").and_then(Node::as_int), Some(1920));
         assert_eq!(n.get("h").and_then(Node::as_int), Some(1080));
         assert!(n.get("missing").is_none());
@@ -270,7 +279,7 @@ mod tests {
         root.format = sys::mpv_format::MPV_FORMAT_NODE_ARRAY;
         root.u.list = (&raw const list).cast_mut();
 
-        let n = unsafe { Node::from_raw(&raw const root) };
+        let n = unsafe { Node::from_raw(&raw const root) }?;
         let arr = n.as_array().ok_or("expected array")?;
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0].as_int(), Some(1));
@@ -289,6 +298,6 @@ mod tests {
         root.format = sys::mpv_format::MPV_FORMAT_NODE_ARRAY;
         root.u.list = (&raw const list).cast_mut();
         let n = unsafe { Node::from_raw(&raw const root) };
-        assert_eq!(n.as_array().map(Vec::len), Some(0));
+        assert_eq!(n, Ok(Node::Array(Vec::new())));
     }
 }

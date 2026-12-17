@@ -508,7 +508,13 @@ mod tests {
 
     #[test]
     fn dispatch_allows_registration_for_the_next_batch_and_preserves_order() {
-        let coord = Arc::new(PlaybackCoordinator::new());
+        let shutdown = Shutdown::default();
+        let coord = Arc::new(PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        ));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let weak = Arc::downgrade(&coord);
         let registered = std::sync::atomic::AtomicBool::new(false);
@@ -549,13 +555,13 @@ mod tests {
 
         let events = [PlaybackEvent::new(PlaybackEventKind::Seeked)];
         let actions = [action()];
-        dispatch(&coord.shared, &events, &actions);
+        assert!(dispatch(&coord.shared, &events, &actions).is_ok());
         assert_eq!(
             *calls.lock(),
             ["event", "action", "builtin event", "builtin action"]
         );
         calls.lock().clear();
-        dispatch(&coord.shared, &events, &actions);
+        assert!(dispatch(&coord.shared, &events, &actions).is_ok());
         assert_eq!(
             *calls.lock(),
             [
@@ -569,28 +575,47 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_action_ends_the_file_with_its_error() {
+    fn a_failed_action_stops_the_coordinator_with_its_error() {
         let rt = runtime();
-        let mut coord = PlaybackCoordinator::new();
+        let shutdown = Shutdown::default();
+        let mut coord = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        );
         let refused = jfn_mpv::Error::new(jfn_mpv::sys::mpv_error::MPV_ERROR_COMMAND);
         coord.add_builtin_action_sink(move |_| Err(refused));
-        dispatch(&coord.shared, &[], &[action()]);
-        let mut events = coord.subscribe_events();
-        coord.start(rt.handle());
-        assert!(rt.block_on(coord.stop()).is_ok());
-        let ended = events.try_recv().expect("the failed action ends the file");
-        assert_eq!(ended.kind, PlaybackEventKind::Error);
-        assert_eq!(ended.error_message, refused.to_string());
+        let PlaybackAction::ApplyTrackSelectionAndPlay(tracks) = action() else {
+            panic!("action() applies tracks");
+        };
+        coord.enqueue(Input::LoadStarting {
+            item_id: "item".into(),
+            tracks,
+        });
+        coord.enqueue(Input::FileLoaded);
+        coord.start(rt.handle()).expect("coordinator starts");
+        assert!(matches!(
+            rt.block_on(coord.stop()),
+            Err(CoordinatorError::Action(source)) if source == refused
+        ));
+        assert!(coord.shared.shutdown.is_requested());
     }
 
     #[test]
     fn dispatch_prunes_subscribers_whose_receiver_is_gone() {
-        let coord = PlaybackCoordinator::new();
+        let shutdown = Shutdown::default();
+        let coord = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        );
         let mut kept = coord.subscribe_events();
         drop(coord.subscribe_events());
         drop(coord.subscribe_actions());
         let events = [PlaybackEvent::new(PlaybackEventKind::Seeked)];
-        dispatch(&coord.shared, &events, &[]);
+        assert!(dispatch(&coord.shared, &events, &[]).is_ok());
         assert_eq!(coord.shared.sinks.lock().events.len(), 1);
         assert!(coord.shared.sinks.lock().actions.is_empty());
         assert!(kept.try_recv().is_ok());
@@ -600,11 +625,17 @@ mod tests {
     #[test]
     fn stop_drains_accepted_inputs_with_live_producer_handles() {
         let rt = runtime();
-        let mut coord = PlaybackCoordinator::new();
+        let shutdown = Shutdown::default();
+        let mut coord = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        );
         let handle = coord.handle();
         handle.enqueue(Input::FileLoaded);
         handle.enqueue(Input::Position(42));
-        coord.start(rt.handle());
+        coord.start(rt.handle()).expect("coordinator starts");
         assert!(rt.block_on(coord.stop()).is_ok());
         assert_eq!(coord.snapshot().presence, PlayerPresence::Present);
         assert_eq!(coord.snapshot().position_us, 42);
@@ -618,7 +649,13 @@ mod tests {
 
     #[test]
     fn snapshot_starts_fresh() {
-        let coord = PlaybackCoordinator::new();
+        let shutdown = Shutdown::default();
+        let coord = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        );
         let s = coord.snapshot();
         assert_eq!(s.presence, PlayerPresence::None);
         assert_eq!(s.phase, PlaybackPhase::Stopped);
@@ -628,12 +665,18 @@ mod tests {
     #[test]
     fn worker_updates_snapshot_after_input() {
         let rt = runtime();
-        let mut coord = PlaybackCoordinator::new();
+        let shutdown = Shutdown::default();
+        let mut coord = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(unbounded_channel().0, shutdown.clone()),
+            shutdown,
+            WindowChanges::new(),
+        );
         // Subscribe BEFORE enqueuing so the first dispatched batch reaches
         // this queue. The worker publishes the snapshot before it sends, so
         // receiving = snapshot is up-to-date.
         let mut events = coord.subscribe_events();
-        coord.start(rt.handle());
+        coord.start(rt.handle()).expect("coordinator starts");
         coord.enqueue(Input::FileLoaded);
         events
             .blocking_recv()

@@ -794,8 +794,8 @@ mod grab_tests {
             .check()
             .unwrap();
 
-        assert_eq!(grab_modal(&owner, root), GrabAttempt::Ready);
-        assert_eq!(grab_modal(&popup, win), GrabAttempt::Busy);
+        assert_eq!(grab_modal(&owner, root).unwrap(), GrabAttempt::Ready);
+        assert_eq!(grab_modal(&popup, win).unwrap(), GrabAttempt::Busy);
         // Raw release must reach the waiting client even while the other
         // connection owns the pointer. A core ButtonRelease cannot do this.
         for event in [
@@ -833,8 +833,8 @@ mod grab_tests {
             .unwrap();
         // The keyboard is still held: a failed keyboard grab must release
         // the pointer it just acquired, so another client can take it.
-        assert_eq!(grab_modal(&popup, win), GrabAttempt::Busy);
-        assert_eq!(grab_modal(&owner, root), GrabAttempt::Ready);
+        assert_eq!(grab_modal(&popup, win).unwrap(), GrabAttempt::Busy);
+        assert_eq!(grab_modal(&owner, root).unwrap(), GrabAttempt::Ready);
         owner
             .ungrab_pointer(x11rb::CURRENT_TIME)
             .unwrap()
@@ -845,7 +845,7 @@ mod grab_tests {
             .unwrap()
             .check()
             .unwrap();
-        assert_eq!(grab_modal(&popup, win), GrabAttempt::Ready);
+        assert_eq!(grab_modal(&popup, win).unwrap(), GrabAttempt::Ready);
         popup
             .ungrab_pointer(x11rb::CURRENT_TIME)
             .unwrap()

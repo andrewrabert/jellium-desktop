@@ -1018,11 +1018,7 @@ mod tests {
     }
 
     fn parser(embed: &SharedEmbed) -> ReqParser<'_> {
-        ReqParser::new(
-            Arc::from([ROOT].as_slice()),
-            embed,
-            Arc::new(AtomicBool::new(false)),
-        )
+        ReqParser::new(Arc::from([ROOT].as_slice()), embed)
     }
 
     fn setup_bytes() -> Vec<u8> {
@@ -1043,7 +1039,10 @@ mod tests {
     /// Feed a whole buffer and assert it is fully consumed.
     fn feed(parser: &mut ReqParser<'_>, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        assert_eq!(parser.process(bytes, &mut out), bytes.len());
+        assert_eq!(
+            parser.process(bytes, &mut out).expect("well-formed"),
+            bytes.len()
+        );
         out
     }
 
@@ -1126,7 +1125,7 @@ mod tests {
 
         let cw = create_window(VIDEO_HOST, 200);
         assert_eq!(feed(&mut p, &cw), cw);
-        assert_eq!(embed.embed_window.load(Ordering::Relaxed), 200);
+        assert_eq!(*embed.embed_window.lock(), Some(200));
 
         let cfg = configure_window(200);
         let out = feed(&mut p, &cfg);
@@ -1234,7 +1233,7 @@ mod tests {
         let mut p = started(&embed);
         let cfg = configure_window(999);
         let mut out = Vec::new();
-        assert_eq!(p.process(&cfg[..5], &mut out), 0);
+        assert_eq!(p.process(&cfg[..5], &mut out).expect("well-formed"), 0);
         assert_eq!(out, [] as [u8; 0]);
         assert_eq!(feed(&mut p, &cfg), cfg);
     }
@@ -1249,10 +1248,13 @@ mod tests {
     }
 
     fn started_framer(embed: &SharedEmbed) -> EventFramer<'_> {
-        let mut f = EventFramer::new(embed, Arc::new(AtomicBool::new(false)));
+        let mut f = EventFramer::new(embed);
         let setup = setup_reply();
         let mut out = Vec::new();
-        assert_eq!(f.process(&setup, &mut out), setup.len());
+        assert_eq!(
+            f.process(&setup, &mut out).expect("well-formed"),
+            setup.len()
+        );
         assert_eq!(out, setup);
         f
     }
@@ -1283,16 +1285,22 @@ mod tests {
         reply[0] = 1;
         reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
         let mut out = Vec::new();
-        assert_eq!(f.process(&reply[..35], &mut out), 0);
+        assert_eq!(f.process(&reply[..35], &mut out).expect("well-formed"), 0);
         assert_eq!(out, [] as [u8; 0]);
-        assert_eq!(f.process(&reply, &mut out), reply.len());
+        assert_eq!(
+            f.process(&reply, &mut out).expect("well-formed"),
+            reply.len()
+        );
         assert_eq!(out, reply);
 
         let mut generic = vec![0u8; 40];
         generic[0] = GE_GENERIC_EVENT;
         generic[4..8].copy_from_slice(&2u32.to_ne_bytes());
         let mut out = Vec::new();
-        assert_eq!(f.process(&generic, &mut out), generic.len());
+        assert_eq!(
+            f.process(&generic, &mut out).expect("well-formed"),
+            generic.len()
+        );
         assert_eq!(out, generic);
     }
 
@@ -1303,18 +1311,27 @@ mod tests {
 
         let stale = configure_notify(VIDEO_HOST, 500, 400);
         let mut out = Vec::new();
-        assert_eq!(f.process(&stale, &mut out), stale.len());
+        assert_eq!(
+            f.process(&stale, &mut out).expect("well-formed"),
+            stale.len()
+        );
         assert_eq!(out, [] as [u8; 0]);
 
         let settled = configure_notify(VIDEO_HOST, 800, 600);
         let mut out = Vec::new();
-        assert_eq!(f.process(&settled, &mut out), settled.len());
+        assert_eq!(
+            f.process(&settled, &mut out).expect("well-formed"),
+            settled.len()
+        );
         assert_eq!(out, settled);
 
         // Another window's notify is never the host's — always forwarded.
         let other = configure_notify(999, 500, 400);
         let mut out = Vec::new();
-        assert_eq!(f.process(&other, &mut out), other.len());
+        assert_eq!(
+            f.process(&other, &mut out).expect("well-formed"),
+            other.len()
+        );
         assert_eq!(out, other);
     }
 
@@ -1324,7 +1341,7 @@ mod tests {
         let mut f = started_framer(&embed);
         let ev = configure_notify(VIDEO_HOST, 500, 400);
         let mut out = Vec::new();
-        assert_eq!(f.process(&ev, &mut out), ev.len());
+        assert_eq!(f.process(&ev, &mut out).expect("well-formed"), ev.len());
         assert_eq!(out, ev);
     }
 }

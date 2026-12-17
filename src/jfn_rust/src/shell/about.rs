@@ -138,10 +138,13 @@ mod tests {
     use super::*;
 
     fn about(log_file: Option<PathBuf>) -> About {
-        About::new(crate::shell::metadata::ApplicationMetadata {
-            log_file,
-            ..crate::shell::metadata::ApplicationMetadata::testing()
-        })
+        About::new(
+            crate::shell::metadata::ApplicationMetadata {
+                log_file,
+                ..crate::shell::metadata::ApplicationMetadata::testing()
+            },
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        )
     }
 
     #[test]

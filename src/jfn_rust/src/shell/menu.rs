@@ -146,8 +146,10 @@ mod tests {
     #[test]
     fn edit_command_ids_round_trip_without_using_native_cancellation_ids() {
         for item in Item::ALL {
-            assert!(item.id() > 0, "Windows reserves zero for cancellation");
-            assert_ne!(item.id(), jfn_platform_abi::MENU_DISMISSED);
+            assert!(
+                item.id().get() > 0,
+                "Windows reserves zero for cancellation"
+            );
             assert_eq!(
                 Item::ALL
                     .into_iter()

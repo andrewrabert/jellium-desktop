@@ -410,30 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_will_state_no_scale_reports_and_publishes_one() {
+    fn a_session_that_states_no_scale_reports_one_and_publishes_none() {
         let st = WindowState::new();
         assert_eq!(st.stated_scale(), None);
-        st.resolve_unstated_scale();
-        let resolved = st.stated_scale();
-        assert_eq!(resolved.map(Scale120::scale), Some(st.scale()));
-        assert!(resolved.is_some());
-        let Some(logical) = WindowSize::new(1280, 720) else {
-            return;
-        };
-        let Some(scale) = resolved else {
-            return;
-        };
-        assert!(WindowExtent::build(logical, scale, WindowMode::Floating, 1).is_ok());
-    }
-
-    #[test]
-    fn a_resolved_absence_never_displaces_a_stated_scale() {
-        let st = WindowState::new();
-        let Some(stated) = wire(180) else {
-            return;
-        };
-        st.report_scale(stated);
-        st.resolve_unstated_scale();
-        assert_eq!(st.stated_scale(), Some(stated));
+        assert_eq!(st.scale(), Scale::ONE);
+        assert_eq!(st.stated_scale(), None);
     }
 }

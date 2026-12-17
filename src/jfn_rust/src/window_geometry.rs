@@ -315,8 +315,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.position()))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900, None)))
+            Some((LOGICAL_720, PHYSICAL_900, None))
         );
     }
 
@@ -331,8 +332,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900)))
+            Some((LOGICAL_720, PHYSICAL_900))
         );
     }
 
@@ -346,8 +348,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.scale() == scale))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900, true)))
+            Some((LOGICAL_720, PHYSICAL_900, true))
         );
     }
 
@@ -357,8 +360,9 @@ mod tests {
             Scale::from_f64(2.0).map(|scale| {
                 resolve_boot(JfnWindowGeometry::default(), scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
+                    .unwrap()
             }),
-            Some(Ok((DEFAULT_LOGICAL, PhysicalSize { w: 3200, h: 1800 })))
+            Some((DEFAULT_LOGICAL, PhysicalSize { w: 3200, h: 1800 }))
         );
     }
 
@@ -375,8 +379,8 @@ mod tests {
             Ok::<_, ClampError>(w.on_primary())
         };
         assert_eq!(
-            resolve_boot(saved, Scale::ONE, clamp).map(|boot| boot.position()),
-            Ok(Some(WindowPos { x: -1920, y: -40 }))
+            resolve_boot(saved, Scale::ONE, clamp).unwrap().position(),
+            Some(WindowPos { x: -1920, y: -40 })
         );
         assert_eq!(seen.get(), Some(WindowPos { x: -1920, y: -40 }));
     }
@@ -391,8 +395,9 @@ mod tests {
         let clamp = |w: &WindowGeometry| clamp_to_screen(w, |n| Ok(second_screen(n)), || Ok(None));
         assert_eq!(
             resolve_boot(saved, Scale::ONE, clamp)
-                .map(|boot| (boot.position(), boot.mpv_screen().cloned())),
-            Ok((Some(WindowPos { x: 100, y: 50 }), Some(MpvScreen::Index(1))))
+                .map(|boot| (boot.position(), boot.mpv_screen().cloned()))
+                .unwrap(),
+            (Some(WindowPos { x: 100, y: 50 }), Some(MpvScreen::Index(1)))
         );
     }
 
@@ -416,7 +421,7 @@ mod tests {
         };
         let unclamped = match resolve_boot(saved, Scale::ONE, failing_clamp) {
             Err(BootGeometryError::Clamp { unclamped, .. }) => Some(unclamped),
-            Ok(_) | Err(BootGeometryError::Size(_)) => None,
+            Ok(_) | Err(BootGeometryError::Size(_) | BootGeometryError::DisplayScale(_)) => None,
         };
         assert_eq!(
             unclamped.map(|boot| (boot.position(), boot.mpv_screen().cloned())),
@@ -444,8 +449,9 @@ mod tests {
         // Next boot off that saved state comes up maximized at the prior size.
         assert_eq!(
             resolve_boot(saved, Scale::ONE, |w| Ok(w.on_primary()))
-                .map(|boot| (boot.maximized(), boot.logical())),
-            Ok((true, LOGICAL_720))
+                .map(|boot| (boot.maximized(), boot.logical()))
+                .unwrap(),
+            (true, LOGICAL_720)
         );
     }
 }
