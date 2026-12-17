@@ -3,7 +3,7 @@
 //! Held below both jfn-cef, which writes them from jellyfin-web's bindings,
 //! and the application shell, which draws the titlebar from them.
 
-use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use crate::types::{PlaybackEvent, PlaybackEventKind};
 
@@ -13,51 +13,40 @@ pub struct ChromeState {
     pub osd_visible: bool,
 }
 
-type Listener = Box<dyn Fn() + Send + Sync>;
+#[derive(Clone, Debug, Default)]
+pub struct Chrome(watch::Sender<ChromeState>);
 
-static STATE: Mutex<ChromeState> = Mutex::new(ChromeState {
-    video_active: false,
-    osd_visible: false,
-});
-static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
-
-pub fn set_video_active(active: bool) {
-    update(|s| s.video_active = active);
-}
-
-pub fn set_osd_visible(visible: bool) {
-    update(|s| s.osd_visible = visible);
-}
-
-pub(crate) fn deliver(ev: &PlaybackEvent) {
-    match ev.kind {
-        PlaybackEventKind::Finished | PlaybackEventKind::Canceled | PlaybackEventKind::Error => {
-            set_video_active(false);
-            set_osd_visible(false);
-        }
-        _ => {}
+impl Chrome {
+    pub fn set_video_active(&self, active: bool) {
+        self.update(|s| s.video_active = active);
     }
-}
 
-pub fn chrome_state() -> ChromeState {
-    *STATE.lock()
-}
+    pub fn set_osd_visible(&self, visible: bool) {
+        self.update(|s| s.osd_visible = visible);
+    }
 
-/// Registered once at boot; fired on every change.
-pub fn subscribe_chrome<F: Fn() + Send + Sync + 'static>(f: F) {
-    LISTENERS.lock().push(Box::new(f));
-}
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<ChromeState> {
+        self.0.subscribe()
+    }
 
-fn update(f: impl FnOnce(&mut ChromeState)) {
-    let changed = {
-        let mut state = STATE.lock();
-        let before = *state;
-        f(&mut state);
-        *state != before
-    };
-    if changed {
-        for l in LISTENERS.lock().iter() {
-            l();
+    pub(crate) fn deliver(&self, ev: &PlaybackEvent) {
+        match ev.kind {
+            PlaybackEventKind::Finished
+            | PlaybackEventKind::Canceled
+            | PlaybackEventKind::Error => {
+                self.set_video_active(false);
+                self.set_osd_visible(false);
+            }
+            _ => {}
         }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut ChromeState)) {
+        self.0.send_if_modified(|state| {
+            let before = *state;
+            f(state);
+            *state != before
+        });
     }
 }

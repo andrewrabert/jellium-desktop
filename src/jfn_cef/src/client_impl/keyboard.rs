@@ -3,9 +3,10 @@ use cef::*;
 use std::os::raw::c_int;
 use std::sync::Arc;
 
+use crate::cef_bool::Handling;
 use crate::client::Inner;
 use crate::client_impl::os_ffi::OsKeyEvent;
-use jfn_platform_abi::event_flags::{EVENTFLAG_ALT_DOWN, EVENTFLAG_CONTROL_DOWN};
+use jfn_platform_abi::event_flags::EVENTFLAG_ALT_DOWN;
 
 #[derive(Clone)]
 pub struct JfnKeyboardHandlerBuilder {
@@ -33,24 +34,33 @@ impl cef::ImplKeyboardHandler for JfnKeyboardHandlerBuilder {
         _os_event: OsKeyEvent<'_>,
         _is_keyboard_shortcut: Option<&mut c_int>,
     ) -> c_int {
-        let Some(e) = event else { return 0 };
+        let Some(e) = event else {
+            return Handling::Default.into();
+        };
         let kt: sys::cef_key_event_type_t = e.type_.into();
         if kt != sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN {
-            return 0;
+            return Handling::Default.into();
         }
-        let action_modifier = jfn_platform_abi::try_lease().map_or(EVENTFLAG_CONTROL_DOWN, |p| {
-            p.display().action_modifier_flag()
-        });
+        let action_modifier = self
+            .inner
+            .surface()
+            .platform()
+            .display()
+            .action_modifier_flag();
         if (e.modifiers & action_modifier) == 0 {
-            return 0;
+            return Handling::Default.into();
         }
         if (e.modifiers & EVENTFLAG_ALT_DOWN) != 0 {
-            return 0;
+            return Handling::Default.into();
         }
         if e.windows_key_code != i32::from(b'V') {
-            return 0;
+            return Handling::Default.into();
         }
-        i32::from(self.inner.try_paste())
+        if self.inner.try_paste() {
+            Handling::Handled.into()
+        } else {
+            Handling::Default.into()
+        }
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_keyboard_handler_t {

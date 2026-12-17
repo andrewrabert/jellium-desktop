@@ -12,9 +12,8 @@
 //! straight to a `wl_surface`) are not wgpu and are not here. A frame's
 //! producer has two output paths, CPU pixels and a shared buffer, and selects
 //! one once. It cannot see whether CPU pixels then land via wgpu or via the
-//! compositor, so the fallback belongs to the caller: this crate reports
-//! whether a failure lost the surface ([`SurfaceLost`]) and the backend decides
-//! where to go next.
+//! compositor: this crate reports a failure that lost the surface
+//! ([`SurfaceLost`]) and the backend that owns the surface ends on it.
 //!
 //! Creating windows, restacking them, placing them, and owning the threads that
 //! drive them all stay with the backends too.
@@ -35,11 +34,11 @@ mod types;
 #[cfg(target_os = "linux")]
 pub use context::DisplayServer;
 pub use context::{FORMAT, Surfaces};
-pub use error::SurfaceLost;
+pub use error::{DeviceFailure, SurfaceLost};
 pub use painter::{PresentFailed, Surface};
-pub use refresh::{
-    RefreshRate, RefreshSource, current_refresh_rate, refresh_interval, report_refresh,
-};
+pub use refresh::{DisplayRefresh, RefreshRate, RefreshSource};
+#[cfg(windows)]
+pub use shared::adapter_luid;
 #[cfg(target_os = "linux")]
 pub use shared_texture::{DmabufFormat, DmabufPlane};
 pub use shared_texture::{FrameSize, SharedTexture};

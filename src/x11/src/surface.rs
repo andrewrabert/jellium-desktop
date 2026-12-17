@@ -1,61 +1,74 @@
 //! CEF-facing per-surface ops.
 //!
 //! Every structure change is expressed as desired
-//! state plus a [`GeometryCommand`] enqueued to the geometry thread (the sole
+//! state in [`Overlays`] plus a resync request to the geometry thread (the sole
 //! structure writer); pixel presents route to the surface's [`OverlayActor`].
 //!
 //! None of these entry points configures, maps, or sizes an overlay window —
 //! that authority lives entirely in [`crate::geometry`].
 
 use std::ffi::c_int;
+use std::sync::Arc;
 
-use jfn_platform_abi::{Ack, Content, PaintFrame, Presented, Visibility, VisibilityCommit};
+use jfn_platform_abi::{
+    Ack, AllocError, Content, PaintFrame, Presented, Visibility, VisibilityCommit,
+};
 
 use crate::overlay_actor::OverlayActor;
-use crate::registry::{GeometryCommand, SurfaceId, SurfaceRecord, enqueue, registry, wait_applied};
+use crate::registry::{Overlays, Presenter, SurfaceId, SurfaceRecord};
+use crate::x11_state::PaintServices;
 
 pub use jfn_platform_abi::JfnRect;
 
-use jfn_playback::shutdown::jfn_shutting_down;
+use jfn_compositor_core::transition::{PresentDecision, TransitionGate};
+use jfn_playback::Shutdown;
+use parking_lot::Mutex;
 
 /// Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
+///
+/// # Errors
+/// Fails when the surface's content actor cannot be started.
 pub fn alloc_surface(
+    overlays: &Overlays,
     overlay: jfn_platform_abi::Overlay,
-    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
-) -> SurfaceId {
-    let actor = OverlayActor::new(gpu);
-    let id = registry().lock().insert(SurfaceRecord {
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
+    paint: Arc<PaintServices>,
+    shutdown: Shutdown,
+) -> Result<SurfaceId, AllocError> {
+    let actor =
+        OverlayActor::new(gpu, Arc::clone(&paint), shutdown).map_err(AllocError::backend)?;
+    let id = overlays.surfaces().lock().insert(SurfaceRecord {
         actor,
-        external: false,
+        paint,
+        overlay,
+        visibility: Visibility::Hidden,
+        presenter: Presenter::Actor,
         window: None,
         target_ready: Vec::new(),
         top_physical: 0,
     });
-    let _ = enqueue(GeometryCommand::Create {
-        id,
-        initial: Visibility::Hidden,
-        overlay,
-    });
-    id
+    overlays.request_resync();
+    Ok(id)
 }
 
 /// Stop the content actor, invalidate the id, then ask the geometry thread to
 /// destroy the window.
 ///
 /// Order: (1) remove from the registry (invalidates the
-/// public id), (2) stop+join the actor (frees content resources), (3) enqueue
-/// structure teardown on the geometry owner.
+/// public id), (2) stop+join the actor (frees content resources), (3) request
+/// structure teardown from the geometry owner.
 ///
 /// # Errors
 ///
-/// Returns the content actor's panic.
-pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> {
-    let record = registry().lock().remove(id);
-    let joined = record.map_or(Ok(()), |record| {
-        jfn_platform_abi::DetachError::joined("X11 overlay worker", record.actor.shutdown())
-    });
-    let _ = enqueue(GeometryCommand::Destroy { id });
+/// Returns the content actor's failure or panic.
+pub fn free_surface(
+    overlays: &Overlays,
+    id: SurfaceId,
+) -> Result<(), jfn_platform_abi::DetachError> {
+    let record = overlays.surfaces().lock().remove(id);
+    let joined = record.map_or(Ok(()), |record| record.actor.shutdown());
+    overlays.request_resync();
     joined
 }
 
@@ -69,19 +82,25 @@ pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> 
 /// # Errors
 ///
 /// Returns `frame` unpresented in each of the cases above.
-pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintFrame<'_>> {
-    if jfn_shutting_down() {
+pub fn present<'a>(
+    overlays: &Overlays,
+    gate: &Mutex<TransitionGate>,
+    shutdown: &Shutdown,
+    id: SurfaceId,
+    frame: PaintFrame<'a>,
+) -> Result<Presented, PaintFrame<'a>> {
+    if shutdown.is_requested() {
         return Err(frame);
     }
-    if !presentable(frame.content()) {
+    if !presentable(gate, frame.content()) {
         return Err(frame);
     }
 
-    let g = registry().lock();
+    let g = overlays.surfaces().lock();
     let Some(record) = g.get(id) else {
         return Err(frame);
     };
-    if record.external {
+    if record.presenter == Presenter::TargetHolder {
         return Err(frame);
     }
     // Taken before the frame is consumed: the actor holds a frame the swapchain
@@ -106,15 +125,12 @@ pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintF
 
 /// Whether the content can reach the screen at all, checked before the frame is
 /// consumed so a rejection can hand it back.
-fn presentable(content: &Content<'_>) -> bool {
+fn presentable(gate: &Mutex<TransitionGate>, content: &Content<'_>) -> bool {
     match content {
         // Gate on the visible size; the coded size can be padded.
         Content::Accelerated(texture) => {
             let visible = texture.visible();
-            crate::x11_state::GATE
-                .lock()
-                .main_present_decision((visible.w, visible.h))
-                != jfn_compositor_core::transition::PresentDecision::Reject
+            gate.lock().main_present_decision((visible.w, visible.h)) != PresentDecision::Reject
         }
         Content::Software {
             size,
@@ -134,45 +150,39 @@ fn presentable(content: &Content<'_>) -> bool {
 
 /// Reserve `top_physical` pixels at the top of the window for the shell
 /// overlay. The geometry thread applies it on the next reconcile.
-pub fn surface_set_top_inset(id: SurfaceId, top_physical: c_int) {
-    let _ = enqueue(GeometryCommand::SetTopInset { id, top_physical });
+pub fn surface_set_top_inset(overlays: &Overlays, id: SurfaceId, top_physical: c_int) {
+    if let Some(record) = overlays.surfaces().lock().get_mut(id) {
+        record.top_physical = top_physical;
+    }
+    overlays.request_resync();
 }
 
 /// The swapchain target for `id`, or `None` until the geometry thread has
 /// created its window.
 ///
-/// The first call marks the surface external: the geometry thread then gives it
-/// an empty `XShape` input region, issues no `GrabButton` on it, and its actor
-/// drops every present.
+/// The first call makes the caller the surface's presenter, and frames handed
+/// to [`present`] are given back from then on.
 #[must_use]
-pub fn window_target(id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
-    let (first, window) = {
-        let mut g = registry().lock();
+pub fn window_target(overlays: &Overlays, id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
+    let (first, window, paint) = {
+        let mut g = overlays.surfaces().lock();
         let record = g.get_mut(id)?;
-        let first = !record.external;
-        record.external = true;
-        let window = record.window;
+        let first = record.presenter == Presenter::Actor;
+        record.presenter = Presenter::TargetHolder;
+        let (window, paint) = (record.window, Arc::clone(&record.paint));
         drop(g);
-        (first, window)
+        (first, window, paint)
     };
     if first {
-        let _ = enqueue(GeometryCommand::SetExternal { id });
+        overlays.request_resync();
     }
-    let window = window?;
-    let connection = crate::x11_state::raw_xcb_connection()?;
-    let paint = crate::x11_state::paint()?;
-    Some(jfn_gpu_paint::WindowTarget::Xcb {
-        connection,
-        window,
-        screen: crate::x11_state::host().map_or(0, |h| h.screen_num),
-        visual: paint.argb_visual,
-    })
+    paint.window_target(window?)
 }
 
 /// Registers under the same lock used to publish the native window.
-pub fn on_target_ready(id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
+pub fn on_target_ready(overlays: &Overlays, id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
     {
-        let mut g = registry().lock();
+        let mut g = overlays.surfaces().lock();
         if let Some(record) = g.get_mut(id)
             && record.window.is_none()
         {
@@ -183,11 +193,17 @@ pub fn on_target_ready(id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
     ready();
 }
 
-/// Enqueue the map/unmap; the returned commit is acknowledged once the
+/// Request the map/unmap; the returned commit is acknowledged once the
 /// geometry thread (the sole owner of map state) has applied it and its server
 /// round trip has returned.
-pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit {
-    let ack = enqueue(GeometryCommand::SetVisibility { id, visibility })
-        .map_or_else(Ack::immediate, |ticket| Ack::deferred(wait_applied(ticket)));
-    VisibilityCommit::issued(visibility, ack)
+pub fn set_visibility(
+    overlays: &Overlays,
+    id: SurfaceId,
+    visibility: Visibility,
+) -> VisibilityCommit {
+    if let Some(record) = overlays.surfaces().lock().get_mut(id) {
+        record.visibility = visibility;
+    }
+    let applied = overlays.applied(overlays.request_resync());
+    VisibilityCommit::issued(visibility, Ack::deferred(applied))
 }

@@ -1,102 +1,157 @@
-use jfn_playback::PlaybackEvent;
+use jfn_platform_abi::{DetachError, IdleInhibitLevel};
+use jfn_playback::{PlaybackEvent, Shutdown};
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::JoinHandle;
 
-use crate::{idle_inhibit, mpris};
+use crate::idle_inhibit::{self, IdleInhibitError};
+use crate::mpris::service::{self, MprisError};
 
 struct Running {
-    mpris: UnboundedSender<mpris::service::Work>,
-    inhibit: UnboundedSender<u32>,
+    mpris: UnboundedSender<service::Work>,
+    inhibit: UnboundedSender<IdleInhibitLevel>,
     /// The playback-event subscription is handed to the MPRIS task at most
     /// once, however many times the media sink starts and stops.
     mpris_subscribed: bool,
-    mpris_task: JoinHandle<()>,
-    inhibit_task: JoinHandle<()>,
+    mpris_task: JoinHandle<Result<(), MprisError>>,
+    inhibit_task: JoinHandle<Result<(), IdleInhibitError>>,
 }
 
-static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
-
-/// Runs the MPRIS service and the idle inhibitor as tasks on `rt`.
-pub fn start(rt: &Handle) {
-    let mut slot = RUNNING.lock();
-    if slot.is_some() {
-        tracing::error!("dbus: start while already running");
-        return;
-    }
-    let (mpris_tx, mpris_rx) = unbounded_channel();
-    let (inhibit_tx, inhibit_rx) = unbounded_channel();
-    *slot = Some(Running {
-        mpris: mpris_tx,
-        inhibit: inhibit_tx,
-        mpris_subscribed: false,
-        mpris_task: rt.spawn(mpris::service::run(mpris_rx)),
-        inhibit_task: rt.spawn(idle_inhibit::run(inhibit_rx)),
-    });
+enum Phase {
+    NotStarted,
+    Running(Running),
+    Ended,
 }
 
-/// Returns once both tasks have ended.
-pub async fn shutdown() {
-    let Some(running) = RUNNING.lock().take() else {
-        return;
-    };
-    let Running {
-        mpris,
-        inhibit,
-        mpris_subscribed: _,
-        mpris_task,
-        inhibit_task,
-    } = running;
-    drop(mpris);
-    drop(inhibit);
-    let (mpris_end, inhibit_end) = (mpris_task.await, inhibit_task.await);
-    log_task_end("mpris", mpris_end);
-    log_task_end("idle-inhibit", inhibit_end);
+/// The MPRIS service and the idle inhibitor. The platform owns them and stops
+/// them.
+pub struct Dbus {
+    phase: Mutex<Phase>,
+    shutdown: Shutdown,
 }
 
-fn log_task_end(task: &str, end: Result<(), JoinError>) {
-    match end {
-        Ok(()) => {}
-        Err(e) if e.is_panic() => tracing::error!("dbus: {task} task panicked"),
-        Err(e) => tracing::error!("dbus: {task} task did not finish: {e}"),
-    }
-}
-
-pub(crate) fn mpris(work: mpris::service::Work) {
-    if let Some(running) = RUNNING.lock().as_ref() {
-        if running.mpris.send(work).is_err() {
-            tracing::error!("dbus: MPRIS consumer gone; work dropped");
+impl Dbus {
+    #[must_use]
+    pub const fn new(shutdown: Shutdown) -> Self {
+        Self {
+            phase: Mutex::new(Phase::NotStarted),
+            shutdown,
         }
-    } else {
-        tracing::error!("dbus: not running; MPRIS work dropped");
     }
-}
 
-/// Hands the MPRIS task its playback-event subscription the first time it is
-/// called while running; later calls do nothing. `subscribe` runs with no lock
-/// held, and a `None` from it leaves the task without events.
-pub(crate) fn mpris_subscribe_once(
-    subscribe: impl FnOnce() -> Option<UnboundedReceiver<PlaybackEvent>>,
-) {
-    let first = RUNNING
-        .lock()
-        .as_mut()
-        .is_some_and(|running| !std::mem::replace(&mut running.mpris_subscribed, true));
-    if !first {
-        return;
-    }
-    if let Some(events) = subscribe() {
-        mpris(mpris::service::Work::Events(events));
-    }
-}
-
-pub(crate) fn inhibit(level: u32) {
-    if let Some(running) = RUNNING.lock().as_ref() {
-        if running.inhibit.send(level).is_err() {
-            tracing::error!("dbus: idle-inhibit consumer gone; level {level} dropped");
+    /// Either task failing requests the app's shutdown.
+    ///
+    /// # Errors
+    /// Fails when they were started before.
+    pub fn start(&self, rt: &Handle) -> Result<(), DbusError> {
+        let mut phase = self.phase.lock();
+        if !matches!(*phase, Phase::NotStarted) {
+            return Err(DbusError::AlreadyStarted);
         }
-    } else {
-        tracing::error!("dbus: not running; idle-inhibit level {level} dropped");
+        let (mpris, mpris_work) = unbounded_channel();
+        let (inhibit, inhibit_levels) = unbounded_channel();
+        *phase = Phase::Running(Running {
+            mpris,
+            inhibit,
+            mpris_subscribed: false,
+            mpris_task: rt.spawn({
+                let shutdown = self.shutdown.clone();
+                async move {
+                    service::run(mpris_work)
+                        .await
+                        .inspect_err(|_| shutdown.request())
+                }
+            }),
+            inhibit_task: rt.spawn({
+                let shutdown = self.shutdown.clone();
+                async move {
+                    idle_inhibit::run(inhibit_levels)
+                        .await
+                        .inspect_err(|_| shutdown.request())
+                }
+            }),
+        });
+        drop(phase);
+        Ok(())
     }
+
+    /// Returns once both tasks have ended.
+    ///
+    /// # Errors
+    /// Fails with what ended either task early.
+    pub async fn stop(&self) -> Result<(), DetachError> {
+        let previous = std::mem::replace(&mut *self.phase.lock(), Phase::Ended);
+        let Phase::Running(Running {
+            mpris,
+            inhibit,
+            mpris_subscribed: _,
+            mpris_task,
+            inhibit_task,
+        }) = previous
+        else {
+            return Ok(());
+        };
+        drop(mpris);
+        drop(inhibit);
+        let (mpris, inhibit) = (mpris_task.await, inhibit_task.await);
+        DetachError::first([
+            match mpris {
+                Ok(ended) => ended.map_err(|e| DetachError::new("MPRIS service", e)),
+                Err(e) => Err(DetachError::new("MPRIS service", e)),
+            },
+            match inhibit {
+                Ok(ended) => ended.map_err(|e| DetachError::new("idle inhibitor", e)),
+                Err(e) => Err(DetachError::new("idle inhibitor", e)),
+            },
+        ])
+    }
+
+    /// # Errors
+    /// Fails when the idle inhibitor is not running.
+    pub fn inhibit(&self, level: IdleInhibitLevel) -> Result<(), DbusError> {
+        match &*self.phase.lock() {
+            Phase::Running(running) => running
+                .inhibit
+                .send(level)
+                .map_err(|_| DbusError::InhibitConsumerGone),
+            Phase::NotStarted | Phase::Ended => Err(DbusError::NotRunning),
+        }
+    }
+
+    pub(crate) fn mpris(&self, work: service::Work) -> Result<(), DbusError> {
+        match &*self.phase.lock() {
+            Phase::Running(running) => running.mpris.send(work).map_err(|_| DbusError::MprisEnded),
+            Phase::NotStarted | Phase::Ended => Err(DbusError::NotRunning),
+        }
+    }
+
+    /// Hands the MPRIS task its playback-event subscription the first time it is
+    /// called while running; later calls do nothing. `subscribe` runs with no lock
+    /// held.
+    pub(crate) fn mpris_subscribe_once(
+        &self,
+        subscribe: impl FnOnce() -> UnboundedReceiver<PlaybackEvent>,
+    ) -> Result<(), DbusError> {
+        let subscribed = match &mut *self.phase.lock() {
+            Phase::Running(running) => std::mem::replace(&mut running.mpris_subscribed, true),
+            Phase::NotStarted | Phase::Ended => return Err(DbusError::NotRunning),
+        };
+        if subscribed {
+            return Ok(());
+        }
+        self.mpris(service::Work::Events(subscribe()))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbusError {
+    #[error("the D-Bus services were already started")]
+    AlreadyStarted,
+    #[error("the D-Bus services are not running")]
+    NotRunning,
+    #[error("the MPRIS service has ended")]
+    MprisEnded,
+    #[error("the idle-inhibit consumer is gone")]
+    InhibitConsumerGone,
 }

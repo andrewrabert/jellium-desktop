@@ -65,14 +65,13 @@ impl Drop for XConnection {
 }
 
 /// The EGL display of the X server `DISPLAY` names, initialised on a
-/// connection it owns. Dropping it terminates the EGL display, then closes
-/// the connection.
+/// connection it owns. [`X11Display::close`] terminates the EGL display, then
+/// closes the connection.
 pub struct X11Display<'egl> {
     egl: &'egl Egl,
     display: Display,
     version: (Int, Int),
-    // Dropped after `Drop::drop` has terminated the EGL display on it.
-    _connection: XConnection,
+    connection: XConnection,
 }
 
 impl<'egl> X11Display<'egl> {
@@ -106,7 +105,7 @@ impl<'egl> X11Display<'egl> {
             egl,
             display,
             version,
-            _connection: connection,
+            connection,
         })
     }
 
@@ -115,18 +114,21 @@ impl<'egl> X11Display<'egl> {
         self.display
     }
 
+    /// # Errors
+    /// The reason, when the EGL display cannot be terminated.
+    pub fn close(self) -> Result<(), String> {
+        let terminated = self
+            .egl
+            .terminate(self.display)
+            .map_err(|e| format!("eglTerminate on the X11 display failed: {e}"));
+        drop(self.connection);
+        terminated
+    }
+
     /// The EGL version the display initialised at, as `(major, minor)`.
     #[must_use]
     pub const fn version(&self) -> (Int, Int) {
         self.version
-    }
-}
-
-impl Drop for X11Display<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = self.egl.terminate(self.display) {
-            tracing::debug!("eglTerminate on the X11 display failed: {e}");
-        }
     }
 }
 
@@ -155,26 +157,20 @@ pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
 
 /// The DRM render node of the X display's EGL, as `(major, minor)`: the card
 /// that display's own buffers are allocated on. `None` when the display's EGL
-/// names no node, or cannot be asked.
-pub(crate) fn x11_render_node() -> Option<(i64, i64)> {
-    match x11_node() {
-        Ok(node) => node,
-        Err(msg) => {
-            tracing::warn!("x11 render node: {msg}");
-            None
-        }
-    }
-}
-
-fn x11_node() -> Result<Option<(i64, i64)>, String> {
+/// names no node.
+pub(crate) fn x11_render_node() -> Result<Option<(i64, i64)>, String> {
     let egl = load()?;
     let x11 = X11Display::open(&egl)?;
     let (major, minor) = x11.version();
     tracing::info!("x11 render node: asking the X11 EGL display ({major}.{minor})");
-    render_node_path(&egl, x11.display())
+    let node = render_node_path(&egl, x11.display())
         .as_deref()
         .map(node_major_minor)
-        .transpose()
+        .transpose();
+    let closed = x11.close();
+    let node = node?;
+    closed?;
+    Ok(node)
 }
 
 fn node_major_minor(path: &CStr) -> Result<(i64, i64), String> {

@@ -3,8 +3,8 @@
 //! One thread whose body is an async loop on a private current-thread tokio
 //! runtime.
 //! It holds a [`ContentSurface`] and so CANNOT configure geometry — the
-//! geometry thread is the sole structure writer. Degradation (GPU present
-//! failure → SHM) happens INSIDE the actor; there is no CEF-thread fallback.
+//! geometry thread is the sole structure writer. The resolved paint tier fixes
+//! how the actor presents; a frame it cannot present ends the actor.
 //!
 //! The content surface is attached after the geometry thread creates the
 //! window ([`OverlayActor::attach_content`]); a frame that arrives before then
@@ -14,20 +14,41 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use jfn_gpu_paint::{
-    FrameSize as PhysicalSize, Pixels, PresentFailed, SharedTexture, WindowTarget,
-};
-use jfn_platform_abi::{FrameRetry, FrameSource, JfnRect};
+use jfn_gpu_paint::{FrameSize as PhysicalSize, Pixels, PresentFailed, SharedTexture, SurfaceLost};
+use jfn_platform_abi::{DetachError, FrameRetry, FrameSource, JfnRect};
+use jfn_playback::Shutdown;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use x11rb::connection::Connection;
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto;
 use x11rb::rust_connection::RustConnection;
 
+use crate::paint::PaintTier;
 use crate::registry::ContentSurface;
-use crate::shm::{shm_alloc, shm_free};
-use crate::x11_state::ShmBuffer;
+use crate::shm::{ShmError, shm_alloc, shm_free};
+use crate::x11_state::{PaintServices, ShmBuffer};
+
+#[derive(Debug, thiserror::Error)]
+pub enum OverlayError {
+    #[error("overlay runtime: {0}")]
+    Runtime(#[from] std::io::Error),
+    #[error("the input connection has no native handle")]
+    ConnectionMissing,
+    #[error("overlay surface: {0}")]
+    Surface(#[from] SurfaceLost),
+    #[error("overlay frame: {0}")]
+    Present(#[from] PresentFailed),
+    #[error("a shared texture reached an overlay painted from shared memory")]
+    SharedFrameOnShm,
+    #[error("frame pixels do not cover {width}x{height}")]
+    ShortFrame { width: i32, height: i32 },
+    #[error("overlay request: {0}")]
+    Request(#[from] ConnectionError),
+    #[error(transparent)]
+    Shm(#[from] ShmError),
+}
 
 enum PendingFrame {
     Pixels {
@@ -94,13 +115,17 @@ impl Shared {
 /// X11 content presenter for one overlay. See the module docs.
 pub struct OverlayActor {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), OverlayError>>>,
 }
 
 impl OverlayActor {
     /// `gpu` is the process's GPU device; the worker builds this overlay's
     /// painter on it.
-    pub(crate) fn new(gpu: Arc<jfn_gpu_paint::Surfaces>) -> Self {
+    pub(crate) fn new(
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
+        paint: Arc<PaintServices>,
+        shutdown: Shutdown,
+    ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(OverlayState {
                 pending: None,
@@ -117,17 +142,13 @@ impl OverlayActor {
         let thread = thread::Builder::new()
             .name("jfn-x11-overlay".into())
             .spawn(move || {
-                match tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                {
-                    Ok(runtime) => runtime.block_on(run_worker(&worker_shared, &gpu)),
-                    Err(e) => tracing::error!("x11 overlay: worker runtime: {e}"),
-                }
-            })
-            .inspect_err(|e| tracing::error!("x11 overlay: worker thread spawn: {e}"))
-            .ok();
-        Self { shared, thread }
+                overlay_thread_body(&worker_shared, &gpu, &paint)
+                    .inspect_err(|_| shutdown.request())
+            })?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
     }
 
     /// Hand the freshly-created window's content capability to the actor.
@@ -155,10 +176,6 @@ impl OverlayActor {
         source: Arc<dyn FrameSource>,
     ) {
         let stride = (width as usize).saturating_mul(4);
-        let len = (height as usize).saturating_mul(stride);
-        let Some(pixels) = pixels.get(..len) else {
-            return;
-        };
         self.shared.update(|s| {
             s.pending = Some(PendingFrame::Pixels {
                 pixels: pixels.to_vec(),
@@ -180,18 +197,12 @@ impl OverlayActor {
 
     /// Deterministic teardown: signal shutdown and join the worker, which frees
     /// the content GC + SHM segments + GPU resources on its own thread. An
-    /// error is the worker's panic.
-    pub(crate) fn shutdown(mut self) -> thread::Result<()> {
+    /// error is the worker's failure or panic.
+    pub(crate) fn shutdown(mut self) -> Result<(), DetachError> {
         self.signal_shutdown();
-        self.thread.take().map_or(Ok(()), JoinHandle::join)
-    }
-
-    fn join_worker(&mut self) {
-        if let Some(thread) = self.thread.take()
-            && let Err(e) = thread.join()
-        {
-            tracing::error!("x11 overlay: worker thread panicked: {e:?}");
-        }
+        self.thread.take().map_or(Ok(()), |thread| {
+            DetachError::finished("X11 overlay worker", thread.join())
+        })
     }
 
     fn signal_shutdown(&self) {
@@ -206,7 +217,6 @@ impl Drop for OverlayActor {
     fn drop(&mut self) {
         // Safety net for a dropped-without-shutdown actor.
         self.signal_shutdown();
-        self.join_worker();
     }
 }
 
@@ -229,17 +239,33 @@ enum Backend {
 enum Outcome {
     /// The frame reached the surface's commit stream.
     Committed,
-    /// Nothing could take the frame yet — no texture, or no painter for a
-    /// shared frame — and it is owed again at this instant.
     Deferred(PendingFrame, Option<Instant>),
-    /// The GPU path is done: the actor degrades to SHM and keeps the frame.
-    Degraded(PendingFrame),
 }
 
-async fn run_worker(shared: &Shared, gpu: &Arc<jfn_gpu_paint::Surfaces>) {
-    // Every overlay starts on the GPU path; only a lost surface degrades it.
-    let mut backend = Backend::Gpu(None);
-    let content_conn = crate::x11_state::x11rb_conn();
+fn overlay_thread_body(
+    shared: &Shared,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
+    paint: &PaintServices,
+) -> Result<(), OverlayError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let mut backend = match paint.tier {
+        PaintTier::Dmabuf | PaintTier::Gpu => Backend::Gpu(None),
+        PaintTier::Shm => Backend::Shm(ShmState::default()),
+    };
+    let presented = runtime.block_on(present_until_shutdown(shared, gpu, paint, &mut backend));
+    let released = teardown(backend, &paint.control, shared);
+    presented?;
+    Ok(released?)
+}
+
+async fn present_until_shutdown(
+    shared: &Shared,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
+    paint: &PaintServices,
+    backend: &mut Backend,
+) -> Result<(), OverlayError> {
     let mut retry = FrameRetry::default();
 
     loop {
@@ -280,14 +306,18 @@ async fn run_worker(shared: &Shared, gpu: &Arc<jfn_gpu_paint::Surfaces>) {
             });
 
         if shutdown {
-            break;
+            return Ok(());
         }
         let frame = retry.take(frame);
         let (Some(window), Some(gc)) = (content_window, content_gc) else {
             // The geometry thread has not created the window yet; the frame
             // stays owed until it has.
             if let Some((frame, source)) = frame {
-                retry.defer(frame, source, jfn_gpu_paint::Deferred::new().retry_at());
+                retry.defer(
+                    frame,
+                    source,
+                    jfn_gpu_paint::Deferred::new(gpu.refresh()).retry_at(),
+                );
             }
             continue;
         };
@@ -295,126 +325,63 @@ async fn run_worker(shared: &Shared, gpu: &Arc<jfn_gpu_paint::Surfaces>) {
             continue;
         };
 
-        match present_frame(
-            &mut backend,
-            gpu,
-            content_conn.as_deref(),
-            window,
-            gc,
-            target_size,
-            frame,
-        ) {
+        match present_frame(backend, gpu, paint, window, gc, target_size, frame)? {
             Outcome::Committed => {}
             Outcome::Deferred(frame, at) => retry.defer(frame, source, at),
-            // The degraded backend is SHM now, so the frame it kept goes out
-            // through it in the same iteration.
-            Outcome::Degraded(frame) => {
-                if let (Backend::Shm(state), Some(conn)) = (&mut backend, content_conn.as_deref()) {
-                    present_shm(state, conn, window, gc, frame);
-                }
-            }
         }
     }
-
-    teardown(backend, content_conn.as_deref(), shared);
 }
 
 fn present_frame(
     backend: &mut Backend,
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
-    content_conn: Option<&RustConnection>,
+    paint: &PaintServices,
     window: xproto::Window,
     gc: xproto::Gcontext,
     target_size: (u32, u32),
     frame: PendingFrame,
-) -> Outcome {
-    match backend {
+) -> Result<Outcome, OverlayError> {
+    Ok(match backend {
         Backend::Gpu(painter) => {
-            let outcome = present_gpu(painter, gpu, window, target_size, &frame);
-            match outcome {
+            match present_gpu(painter, gpu, paint, window, target_size, &frame)? {
                 Gpu::Committed => Outcome::Committed,
                 Gpu::Deferred(at) => Outcome::Deferred(frame, at),
-                Gpu::Degrade => {
-                    // Take the painter out and shut it down BEFORE switching —
-                    // wgpu's swapchain and hand-rolled SHM must never both be
-                    // writing this window.
-                    if let Backend::Gpu(p) = backend
-                        && let Some(p) = p.take()
-                    {
-                        drop(p);
-                    }
-                    *backend = Backend::Shm(ShmState::default());
-                    Outcome::Degraded(frame)
-                }
             }
         }
         Backend::Shm(state) => {
-            if let Some(conn) = content_conn {
-                present_shm(state, conn, window, gc, frame);
-            }
+            present_shm(state, paint, window, gc, frame)?;
             Outcome::Committed
         }
-    }
+    })
 }
 
 /// What the GPU path did with the frame it was shown.
 enum Gpu {
     Committed,
     Deferred(Option<Instant>),
-    Degrade,
 }
 
-/// The frame is owed again one refresh from now.
-fn owed_again() -> Gpu {
-    Gpu::Deferred(jfn_gpu_paint::Deferred::new().retry_at())
-}
-
-/// Present through the GPU surface. Only a lost surface asks the caller to
-/// degrade to SHM. A shared frame never does — dmabuf has no CPU fallback, so
-/// degrading would strand the surface with no output at all.
 fn present_gpu(
     painter: &mut Option<Box<jfn_gpu_paint::Surface>>,
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
+    paint: &PaintServices,
     window: xproto::Window,
     target_size: (u32, u32),
     frame: &PendingFrame,
-) -> Gpu {
-    if painter.is_none() {
-        let (Some(conn_ptr), Some(paint)) = (
-            crate::x11_state::raw_xcb_connection(),
-            crate::x11_state::paint(),
-        ) else {
-            return owed_again();
-        };
-        let target = WindowTarget::Xcb {
-            connection: conn_ptr,
-            window,
-            screen: crate::x11_state::host().map_or(0, |h| h.screen_num),
-            visual: paint.argb_visual,
-        };
+) -> Result<Gpu, OverlayError> {
+    let painter = if let Some(painter) = painter {
+        painter
+    } else {
+        let target = paint
+            .window_target(window)
+            .ok_or(OverlayError::ConnectionMissing)?;
         // Seed with the parent-derived target extent so the first configure
         // already matches the window the geometry thread sized.
         let init = PhysicalSize {
             w: target_size.0.max(1).cast_signed(),
             h: target_size.1.max(1).cast_signed(),
         };
-        match gpu.new_surface(target, init) {
-            Ok(p) => *painter = Some(Box::new(p)),
-            Err(e) => {
-                // Degrading a shared frame strands the surface: SHM cannot
-                // present it, so it would be dropped here and so would every
-                // frame after it. Stay on GPU and retry creation next frame.
-                if matches!(frame, PendingFrame::Shared(_)) {
-                    tracing::warn!("[x11] overlay actor gpu init failed: {e}; frame stays owed");
-                    return owed_again();
-                }
-                eprintln!("[x11] overlay actor gpu init failed: {e}; using SHM");
-                return Gpu::Degrade;
-            }
-        }
-    }
-    let Some(painter) = painter.as_mut() else {
-        return owed_again();
+        painter.insert(Box::new(gpu.new_surface(target, init)?))
     };
     painter.resize(PhysicalSize {
         w: target_size.0.cast_signed(),
@@ -444,28 +411,19 @@ fn present_gpu(
     };
 
     match outcome {
-        Ok(_presented) => Gpu::Committed,
-        Err(PresentFailed::Deferred(deferred)) => Gpu::Deferred(deferred.retry_at()),
-        // The surface is fine and the producer owes the successor; nothing here
-        // can conjure one, so this frame goes nowhere.
-        Err(e @ (PresentFailed::Import | PresentFailed::Kind)) => {
-            tracing::debug!("[x11] overlay actor frame not presented: {e}");
-            owed_again()
-        }
-        Err(e @ PresentFailed::Lost(_)) => {
-            eprintln!("[x11] overlay actor present failed: {e}; using SHM");
-            Gpu::Degrade
-        }
+        Ok(_presented) => Ok(Gpu::Committed),
+        Err(PresentFailed::Deferred(deferred)) => Ok(Gpu::Deferred(deferred.retry_at())),
+        Err(e) => Err(e.into()),
     }
 }
 
 fn present_shm(
     state: &mut ShmState,
-    conn: &RustConnection,
-    window: u32,
-    gc: u32,
+    paint: &PaintServices,
+    window: xproto::Window,
+    gc: xproto::Gcontext,
     frame: PendingFrame,
-) {
+) -> Result<(), OverlayError> {
     let PendingFrame::Pixels {
         pixels,
         dirty,
@@ -474,16 +432,11 @@ fn present_shm(
         stride,
     } = frame
     else {
-        // Shared frames never reach the SHM backend: a shared failure is not
-        // fatal, so it never degrades.
-        return;
+        return Err(OverlayError::SharedFrameOnShm);
     };
-    let depth = crate::x11_state::paint().map_or(32, |p| p.argb_depth);
+    let conn = &*paint.control;
     let buf = &mut state.bufs[state.idx];
-    if !shm_alloc(buf, conn, width, height) {
-        eprintln!("[x11] overlay actor shm allocation failed");
-        return;
-    }
+    shm_alloc(buf, conn, width, height)?;
     let seg = buf.seg();
     let dst_stride = (width as usize) * 4;
     let dst = buf.pixels_mut();
@@ -505,11 +458,11 @@ fn present_shm(
                 pixels.get(src_off..src_off + row_bytes),
                 dst.get_mut(dst_off..dst_off + row_bytes),
             ) else {
-                continue;
+                return Err(OverlayError::ShortFrame { width, height });
             };
             dst_row.copy_from_slice(src);
         }
-        let _ = conn.shm_put_image(
+        conn.shm_put_image(
             window,
             gc,
             width as u16,
@@ -520,34 +473,34 @@ fn present_shm(
             rh as u16,
             rx as i16,
             ry as i16,
-            depth,
+            paint.argb_depth,
             u8::from(xproto::ImageFormat::Z_PIXMAP),
             false,
             seg,
             0,
-        );
+        )?;
     }
     state.idx ^= 1;
-    let _ = conn.flush();
+    conn.flush()?;
+    Ok(())
 }
 
-fn teardown(backend: Backend, content_conn: Option<&RustConnection>, shared: &Shared) {
+fn teardown(
+    backend: Backend,
+    conn: &RustConnection,
+    shared: &Shared,
+) -> Result<(), ConnectionError> {
     match backend {
-        Backend::Gpu(Some(painter)) => drop(painter),
-        Backend::Gpu(None) => {}
+        Backend::Gpu(painter) => drop(painter),
         Backend::Shm(mut state) => {
             for buf in &mut state.bufs {
-                shm_free(buf, content_conn);
+                shm_free(buf, conn)?;
             }
         }
     }
     // Free the content GC on the content connection.
-    if let Some(conn) = content_conn {
-        if let Some(content) = shared.state.lock().content.as_ref() {
-            content.free_gc(conn);
-        }
-        if let Err(e) = conn.flush() {
-            tracing::warn!("x11 overlay: teardown flush: {e}");
-        }
+    if let Some(content) = shared.state.lock().content.as_ref() {
+        content.free_gc(conn)?;
     }
+    conn.flush()
 }

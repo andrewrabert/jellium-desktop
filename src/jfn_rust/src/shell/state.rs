@@ -1,10 +1,6 @@
 use std::ffi::c_int;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ChromeInputs {
-    pub video_active: bool,
-    pub osd_visible: bool,
-}
+pub use jfn_playback::chrome::ChromeState as ChromeInputs;
 
 #[must_use]
 pub const fn titlebar_interactive(inputs: ChromeInputs) -> bool {

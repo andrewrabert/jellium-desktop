@@ -3,16 +3,16 @@
 //! stop they are dropped. No callback is invoked while holding the state lock.
 
 use crate::cef_object::CefObject;
+use crate::runtime::Session;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-type Callback = Box<dyn FnOnce() + Send>;
-enum Readiness {
+pub type Callback = Box<dyn FnOnce() + Send>;
+pub enum Readiness {
     Pending(Vec<Callback>),
     Ready,
     Stopped,
 }
-static STATE: Mutex<Readiness> = Mutex::new(Readiness::Pending(Vec::new()));
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadinessError {
@@ -44,21 +44,19 @@ impl Readiness {
     }
 }
 
-pub fn on_cef_ready(
-    session: &Arc<crate::runtime::Session>,
-    f: Callback,
-) -> Result<(), ReadinessError> {
+pub fn on_cef_ready(session: &Arc<Session>, f: Callback) -> Result<(), ReadinessError> {
     let authority = Arc::clone(session);
     let f: Callback = Box::new(move || {
         authority.dispatch(f);
     });
     session
         .dispatch(|| {
-            let mut state = STATE.lock();
+            let mut state = session.readiness.lock();
             let Some(callback) = state.register(f)? else {
                 return Ok(());
             };
             let mut task = cef::Task::new(ReadyCallbackTask {
+                session: Arc::clone(session),
                 callback: Arc::new(Mutex::new(Some(callback))),
                 cef: CefObject::default(),
             });
@@ -75,24 +73,26 @@ pub fn on_cef_ready(
         .unwrap_or(Err(ReadinessError::Stopped))
 }
 
-pub fn post_cef_ready() -> Result<(), ReadinessError> {
+pub fn post_cef_ready(session: &Arc<Session>) -> Result<(), ReadinessError> {
     let mut task = cef::Task::new(MarkReadyTask {
+        session: Arc::clone(session),
         cef: CefObject::default(),
     });
     if crate::ui_task::post_ui(&mut task).is_err() {
-        stop();
+        stop(session);
         return Err(ReadinessError::PostRejected);
     }
     Ok(())
 }
 
-pub fn stop() {
-    let old = std::mem::replace(&mut *STATE.lock(), Readiness::Stopped);
+pub fn stop(session: &Session) {
+    let old = std::mem::replace(&mut *session.readiness.lock(), Readiness::Stopped);
     drop(old);
 }
 
 #[derive(Clone)]
 struct MarkReadyTask {
+    session: Arc<Session>,
     cef: CefObject<cef::sys::_cef_task_t, Self>,
 }
 
@@ -110,9 +110,9 @@ impl cef::rc::Rc for MarkReadyTask {
 
 impl cef::ImplTask for MarkReadyTask {
     fn execute(&self) {
-        let waiting = STATE.lock().mark_ready();
+        let waiting = self.session.readiness.lock().mark_ready();
         for callback in waiting {
-            if matches!(*STATE.lock(), Readiness::Stopped) {
+            if matches!(*self.session.readiness.lock(), Readiness::Stopped) {
                 break;
             }
             callback();
@@ -125,6 +125,7 @@ impl cef::ImplTask for MarkReadyTask {
 }
 #[derive(Clone)]
 struct ReadyCallbackTask {
+    session: Arc<Session>,
     callback: Arc<Mutex<Option<Callback>>>,
     cef: CefObject<cef::sys::_cef_task_t, Self>,
 }
@@ -143,7 +144,7 @@ impl cef::rc::Rc for ReadyCallbackTask {
 
 impl cef::ImplTask for ReadyCallbackTask {
     fn execute(&self) {
-        if matches!(*STATE.lock(), Readiness::Stopped) {
+        if matches!(*self.session.readiness.lock(), Readiness::Stopped) {
             return;
         }
         let callback = self.callback.lock().take();

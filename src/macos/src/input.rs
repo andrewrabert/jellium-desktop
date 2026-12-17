@@ -4,13 +4,14 @@
 //! `jfn_input_macos_create_view` extern "C" thunk;
 //! `jfn_input_macos_set_cursor` is wired into the Platform vtable.
 //!
-//! Event dispatch goes through the `jfn_input_dispatch_*` extern "C"
-//! entry points implemented in `src/input/src/lib.rs` (active-browser
-//! lookup, hotkey classification, CEF forwarding).
+//! Event dispatch goes through the [`Router`] implemented in
+//! `src/input/src/lib.rs` (active-browser lookup, hotkey classification,
+//! CEF forwarding).
 
 use parking_lot::Mutex;
-use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
@@ -32,13 +33,13 @@ extern_class!(
 
 use jfn_input::buttons::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use jfn_input::scroll::ScrollAccum;
-use jfn_platform_abi::WindowPoint;
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::event_flags::{
     EVENTFLAG_ALT_DOWN, EVENTFLAG_COMMAND_DOWN, EVENTFLAG_CONTROL_DOWN,
     EVENTFLAG_LEFT_MOUSE_BUTTON, EVENTFLAG_MIDDLE_MOUSE_BUTTON, EVENTFLAG_RIGHT_MOUSE_BUTTON,
     EVENTFLAG_SHIFT_DOWN,
 };
+use jfn_platform_abi::{DetachError, WindowPoint};
 
 // NSEventModifierFlags (NSEvent.h).
 const NSEVENT_MOD_SHIFT: u64 = 1 << 17;
@@ -66,13 +67,10 @@ const NS_TRACKING_IN_VISIBLE_RECT: u64 = 0x200;
 // =====================================================================
 
 use jfn_input::key::{KeyReport, PhysicalKey};
-use jfn_input::{
-    HistoryDirection, PointerFocus, jfn_input_dispatch_history_nav, jfn_input_dispatch_key,
-    jfn_input_dispatch_mouse_button, jfn_input_dispatch_mouse_leave, jfn_input_dispatch_mouse_move,
-    jfn_input_dispatch_scroll_precise, jfn_input_dispatch_utf16,
-};
+use jfn_input::{EditCommand, HistoryDirection, PointerFocus, Router};
 
 use crate::dispatch::post_to_main;
+use crate::init::CallbackFailures;
 
 // =====================================================================
 // Modifier / key translation
@@ -192,13 +190,40 @@ fn ns_keycode_to_vkey(kc: u16) -> i32 {
 // Cursor state
 // =====================================================================
 
-static G_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
-static G_MOUSE_INSIDE: AtomicBool = AtomicBool::new(false);
-/// Pending cursor type from CEF. Updated from any thread; applied on main.
-static G_PENDING_CURSOR: AtomicI32 = AtomicI32::new(CursorShape::Pointer.as_raw());
-/// Mouse-button bits to OR into modifier masks (so CEF sees the buttons
-/// held during drags). Touched only from the main thread.
-static G_MOUSE_BUTTON_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+/// The cursor the input view shows. Its shape is set from any thread and
+/// applied on the main one.
+pub(crate) struct Cursor {
+    shape: CursorShape,
+    inside: bool,
+    hidden: bool,
+}
+
+impl Cursor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            shape: CursorShape::Pointer,
+            inside: false,
+            hidden: false,
+        }
+    }
+
+    fn apply(&mut self) {
+        if self.shape == CursorShape::None && self.inside {
+            if !self.hidden {
+                NSCursor::hide();
+                self.hidden = true;
+            }
+        } else {
+            if self.hidden {
+                NSCursor::unhide();
+                self.hidden = false;
+            }
+            if self.inside && self.shape != CursorShape::None {
+                ns_cursor_for(self.shape).set();
+            }
+        }
+    }
+}
 
 /// AppKit exposes no non-deprecated directional resize cursors; CEF's
 /// cursor set maps onto these.
@@ -226,30 +251,11 @@ fn ns_cursor_for(shape: CursorShape) -> Retained<NSCursor> {
     }
 }
 
-fn apply_cursor_state() {
-    let pending = CursorShape::from_cef(G_PENDING_CURSOR.load(Ordering::SeqCst))
-        .unwrap_or(CursorShape::Pointer);
-    let inside = G_MOUSE_INSIDE.load(Ordering::SeqCst);
-    if pending == CursorShape::None && inside {
-        if !G_CURSOR_HIDDEN.load(Ordering::SeqCst) {
-            NSCursor::hide();
-            G_CURSOR_HIDDEN.store(true, Ordering::SeqCst);
-        }
-    } else {
-        if G_CURSOR_HIDDEN.load(Ordering::SeqCst) {
-            NSCursor::unhide();
-            G_CURSOR_HIDDEN.store(false, Ordering::SeqCst);
-        }
-        if inside && pending != CursorShape::None {
-            ns_cursor_for(pending).set();
-        }
-    }
-}
-
 /// Platform::set_cursor — safe to call from any thread.
-pub fn jfn_input_macos_set_cursor(t: c_int) {
-    G_PENDING_CURSOR.store(t, Ordering::SeqCst);
-    post_to_main(apply_cursor_state);
+pub(crate) fn jfn_input_macos_set_cursor(cursor: &Arc<Mutex<Cursor>>, shape: CursorShape) {
+    cursor.lock().shape = shape;
+    let cursor = Arc::clone(cursor);
+    post_to_main(move || cursor.lock().apply());
 }
 
 // =====================================================================
@@ -257,12 +263,10 @@ pub fn jfn_input_macos_set_cursor(t: c_int) {
 // flush per runloop cycle. All fields touched from main thread only.
 // =====================================================================
 
-static SCROLL: Mutex<ScrollAccum> = Mutex::new(ScrollAccum::new());
-
-fn flush_scroll_accumulator() {
-    let flush = SCROLL.lock().flush();
+fn flush_scroll_accumulator(scroll: &Mutex<ScrollAccum>, router: &Router) {
+    let flush = scroll.lock().flush();
     if let Some(f) = flush {
-        jfn_input_dispatch_scroll_precise(
+        router.scroll_precise(
             WindowPoint::from_window(f64::from(f.x), f64::from(f.y)),
             f.dx,
             f.dy,
@@ -276,10 +280,16 @@ fn flush_scroll_accumulator() {
 // JellyfinInputView — transparent NSView capturing input for CEF.
 // =====================================================================
 
-#[derive(Default)]
 struct ViewIvars {
+    router: Arc<Router>,
     tracking_area: Mutex<Option<Retained<AnyObject>>>,
     pointer_focus: Mutex<PointerFocus>,
+    cursor: Arc<Mutex<Cursor>>,
+    /// Mouse-button bits to OR into modifier masks (so CEF sees the buttons
+    /// held during drags). Touched only from the main thread.
+    held_buttons: AtomicU32,
+    scroll: Arc<Mutex<ScrollAccum>>,
+    failures: CallbackFailures,
 }
 
 define_class!(
@@ -333,10 +343,18 @@ define_class!(
                     owner: self,
                     userInfo: std::ptr::null_mut::<AnyObject>(),
                 ];
-                if !area.is_null() {
-                    let _: () = msg_send![self, addTrackingArea: area];
-                    *slot = Retained::from_raw(area);
+                if area.is_null() {
+                    let failures = self.ivars().failures.clone();
+                    post_to_main(move || {
+                        failures.fail(DetachError::new(
+                            "mouse tracking",
+                            "AppKit created no tracking area",
+                        ));
+                    });
+                    return;
                 }
+                let _: () = msg_send![self, addTrackingArea: area];
+                *slot = Retained::from_raw(area);
             }
         }
 
@@ -366,7 +384,7 @@ define_class!(
                 _ => None,
             };
             if let Some(direction) = direction {
-                jfn_input_dispatch_history_nav(direction);
+                self.ivars().router.history_nav(direction);
                 return;
             }
             dispatch_mouse_button(self, event, BTN_MIDDLE, true);
@@ -391,14 +409,20 @@ define_class!(
         fn other_mouse_dragged(&self, event: &AnyObject) { dispatch_mouse_move(self, event); }
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &AnyObject) {
-            G_MOUSE_INSIDE.store(true, Ordering::SeqCst);
-            apply_cursor_state();
+            {
+                let mut cursor = self.ivars().cursor.lock();
+                cursor.inside = true;
+                cursor.apply();
+            }
             dispatch_mouse_move(self, event);
         }
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &AnyObject) {
-            G_MOUSE_INSIDE.store(false, Ordering::SeqCst);
-            apply_cursor_state();
+            {
+                let mut cursor = self.ivars().cursor.lock();
+                cursor.inside = false;
+                cursor.apply();
+            }
             dispatch_mouse_leave(self, event);
         }
 
@@ -420,7 +444,7 @@ define_class!(
                 }
             };
             let mods_raw: u64 = unsafe { msg_send![event, modifierFlags] };
-            let sched = SCROLL.lock().accumulate(
+            let sched = self.ivars().scroll.lock().accumulate(
                 loc.x as i32,
                 loc.y as i32,
                 ns_to_cef_modifiers(mods_raw),
@@ -429,7 +453,9 @@ define_class!(
                 delta_y,
             );
             if sched {
-                post_to_main(flush_scroll_accumulator);
+                let scroll = Arc::clone(&self.ivars().scroll);
+                let router = Arc::clone(&self.ivars().router);
+                post_to_main(move || flush_scroll_accumulator(&scroll, &router));
             }
         }
 
@@ -437,7 +463,7 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &AnyObject) {
             let (vkey, mods, kc, ch, ch_nomod, logical) = key_event_fields(event);
-            jfn_input_dispatch_key(KeyReport {
+            self.ivars().router.key(KeyReport {
                 pressed: true,
                 modifiers: mods,
                 windows_key_code: vkey,
@@ -448,13 +474,13 @@ define_class!(
                 logical,
                 physical: PhysicalKey::MacOS(kc),
             });
-            dispatch_characters(event, mods, kc);
+            dispatch_characters(&self.ivars().router, event, mods, kc);
         }
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &AnyObject) {
             let (vkey, mods, kc, ch, ch_nomod, logical) = key_event_fields(event);
-            jfn_input_dispatch_key(KeyReport {
+            self.ivars().router.key(KeyReport {
                 pressed: false,
                 modifiers: mods,
                 windows_key_code: vkey,
@@ -485,7 +511,7 @@ define_class!(
             let pressed = if flag != 0 { (raw_flags & flag) != 0 } else { false };
             let vkey = ns_keycode_to_vkey(kc);
             let mods = ns_to_cef_modifiers(raw_flags);
-            jfn_input_dispatch_key(KeyReport {
+            self.ivars().router.key(KeyReport {
                 pressed,
                 modifiers: mods,
                 windows_key_code: vkey,
@@ -503,36 +529,36 @@ define_class!(
         // these. Forward each through the input router.
         #[unsafe(method(undo:))]
         fn undo_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_undo();
+            self.ivars().router.edit(EditCommand::Undo);
         }
         #[unsafe(method(redo:))]
         fn redo_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_redo();
+            self.ivars().router.edit(EditCommand::Redo);
         }
         #[unsafe(method(cut:))]
         fn cut_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_cut();
+            self.ivars().router.edit(EditCommand::Cut);
         }
         #[unsafe(method(copy:))]
         fn copy_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_copy();
+            self.ivars().router.edit(EditCommand::Copy);
         }
         #[unsafe(method(paste:))]
         fn paste_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_paste();
+            self.ivars().router.edit(EditCommand::Paste);
         }
         #[unsafe(method(selectAll:))]
         fn select_all_action(&self, _sender: *mut AnyObject) {
-            jfn_input::jfn_input_select_all();
+            self.ivars().router.edit(EditCommand::SelectAll);
         }
 
-        /// Enabled by [`jfn_input::field_edit`] while a shell field is
+        /// Enabled by [`Router::field_edit`] while a shell field is
         /// focused, and enabled unconditionally while it reports none —
         /// jellyfin-web owns input then, and only the page knows what its
         /// focused element can do.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: *mut AnyObject) -> Bool {
-            let Some(field) = jfn_input::field_edit() else {
+            let Some(field) = self.ivars().router.field_edit() else {
                 return Bool::YES;
             };
             if item.is_null() {
@@ -576,15 +602,16 @@ fn dispatch_mouse_button(view: &InputView, event: &AnyObject, button_code: u32, 
         BTN_MIDDLE => EVENTFLAG_MIDDLE_MOUSE_BUTTON,
         _ => 0,
     };
-    let prev = G_MOUSE_BUTTON_MODIFIERS.load(Ordering::SeqCst);
+    let held = &view.ivars().held_buttons;
+    let prev = held.load(Ordering::SeqCst);
     let next = if pressed { prev | flag } else { prev & !flag };
-    G_MOUSE_BUTTON_MODIFIERS.store(next, Ordering::SeqCst);
+    held.store(next, Ordering::SeqCst);
 
     let loc = mouse_loc_in_view(view, event);
     let raw_flags: u64 = unsafe { msg_send![event, modifierFlags] };
     let _click: isize = unsafe { msg_send![event, clickCount] };
     let mods = ns_to_cef_modifiers(raw_flags) | next;
-    jfn_input_dispatch_mouse_button(
+    view.ivars().router.mouse_button(
         button_code,
         if pressed { 1 } else { 0 },
         WindowPoint::from_window(loc.x, loc.y),
@@ -595,21 +622,21 @@ fn dispatch_mouse_button(view: &InputView, event: &AnyObject, button_code: u32, 
 fn pointer_report(view: &InputView, event: &AnyObject) -> (WindowPoint, u32) {
     let loc = mouse_loc_in_view(view, event);
     let raw_flags: u64 = unsafe { msg_send![event, modifierFlags] };
-    let mods = ns_to_cef_modifiers(raw_flags) | G_MOUSE_BUTTON_MODIFIERS.load(Ordering::SeqCst);
+    let mods = ns_to_cef_modifiers(raw_flags) | view.ivars().held_buttons.load(Ordering::SeqCst);
     (WindowPoint::from_window(loc.x, loc.y), mods)
 }
 
 fn dispatch_mouse_move(view: &InputView, event: &AnyObject) {
     let (p, mods) = pointer_report(view, event);
     let mut focus = std::mem::take(&mut *view.ivars().pointer_focus.lock());
-    jfn_input_dispatch_mouse_move(&mut focus, p, mods);
+    view.ivars().router.mouse_move(&mut focus, p, mods);
     *view.ivars().pointer_focus.lock() = focus;
 }
 
 fn dispatch_mouse_leave(view: &InputView, event: &AnyObject) {
     let (p, mods) = pointer_report(view, event);
     let mut focus = std::mem::take(&mut *view.ivars().pointer_focus.lock());
-    jfn_input_dispatch_mouse_leave(&mut focus, p, mods);
+    view.ivars().router.mouse_leave(&mut focus, p, mods);
     *view.ivars().pointer_focus.lock() = focus;
 }
 
@@ -638,7 +665,7 @@ fn is_typed(unit: u16) -> bool {
 }
 
 /// Every UTF-16 unit of `-characters` a key typed, in order.
-fn dispatch_characters(event: &AnyObject, mods: u32, kc: u16) {
+fn dispatch_characters(router: &Router, event: &AnyObject, mods: u32, kc: u16) {
     unsafe {
         let chars: *mut AnyObject = msg_send![event, characters];
         if chars.is_null() {
@@ -648,7 +675,7 @@ fn dispatch_characters(event: &AnyObject, mods: u32, kc: u16) {
         for index in 0..len {
             let unit: u16 = msg_send![chars, characterAtIndex: index];
             if is_typed(unit) {
-                jfn_input_dispatch_utf16(unit, mods, u32::from(kc), false);
+                router.utf16(unit, mods, u32::from(kc), false);
             }
         }
     }
@@ -698,7 +725,11 @@ fn key_event_fields(event: &AnyObject) -> (i32, u32, u16, u16, u16, Option<char>
 
 /// Returns a +1-retained NSView pointer (transfers ownership to the
 /// caller). The caller adds it to the window's content view subtree.
-pub fn jfn_input_macos_create_view() -> *mut c_void {
+pub(crate) fn jfn_input_macos_create_view(
+    router: Arc<Router>,
+    cursor: Arc<Mutex<Cursor>>,
+    failures: CallbackFailures,
+) -> *mut c_void {
     let zero_rect = NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
         size: NSSize {
@@ -706,7 +737,15 @@ pub fn jfn_input_macos_create_view() -> *mut c_void {
             height: 0.0,
         },
     };
-    let view = InputView::alloc().set_ivars(ViewIvars::default());
+    let view = InputView::alloc().set_ivars(ViewIvars {
+        router,
+        tracking_area: Mutex::new(None),
+        pointer_focus: Mutex::new(PointerFocus::new()),
+        cursor,
+        held_buttons: AtomicU32::new(0),
+        scroll: Arc::new(Mutex::new(ScrollAccum::new())),
+        failures,
+    });
     let view: Retained<InputView> = unsafe { msg_send![super(view), initWithFrame: zero_rect] };
     // Retain across the FFI boundary; caller owns the +1.
     Retained::into_raw(view) as *mut c_void

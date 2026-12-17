@@ -50,11 +50,19 @@ fn debug_value_for(cef_major: u32, current: Option<&str>, flag: &str) -> Option<
 /// Earlier majors leave the environment alone. Must
 /// run on the main thread before CEF initialization and mpv boot, so both
 /// inherit it. Returns each variable it set, with its new value.
-#[must_use]
-pub fn apply_compression_workarounds(cef_major: u32) -> Vec<(&'static str, String)> {
+///
+/// # Errors
+/// Fails when a debug variable holds a value that is not Unicode.
+pub fn apply_compression_workarounds(
+    cef_major: u32,
+) -> Result<Vec<(&'static str, String)>, std::env::VarError> {
     let mut applied = Vec::new();
     for Workaround { var, flag } in WORKAROUNDS {
-        let current = std::env::var(var).ok();
+        let current = match std::env::var(var) {
+            Ok(current) => Some(current),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error),
+        };
         if let Some(value) = debug_value_for(cef_major, current.as_deref(), flag) {
             // SAFETY: startup path on the main thread; nothing reads the
             // Mesa debug variables yet.
@@ -62,7 +70,7 @@ pub fn apply_compression_workarounds(cef_major: u32) -> Vec<(&'static str, Strin
             applied.push((var, value));
         }
     }
-    applied
+    Ok(applied)
 }
 
 #[cfg(test)]

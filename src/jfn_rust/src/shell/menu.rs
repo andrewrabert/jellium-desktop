@@ -1,17 +1,16 @@
 //! The edit menu, raised through the platform's own menu host.
 
-use std::os::raw::c_int;
-
 use jfn_platform_abi::{
-    MenuDelivery, MenuItem, MenuKind, MenuOpenError, MenuRequest, MenuSelection, WindowPoint,
+    MenuDelivery, MenuItem, MenuItemId, MenuKind, MenuOpenError, MenuOutcome, MenuRequest,
+    MenuSelection, PlatformError, PlatformLease, WindowPoint,
 };
 
-use crate::shell::actor::{Input, Target};
+use crate::shell::actor::{Input, ShellHandle, Target};
 use crate::shell::fields::Snapshot;
 use crate::shell::lang::Strings;
 
 /// Edit commands are local to this request; zero is reserved for Windows menu cancellation.
-const MENU_ID_EDIT_FIRST: c_int = 1;
+const MENU_ID_EDIT_FIRST: i32 = 1;
 
 /// The edit menu's items, in order.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -72,16 +71,18 @@ impl Item {
         }
     }
 
-    const fn id(self) -> c_int {
-        MENU_ID_EDIT_FIRST
-            + match self {
-                Self::Undo => 0,
-                Self::Redo => 1,
-                Self::Cut => 2,
-                Self::Copy => 3,
-                Self::Paste => 4,
-                Self::SelectAll => 5,
-            }
+    const fn id(self) -> MenuItemId {
+        MenuItemId::new(
+            MENU_ID_EDIT_FIRST
+                + match self {
+                    Self::Undo => 0,
+                    Self::Redo => 1,
+                    Self::Cut => 2,
+                    Self::Copy => 3,
+                    Self::Paste => 4,
+                    Self::SelectAll => 5,
+                },
+        )
     }
 }
 
@@ -93,38 +94,44 @@ impl Item {
 ///
 /// Returns a [`MenuOpenError`] when the host menu cannot be opened.
 pub fn open_edit(
+    platform: &PlatformLease,
+    shell: ShellHandle,
     field: &Snapshot,
     anchor: WindowPoint,
     basis: jfn_platform_abi::WindowBasis,
     strings: &Strings,
 ) -> Result<(), MenuOpenError> {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return Ok(());
-    };
-    let MenuDelivery::Host(host) = lease.platform().menu_delivery(MenuKind::ContextMenu) else {
+    let MenuDelivery::Host(host) = platform.platform().menu_delivery(MenuKind::ContextMenu) else {
         return Ok(());
     };
     let items = Item::ALL
         .into_iter()
-        .map(|item| MenuItem {
+        .map(|item| MenuItem::Command {
             id: item.id(),
             label: item.label(strings).to_owned(),
             enabled: item.enabled(field),
-            separator: false,
         })
         .collect();
     let id = field.id.clone();
+    let failures = platform.clone();
     host.open(MenuRequest {
         items,
         anchor,
         basis,
         width: 0,
-        initial: jfn_platform_abi::MENU_DISMISSED,
-        on_selected: MenuSelection::new(move |selected| {
-            let Some(item) = Item::ALL.into_iter().find(|item| item.id() == selected) else {
+        initial: None,
+        on_selected: MenuSelection::new(move |outcome| {
+            let MenuOutcome::Chosen(selected) = outcome else {
                 return;
             };
-            crate::shell::post(Input::EditAt {
+            let Some(item) = Item::ALL.into_iter().find(|item| item.id() == selected) else {
+                failures.failed(PlatformError::new(
+                    "edit menu",
+                    format!("menu item {} is not an edit command", selected.get()),
+                ));
+                return;
+            };
+            shell.post(Input::EditAt {
                 field: Target::Named(id),
                 command: item.command(),
             });

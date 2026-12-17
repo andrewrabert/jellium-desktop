@@ -39,7 +39,7 @@ use crate::runtime::WlRuntime;
 use crate::window_state::WindowSize;
 
 use super::socket::ProxySocket;
-use super::{FracScaleMgrH, NoopClient, log_send};
+use super::{FracScaleMgrH, NoopClient, Relay, RelayError};
 
 pub(super) struct MpvStartup {
     pub(super) display_name: CString,
@@ -47,8 +47,8 @@ pub(super) struct MpvStartup {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum MpvWorkerError {
-    #[error("mpv thread spawn failed")]
+pub enum MpvWorkerError {
+    #[error("mpv thread spawn: {0}")]
     Spawn(#[source] io::Error),
     #[error("mpv thread panicked")]
     Panicked,
@@ -56,19 +56,19 @@ pub(super) enum MpvWorkerError {
     StartupUnpublished,
     #[error("S_mpv build: {0}")]
     Build(String),
-    #[error("S_mpv socket")]
+    #[error("S_mpv socket: {0}")]
     Socket(#[source] io::Error),
-    #[error("display name has NUL")]
+    #[error("display name: {0}")]
     DisplayName(#[source] NulError),
-    #[error("S_mpv event loop")]
+    #[error("S_mpv event loop: {0}")]
     EventLoop(#[source] io::Error),
-    #[error("S_mpv {name} source")]
+    #[error("S_mpv {name} source: {source}")]
     Source {
         name: &'static str,
         #[source]
         source: io::Error,
     },
-    #[error("S_mpv accept")]
+    #[error("S_mpv accept: {0}")]
     Accept(#[source] io::Error),
     #[error("S_mpv add client: {0}")]
     AddClient(String),
@@ -76,6 +76,8 @@ pub(super) enum MpvWorkerError {
     BeforePoll(String),
     #[error("S_mpv dispatch: {0}")]
     Dispatch(String),
+    #[error(transparent)]
+    Relay(#[from] RelayError),
 }
 
 /// `StateError` is not `Send`, so it crosses the thread boundary as its report.
@@ -85,6 +87,7 @@ fn render(e: StateError) -> String {
 
 pub(super) struct MpvWorker {
     thread: Option<JoinHandle<Result<(), MpvWorkerError>>>,
+    ended: oneshot::Receiver<()>,
 }
 
 impl MpvWorker {
@@ -93,12 +96,17 @@ impl MpvWorker {
         bridge: OwnedFd,
     ) -> Result<(Self, MpvStartup), MpvWorkerError> {
         let (tx, rx) = oneshot::channel::<MpvStartup>();
+        let (running, ended) = oneshot::channel::<()>();
         let thread = thread::Builder::new()
             .name("proxy-mpv".into())
-            .spawn(move || run_mpv_state(rt, tx, bridge))
+            .spawn(move || {
+                let _running = running;
+                run_mpv_state(rt, tx, bridge)
+            })
             .map_err(MpvWorkerError::Spawn)?;
         let mut worker = Self {
             thread: Some(thread),
+            ended,
         };
         // A closed channel means the worker returned early; its result says why.
         match rx.await {
@@ -108,6 +116,14 @@ impl MpvWorker {
                 .err()
                 .unwrap_or(MpvWorkerError::StartupUnpublished)),
         }
+    }
+
+    pub(super) async fn ended(&mut self) -> Result<(), MpvWorkerError> {
+        if self.thread.is_none() {
+            return std::future::pending().await;
+        }
+        let _ = (&mut self.ended).await;
+        self.join()
     }
 
     pub(super) fn join(&mut self) -> Result<(), MpvWorkerError> {
@@ -134,13 +150,15 @@ struct MpvConfigurator {
 }
 
 impl MpvConfigurator {
-    fn configure(&self, size: WindowSize, serial: u32, states: &[u8]) {
-        if let Err(e) = self.toplevel.try_send_configure(size.w(), size.h(), states) {
-            tracing::error!(target: "MpvProxy", "synth toplevel configure: {}", Report::new(&e));
-        }
-        if let Err(e) = self.xdg_surface.try_send_configure(serial) {
-            tracing::error!(target: "MpvProxy", "synth xdg_surface configure: {}", Report::new(&e));
-        }
+    fn configure(&self, relay: &Relay, size: WindowSize, serial: u32, states: &[u8]) {
+        relay.sent(
+            "synth toplevel configure",
+            self.toplevel.try_send_configure(size.w(), size.h(), states),
+        );
+        relay.sent(
+            "synth xdg_surface configure",
+            self.xdg_surface.try_send_configure(serial),
+        );
     }
 }
 
@@ -162,6 +180,7 @@ impl MpvShell {
 struct MpvCtx {
     rt: &'static WlRuntime,
     shell: Rc<RefCell<MpvShell>>,
+    relay: Relay,
 }
 
 impl MpvCtx {
@@ -169,6 +188,7 @@ impl MpvCtx {
         Self {
             rt,
             shell: Rc::new(RefCell::new(MpvShell::new())),
+            relay: Relay::default(),
         }
     }
 
@@ -306,6 +326,8 @@ impl MpvLoop {
     fn settle(&mut self) {
         // A size raised before the wake was published is never notified.
         apply_window_size_mpv(&self.ctx, &mut self.seen_gen);
+        let relayed = self.ctx.relay.intact().map_err(MpvWorkerError::from);
+        self.stop_on_failure(relayed);
         let prepared = self
             .state
             .before_poll()
@@ -361,12 +383,15 @@ const LOCKED_STATES: [u8; size_of::<u32>()] = XdgToplevelState::MAXIMIZED.0.to_n
 
 fn emit_mpv_configure(ctx: &MpvCtx, size: WindowSize) -> bool {
     let emit = ctx.with_shell(|sh| {
-        let cfg = sh.configurator.clone()?;
+        let cfg = sh
+            .configurator
+            .clone()
+            .filter(|cfg| cfg.toplevel.client().is_some() && cfg.xdg_surface.client().is_some())?;
         Some((cfg, sh.next_serial()))
     });
     match emit {
         Some((cfg, serial)) => {
-            cfg.configure(size, serial, &LOCKED_STATES);
+            cfg.configure(&ctx.relay, size, serial, &LOCKED_STATES);
             true
         }
         None => false,
@@ -381,7 +406,7 @@ impl WlDisplayHandler for MpvDisplayH {
         registry.set_handler(MpvRegistryH {
             ctx: self.ctx.clone(),
         });
-        log_send(
+        self.ctx.relay.sent(
             "wl_display.get_registry",
             receiver.try_send_get_registry(registry),
         );
@@ -401,21 +426,30 @@ impl WlRegistryHandler for MpvRegistryH {
             }
             WpFractionalScaleManagerV1::INTERFACE => {
                 id.downcast::<WpFractionalScaleManagerV1>()
-                    .set_handler(FracScaleMgrH);
+                    .set_handler(FracScaleMgrH {
+                        relay: self.ctx.relay.clone(),
+                    });
             }
             WlSeat::INTERFACE => {
                 id.downcast::<WlSeat>().set_handler(BlockSeatH);
             }
             WpViewporter::INTERFACE => {
-                id.downcast::<WpViewporter>().set_handler(ClientViewporterH);
+                id.downcast::<WpViewporter>()
+                    .set_handler(ClientViewporterH {
+                        relay: self.ctx.relay.clone(),
+                    });
             }
             _ => {}
         }
-        log_send("wl_registry.bind", receiver.try_send_bind(name, id));
+        self.ctx
+            .relay
+            .sent("wl_registry.bind", receiver.try_send_bind(name, id));
     }
 }
 
-struct ClientViewporterH;
+struct ClientViewporterH {
+    relay: Relay,
+}
 impl WpViewporterHandler for ClientViewporterH {
     fn handle_get_viewport(
         &mut self,
@@ -423,30 +457,36 @@ impl WpViewporterHandler for ClientViewporterH {
         id: &Rc<WpViewport>,
         surface: &Rc<WlSurface>,
     ) {
-        id.set_handler(ClientViewportH);
-        log_send(
+        id.set_handler(ClientViewportH {
+            relay: self.relay.clone(),
+        });
+        self.relay.sent(
             "wp_viewporter.get_viewport",
             receiver.try_send_get_viewport(id, surface),
         );
     }
 }
 
-struct ClientViewportH;
+/// The `wp_viewport.set_destination` arguments that unset the destination.
+const UNSET_DESTINATION: (i32, i32) = (-1, -1);
+
+struct ClientViewportH {
+    relay: Relay,
+}
 impl WpViewportHandler for ClientViewportH {
     fn handle_set_destination(&mut self, receiver: &Rc<WpViewport>, width: i32, height: i32) {
         // Virtualizing mpv's shell means it can size a viewport before it has a
         // real geometry, emitting a transient set_destination(0,0) — an instant
         // protocol error that would kill the shared connection. Drop non-positive
-        // destinations (the unset form is -1,-1); mpv re-sizes once it has
+        // destinations; mpv re-sizes once it has
         // geometry from our synthesized configure.
-        let unset = width == -1 && height == -1;
-        if !unset && (width <= 0 || height <= 0) {
+        if (width, height) != UNSET_DESTINATION && (width <= 0 || height <= 0) {
             return;
         }
         // Forward mpv's own destination rect unchanged: mpv is pinned to our
         // window size by the locked-state configure and letterboxes internally,
         // so overriding this rect with the window size stretches the video.
-        log_send(
+        self.relay.sent(
             "wp_viewport.set_destination",
             receiver.try_send_set_destination(width, height),
         );
@@ -476,12 +516,14 @@ impl XdgWmBaseHandler for MpvWmBaseH {
         id: &Rc<XdgSurface>,
         surface: &Rc<WlSurface>,
     ) {
-        if let Some(sid) = surface.server_id() {
-            self.ctx
+        match surface.server_id() {
+            Some(sid) => self
+                .ctx
                 .rt
                 .proxy()
                 .mpv_video_surface_id
-                .store(sid, Ordering::Release);
+                .store(sid, Ordering::Release),
+            None => self.ctx.relay.fail(RelayError::UnnumberedSurface),
         }
         tracing::info!(
             target: "MpvProxy",

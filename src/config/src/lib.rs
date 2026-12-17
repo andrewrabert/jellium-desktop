@@ -2,17 +2,15 @@ use jfn_platform_abi::{
     LogicalSize, PhysicalSize, ScreenName, WindowDecorations, WindowPlacement, WindowPos,
 };
 use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::thread::{self, JoinHandle};
-use tokio::sync::Notify;
+use std::thread::JoinHandle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 mod hardware_decode;
-pub use hardware_decode::{HWDEC_DEFAULT, Hwdec, UnknownHwdec, hwdec_options};
+pub use hardware_decode::{Hwdec, UnknownHwdec, hwdec_options};
 
 const DEVICE_NAME_MAX: usize = 64;
 
@@ -57,94 +55,84 @@ impl Default for Chrome {
     }
 }
 
-/// The settings.json document. Every key is optional on load; a key at its
-/// default is absent on save. Field order is the on-disk key order.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SettingsFile {
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     server_url: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_width: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_height: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_logical_width: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_logical_height: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_x: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_y: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_screen: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_maximized: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hwdec: Option<Hwdec>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_passthrough: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_exclusive: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_channels: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     disable_gpu_compositing: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     transparent_titlebar: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     log_level: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     force_transcoding: Option<bool>,
 
     #[serde(
-        deserialize_with = "lenient_decorations",
+        deserialize_with = "window_decorations",
         skip_serializing_if = "Option::is_none"
     )]
     window_decorations: Option<WindowDecorations>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hide_scrollbar: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     device_name: Option<String>,
 }
 
-/// Reads any JSON value and yields `None` unless it deserializes as `T`, so a
-/// key of the wrong type is ignored instead of failing the whole load.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(T::deserialize(value).ok())
-}
-
-/// Decoration names outside the wire contract are ignored like any other
-/// malformed key.
-fn lenient_decorations<'de, D>(deserializer: D) -> Result<Option<WindowDecorations>, D::Error>
+fn window_decorations<'de, D>(deserializer: D) -> Result<Option<WindowDecorations>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let name: Option<String> = lenient(deserializer)?;
-    Ok(name.as_deref().and_then(WindowDecorations::parse))
+    let name = Option::<String>::deserialize(deserializer)?;
+    name.map(|name| {
+        WindowDecorations::parse(&name).ok_or_else(|| {
+            serde::de::Error::unknown_variant(&name, &["csd", "server", "serverThemed"])
+        })
+    })
+    .transpose()
 }
 
 /// The settings blob the web UI parses. `windowDecorations` is absent:
@@ -186,7 +174,7 @@ struct CliSettings<'a> {
 }
 
 impl SettingsData {
-    fn overlay(&mut self, file: SettingsFile) {
+    fn overlay(&mut self, file: SettingsFile) -> Result<(), UnusableGeometry> {
         if let Some(v) = file.server_url {
             self.server_url = v;
         }
@@ -211,35 +199,26 @@ impl SettingsData {
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 self.window.physical = Some(PhysicalSize { w, h });
             }
-            _ => {
-                eprintln!("[config] windowWidth/windowHeight ignored");
-                self.window.physical = None;
-            }
+            _ => return Err(UnusableGeometry::PhysicalSize),
         }
         match (file.window_logical_width, file.window_logical_height) {
             (None, None) => {}
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 self.window.logical = Some(LogicalSize { w, h });
             }
-            _ => {
-                eprintln!("[config] windowLogicalWidth/windowLogicalHeight ignored");
-                self.window.logical = None;
-            }
+            _ => return Err(UnusableGeometry::LogicalSize),
         }
-        let screen = file.window_screen.and_then(ScreenName::new);
+        let screen = file
+            .window_screen
+            .map(|name| ScreenName::new(name).ok_or(UnusableGeometry::Screen))
+            .transpose()?;
         match (file.window_x, file.window_y) {
-            (None, None) => {
-                if screen.is_some() {
-                    eprintln!("[config] windowScreen ignored: no windowX/windowY is saved");
-                }
-            }
+            (None, None) if screen.is_some() => return Err(UnusableGeometry::Screen),
+            (None, None) => {}
             (Some(x), Some(y)) => {
                 self.window.placement = Some(WindowPlacement::new(screen, WindowPos { x, y }));
             }
-            (Some(_), None) | (None, Some(_)) => {
-                eprintln!("[config] windowX/windowY ignored: only one is saved");
-                self.window.placement = None;
-            }
+            (Some(_), None) | (None, Some(_)) => return Err(UnusableGeometry::Position),
         }
         if let Some(v) = file.window_maximized {
             self.window.maximized = v;
@@ -262,6 +241,7 @@ impl SettingsData {
         if let Some(v) = file.hide_scrollbar {
             self.chrome.hide_scrollbar = v;
         }
+        Ok(())
     }
 
     fn to_file(&self) -> SettingsFile {
@@ -295,7 +275,7 @@ impl SettingsData {
         }
     }
 
-    fn cli_json(&self) -> String {
+    fn cli_json(&self) -> Result<String, SettingsError> {
         let view = CliSettings {
             hwdec: self.hwdec,
             audio_passthrough: (!self.audio_passthrough.is_empty())
@@ -309,10 +289,10 @@ impl SettingsData {
             force_transcoding: self.force_transcoding,
             hide_scrollbar: self.chrome.hide_scrollbar,
             device_name: (!self.device_name.is_empty()).then_some(self.device_name.as_str()),
-            device_name_default: default_device_name(),
+            device_name_default: default_device_name()?,
             hwdec_options: hwdec_options(),
         };
-        serde_json::to_string(&view).unwrap_or_default()
+        serde_json::to_string(&view).map_err(SettingsError::Encode)
     }
 }
 
@@ -333,72 +313,181 @@ fn state() -> &'static Mutex<State> {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
-// Single persistent background save worker. save_async() coalesces into
-// SavePending::data (only the newest snapshot survives); the worker wakes,
-// writes the latest snapshot, then waits again. Shutdown drains any queued
-// write and joins the thread so nothing is lost at exit.
-
-/// Coalescing slot for the background writer: only the newest snapshot
-/// survives, and `stop` both drains the slot and ends the worker.
-struct SavePending {
-    data: Option<SettingsData>,
+/// The settings as they were when a save was requested, and the file they go to.
+struct Snapshot {
+    data: SettingsData,
     path: PathBuf,
-    stop: bool,
 }
 
-struct SaveWorker {
-    pending: Mutex<SavePending>,
-    /// Signalled after every change to `pending` the worker must see. A
-    /// signal sent while the worker is writing is kept for its next wait.
-    wake: Notify,
-    /// `Some` exactly while the worker thread is running; taken by shutdown.
-    handle: Mutex<Option<JoinHandle<()>>>,
+enum SaveRequest {
+    Save(Box<Snapshot>),
+    Stop,
 }
 
-static SAVE_WORKER: OnceLock<SaveWorker> = OnceLock::new();
-
-fn save_worker() -> &'static SaveWorker {
-    SAVE_WORKER.get_or_init(|| SaveWorker {
-        pending: Mutex::new(SavePending {
-            data: None,
-            path: PathBuf::new(),
-            stop: false,
-        }),
-        wake: Notify::new(),
-        handle: Mutex::new(None),
-    })
+/// Writes the settings to disk on a thread of its own. Saves requested while a
+/// write runs are written as one, the newest.
+pub struct SettingsWriter {
+    requests: SaveRequests,
+    worker: JoinHandle<Result<(), SettingsError>>,
 }
 
-/// The body of the worker's own thread (the writes block), run as one async
-/// loop on that thread's private runtime; its only wait is on `wake`.
-async fn save_worker_loop(w: &'static SaveWorker) {
-    loop {
-        // A stop with a snapshot still queued writes it, then exits on the
-        // next pass with an empty slot.
-        let next = {
-            let mut p = w.pending.lock();
-            match p.data.take() {
-                Some(data) => Some((data, p.path.clone())),
-                None if p.stop => return,
-                None => None,
+/// Asks the [`SettingsWriter`] it came from for saves.
+#[derive(Clone)]
+pub struct SaveRequests(UnboundedSender<SaveRequest>);
+
+impl SettingsWriter {
+    /// `on_failure` runs on the writer's thread when a failed save ends it;
+    /// [`SettingsWriter::stop`] returns that failure.
+    ///
+    /// # Errors
+    /// Fails when the writer's runtime or thread cannot be created.
+    pub fn start(on_failure: impl FnOnce() + Send + 'static) -> Result<Self, SettingsError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(SettingsError::WorkerRuntime)?;
+        let (requests, requested) = unbounded_channel();
+        let worker = std::thread::Builder::new()
+            .name("settings-writer".into())
+            .spawn(move || {
+                let written = runtime.block_on(write_requested(requested));
+                if written.is_err() {
+                    on_failure();
+                }
+                written
+            })
+            .map_err(SettingsError::WorkerThread)?;
+        Ok(Self {
+            requests: SaveRequests(requests),
+            worker,
+        })
+    }
+
+    #[must_use]
+    pub fn requests(&self) -> SaveRequests {
+        self.requests.clone()
+    }
+
+    /// Writes the saves requested so far, then ends the writer. Later requests
+    /// fail.
+    ///
+    /// # Errors
+    /// Fails with the failed save that ended the writer, or when its thread
+    /// panicked.
+    pub fn stop(self) -> Result<(), SettingsError> {
+        let stopping = self.requests.0.send(SaveRequest::Stop);
+        self.worker
+            .join()
+            .map_err(|_panic| SettingsError::WorkerPanicked)??;
+        stopping.map_err(|_ended| SettingsError::WorkerStopped)
+    }
+}
+
+impl SaveRequests {
+    /// Saves the settings as they are now.
+    ///
+    /// # Errors
+    /// Fails once the writer has ended.
+    pub fn request(&self) -> Result<(), SettingsError> {
+        let snapshot = {
+            let state = state().lock();
+            Snapshot {
+                data: state.data.clone(),
+                path: state.path.clone(),
             }
         };
-        match next {
-            Some((data, path)) => {
-                save_data(&path, &data);
+        self.0
+            .send(SaveRequest::Save(Box::new(snapshot)))
+            .map_err(|_ended| SettingsError::WorkerStopped)
+    }
+}
+
+async fn write_requested(
+    mut requested: UnboundedReceiver<SaveRequest>,
+) -> Result<(), SettingsError> {
+    let mut newest = None;
+    loop {
+        // Waits only with nothing left to write.
+        let request = if newest.is_some() {
+            requested.try_recv().ok()
+        } else {
+            match requested.recv().await {
+                Some(request) => Some(request),
+                None => return Ok(()),
             }
-            None => w.wake.notified().await,
+        };
+        match request {
+            Some(SaveRequest::Save(snapshot)) => newest = Some(snapshot),
+            // What was requested before the close is still received.
+            Some(SaveRequest::Stop) => requested.close(),
+            None => {
+                if let Some(snapshot) = newest.take() {
+                    save_data(&snapshot.path, &snapshot.data)?;
+                }
+            }
         }
     }
 }
 
-fn save_data(path: &Path, data: &SettingsData) -> bool {
-    let Ok(mut text) = serde_json::to_string_pretty(&data.to_file()) else {
-        return false;
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UnusableGeometry {
+    #[error("windowWidth and windowHeight are not one positive size")]
+    PhysicalSize,
+    #[error("windowLogicalWidth and windowLogicalHeight are not one positive size")]
+    LogicalSize,
+    #[error("windowScreen names no screen that windowX and windowY are on")]
+    Screen,
+    #[error("only one of windowX and windowY is saved")]
+    Position,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("this machine's name: {0}")]
+pub struct DeviceNameError(#[from] std::env::VarError);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("settings read from {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("settings in {}: {source}", path.display())]
+    Malformed {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("settings in {}: {source}", path.display())]
+    Geometry {
+        path: PathBuf,
+        source: UnusableGeometry,
+    },
+    #[error(transparent)]
+    DeviceName(#[from] DeviceNameError),
+    #[error("settings encoding: {0}")]
+    Encode(#[source] serde_json::Error),
+    #[error("settings write to {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("settings writer runtime: {0}")]
+    WorkerRuntime(#[source] std::io::Error),
+    #[error("settings writer thread: {0}")]
+    WorkerThread(#[source] std::io::Error),
+    #[error("the settings writer has stopped")]
+    WorkerStopped,
+    #[error("the settings writer panicked")]
+    WorkerPanicked,
+}
+
+fn save_data(path: &Path, data: &SettingsData) -> Result<(), SettingsError> {
+    let mut text = serde_json::to_string_pretty(&data.to_file()).map_err(SettingsError::Encode)?;
     text.push('\n');
     let _guard = SAVE_LOCK.lock();
-    jfn_paths::write_atomic(path, text.as_bytes()).is_ok()
+    jfn_paths::write_atomic(path, text.as_bytes()).map_err(|source| SettingsError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 // =====================================================================
@@ -414,80 +503,41 @@ pub fn settings_init(path: &Path) {
     }
 }
 
-/// Load settings from the configured path. Missing keys keep their defaults.
-/// Returns false if the file is missing or contains invalid JSON.
-#[must_use]
-pub fn settings_load() -> bool {
+/// Load settings from the configured path. Missing keys keep their defaults, and
+/// so does every key when the file does not exist yet.
+///
+/// # Errors
+/// Fails when the file cannot be read, contains invalid JSON, or holds a key
+/// whose value is not one the setting takes.
+pub fn settings_load() -> Result<(), SettingsError> {
     let mut st = state().lock();
     let path = st.path.clone();
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return false;
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(SettingsError::Read { path, source }),
     };
-    let Ok(file) = serde_json::from_str::<SettingsFile>(&contents) else {
-        return false;
-    };
-    st.data.overlay(file);
-    true
+    let file = serde_json::from_str::<SettingsFile>(&contents).map_err(|source| {
+        SettingsError::Malformed {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    st.data
+        .overlay(file)
+        .map_err(|source| SettingsError::Geometry { path, source })
 }
 
 /// Serialize current state and atomically write to the configured path.
-#[must_use]
-pub fn settings_save() -> bool {
+///
+/// # Errors
+/// Fails when the settings cannot be encoded or written.
+pub fn settings_save() -> Result<(), SettingsError> {
     let (path, snap) = {
         let st = state().lock();
         (st.path.clone(), st.data.clone())
     };
     save_data(&path, &snap)
-}
-
-/// Snapshot current state and hand it to the background save worker.
-///
-/// Repeated
-/// calls coalesce: only the most recent snapshot is written. The worker is
-/// started lazily on the first call. After [`settings_shutdown_save_worker`]
-/// this becomes a no-op.
-pub fn settings_save_async() {
-    let (path, snap) = {
-        let st = state().lock();
-        (st.path.clone(), st.data.clone())
-    };
-    let w = save_worker();
-    // Hold `handle` across the spawn so a second caller racing in between the
-    // enqueue and the JoinHandle store can't observe a started worker before
-    // the thread actually exists.
-    let mut handle = w.handle.lock();
-    {
-        let mut p = w.pending.lock();
-        if p.stop {
-            return;
-        }
-        p.data = Some(snap);
-        p.path = path;
-    }
-    w.wake.notify_one();
-    if handle.is_none() {
-        match tokio::runtime::Builder::new_current_thread().build() {
-            Ok(rt) => *handle = Some(thread::spawn(move || rt.block_on(save_worker_loop(w)))),
-            Err(e) => eprintln!("[config] save worker runtime failed: {e}"),
-        }
-    }
-}
-
-/// Stop the background save worker after draining any pending write. Safe to
-/// call if the worker was never started; safe to call multiple times.
-///
-/// # Errors
-/// Fails with the panic of the save worker thread.
-pub fn settings_shutdown_save_worker() -> thread::Result<()> {
-    let Some(w) = SAVE_WORKER.get() else {
-        return Ok(());
-    };
-    if std::mem::replace(&mut w.pending.lock().stop, true) {
-        return Ok(());
-    }
-    w.wake.notify_one();
-    let handle = w.handle.lock().take();
-    handle.map_or(Ok(()), JoinHandle::join)
 }
 
 macro_rules! string_accessors {
@@ -544,19 +594,22 @@ fn truncate_device_name(s: &mut String) {
     s.truncate(end);
 }
 
+/// # Errors
+/// Fails when the hostname is not Unicode.
 #[cfg(unix)]
-#[must_use]
-pub fn default_device_name() -> String {
-    let mut s = gethostname::gethostname().to_string_lossy().into_owned();
+pub fn default_device_name() -> Result<String, DeviceNameError> {
+    let mut s = gethostname::gethostname()
+        .into_string()
+        .map_err(std::env::VarError::NotUnicode)?;
     truncate_device_name(&mut s);
-    s
+    Ok(s)
 }
 
 #[cfg(windows)]
-pub fn default_device_name() -> String {
-    let mut s = std::env::var("COMPUTERNAME").unwrap_or_default();
+pub fn default_device_name() -> Result<String, DeviceNameError> {
+    let mut s = std::env::var("COMPUTERNAME")?;
     truncate_device_name(&mut s);
-    s
+    Ok(s)
 }
 
 /// Setter for `device_name`.
@@ -591,31 +644,10 @@ pub fn configured_window_decorations() -> Option<WindowDecorations> {
     state().lock().data.chrome.decorations
 }
 
-/// Browser-process only: falls back to the installed `Platform`, which panics
-/// if absent.
-#[must_use]
-pub fn window_decorations_mode() -> WindowDecorations {
-    let configured = state().lock().data.chrome.decorations;
-    jfn_platform_abi::resolve_window_decorations(configured)
+pub fn set_window_decorations(v: Option<WindowDecorations>) {
+    state().lock().data.chrome.decorations = v;
 }
 
-#[must_use]
-pub fn window_decorations() -> String {
-    window_decorations_mode().as_str().to_string()
-}
-pub fn set_window_decorations(v: Option<&str>) {
-    state().lock().data.chrome.decorations = v.and_then(WindowDecorations::parse);
-}
-
-/// True when the app draws its own (client-side) titlebar.
-#[must_use]
-pub fn client_side_decorations() -> bool {
-    window_decorations_mode() == WindowDecorations::Csd
-}
-#[must_use]
-pub fn titlebar_theme_color() -> bool {
-    window_decorations_mode() == WindowDecorations::ServerThemed
-}
 #[must_use]
 pub fn hide_scrollbar() -> bool {
     state().lock().data.chrome.hide_scrollbar
@@ -634,8 +666,10 @@ pub fn set_window_geometry(g: JfnWindowGeometry) {
     state().lock().data.window = g;
 }
 
-#[must_use]
-pub fn cli_json() -> String {
+/// # Errors
+/// Fails when this machine's name cannot be read or the settings cannot be
+/// encoded.
+pub fn cli_json() -> Result<String, SettingsError> {
     let snap = state().lock().data.clone();
     snap.cli_json()
 }

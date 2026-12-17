@@ -32,9 +32,12 @@ use smithay_client_toolkit::error::GlobalError;
 use wayland_client::globals::BindError;
 
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
-use smithay_client_toolkit::shm::slot::{Buffer as SlotBuffer, SlotPool};
+use smithay_client_toolkit::shm::CreatePoolError;
+use smithay_client_toolkit::shm::slot::{
+    ActivateSlotError, Buffer as SlotBuffer, CreateBufferError, SlotPool,
+};
 use wayland_backend::client::Backend;
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{InvalidId, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -46,7 +49,7 @@ use wayland_client::protocol::{
     wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
@@ -155,33 +158,14 @@ pub enum FrameBuffer<'a> {
 }
 
 impl FrameBuffer<'_> {
-    pub(crate) fn attach_to(&self, surface: &WlSurface) {
+    pub(crate) fn attach_to(&self, surface: &WlSurface) -> Result<(), ActivateSlotError> {
         match self {
-            Self::Shm(buf) => {
-                if let Err(e) = buf.attach_to(surface) {
-                    tracing::error!(target: "Main", "attach shm buffer: {e}");
-                }
+            Self::Shm(buf) => buf.attach_to(surface),
+            Self::Dmabuf(buf) => {
+                buf.attach_to(surface);
+                Ok(())
             }
-            Self::Dmabuf(buf) => buf.attach_to(surface),
         }
-    }
-}
-
-pub enum AttachedBuffer {
-    Shm(SlotBuffer),
-    Dmabuf(DmabufBuffer),
-}
-
-impl AttachedBuffer {
-    pub(crate) const fn borrow(&self) -> FrameBuffer<'_> {
-        match self {
-            Self::Shm(buf) => FrameBuffer::Shm(buf),
-            Self::Dmabuf(buf) => FrameBuffer::Dmabuf(buf),
-        }
-    }
-
-    pub(crate) fn attach_to(&self, surface: &WlSurface) {
-        self.borrow().attach_to(surface);
     }
 }
 
@@ -211,44 +195,56 @@ impl ProvidesBoundGlobal<WlShm, 1> for ShmGlobal {
 
 const POOL_INITIAL_BYTES: usize = 4 * 1024 * 1024;
 
-pub fn new_slot_pool(shm: &ShmGlobal, what: &str) -> Option<SlotPool> {
-    match SlotPool::new(POOL_INITIAL_BYTES, shm) {
-        Ok(pool) => Some(pool),
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: shm pool: {e}");
-            None
-        }
-    }
+pub fn new_slot_pool(shm: &ShmGlobal) -> Result<SlotPool, CreatePoolError> {
+    SlotPool::new(POOL_INITIAL_BYTES, shm)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DrawError {
+    #[error("no ARGB8888 buffer can be {w}x{h}")]
+    Extent { w: i32, h: i32 },
+    #[error("shm buffer: {0}")]
+    Buffer(#[from] CreateBufferError),
+    #[error("{have} bytes of pixels for a buffer of {need}")]
+    ShortPixels { have: usize, need: usize },
 }
 
 pub fn draw_argb8888(
     pool: &mut SlotPool,
     w: i32,
     h: i32,
-    fill: impl FnOnce(&mut [u8]) -> bool,
-) -> Option<SlotBuffer> {
-    let stride = w.checked_mul(4)?;
+    fill: impl FnOnce(&mut [u8]) -> Result<(), DrawError>,
+) -> Result<SlotBuffer, DrawError> {
+    let extent = || DrawError::Extent { w, h };
+    let stride = w.checked_mul(4).ok_or_else(extent)?;
     if stride <= 0 || h <= 0 {
-        return None;
+        return Err(extent());
     }
     // The pool rounds slots up to a 64-byte boundary, so the canvas it hands
     // back can be longer than the buffer's pixel data. Trim it to what the
     // compositor will actually read.
-    let len = (h as usize).checked_mul(stride as usize)?;
-    let (buffer, canvas) = pool.create_buffer(w, h, stride, Format::Argb8888).ok()?;
-    if !fill(canvas.get_mut(..len)?) {
-        return None;
-    }
-    Some(buffer)
+    let len = (h as usize)
+        .checked_mul(stride as usize)
+        .ok_or_else(extent)?;
+    let (buffer, canvas) = pool.create_buffer(w, h, stride, Format::Argb8888)?;
+    fill(canvas.get_mut(..len).ok_or_else(extent)?)?;
+    Ok(buffer)
 }
 
-pub fn draw_from_pixels(pool: &mut SlotPool, pixels: &[u8], w: i32, h: i32) -> Option<SlotBuffer> {
+pub fn draw_from_pixels(
+    pool: &mut SlotPool,
+    pixels: &[u8],
+    w: i32,
+    h: i32,
+) -> Result<SlotBuffer, DrawError> {
     draw_argb8888(pool, w, h, |dst| {
-        if pixels.len() < dst.len() {
-            return false;
-        }
-        dst.copy_from_slice(&pixels[..dst.len()]);
-        true
+        let need = dst.len();
+        let drawn = pixels.get(..need).ok_or(DrawError::ShortPixels {
+            have: pixels.len(),
+            need,
+        })?;
+        dst.copy_from_slice(drawn);
+        Ok(())
     })
 }
 
@@ -322,6 +318,7 @@ unsafe impl Send for WlState {}
 pub struct DispatchState {
     buffers: &'static DmabufRegistry,
     callbacks: &'static Callbacks,
+    unarmed: Option<ObjectId>,
 }
 
 impl DispatchState {
@@ -329,7 +326,11 @@ impl DispatchState {
         buffers: &'static DmabufRegistry,
         callbacks: &'static Callbacks,
     ) -> Self {
-        Self { buffers, callbacks }
+        Self {
+            buffers,
+            callbacks,
+            unarmed: None,
+        }
     }
 }
 
@@ -351,24 +352,23 @@ impl Callbacks {
         }
     }
 
-    /// Arms `callback` and hands back the token its `done` event resolves.
-    pub(crate) fn arm(&'static self, callback: &WlCallback) -> Acked {
+    pub(crate) fn arm(&'static self, request: impl FnOnce() -> WlCallback) -> Acked {
         let (resolve, resolved) = oneshot::channel();
+        let mut armed = self.armed.lock();
         if self.closed.load(Ordering::Acquire) {
-            let _ = resolve.send(());
             return Acked { resolved };
         }
-        self.armed.lock().push((callback.id(), resolve));
+        armed.push((request().id(), resolve));
+        drop(armed);
         Acked { resolved }
     }
 
     /// Releases every waiter, so no acknowledgement outlives the connection.
     pub(crate) fn close(&self) {
+        let mut armed = self.armed.lock();
         self.closed.store(true, Ordering::Release);
-        let armed = std::mem::take(&mut *self.armed.lock());
-        for (_, resolve) in armed {
-            let _ = resolve.send(());
-        }
+        armed.clear();
+        drop(armed);
     }
 }
 
@@ -400,10 +400,9 @@ impl Dispatch<WlCallback, ()> for DispatchState {
             let mut armed = state.callbacks.armed.lock();
             let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
                 drop(armed);
-                tracing::error!(
-                    target: "Main",
-                    "wayland: callback {id} fired with no waiter armed"
-                );
+                if !state.callbacks.closed.load(Ordering::Acquire) {
+                    state.unarmed = Some(id);
+                }
                 return;
             };
             let (_, resolve) = armed.swap_remove(pos);
@@ -523,18 +522,11 @@ impl DmabufRegistry {
             }
             Some(pos) => mgd[pos].doomed = Some(buf),
             None => {
-                debug_assert!(
-                    false,
-                    "retire: untracked buffer — a release may have been missed"
-                );
                 tracing::error!("retire: untracked buffer — a release may have been missed");
-                mgd.push(ManagedBuffer {
-                    id,
-                    released: false,
-                    doomed: Some(buf),
-                });
+                std::process::exit(1);
             }
         }
+        drop(mgd);
     }
 
     pub(crate) fn note_release(&self, buffer: &WlBuffer) {
@@ -573,14 +565,23 @@ impl Dispatch<WlBuffer, ()> for DispatchState {
 
 /// Dispatch the CEF connection's pending events (notably `wl_buffer.release`).
 /// Called from the root-window read loop, the only reader of the shared display.
-pub fn pump_events(rt: &'static crate::runtime::WlRuntime) {
-    if let Some(state) = rt.try_core() {
-        let mut st = state.lock();
-        let _ = st
-            .queue
-            .dispatch_pending(&mut DispatchState::new(rt.buffers(), rt.callbacks()));
-        drop(st);
-    }
+pub fn pump_events(rt: &'static crate::runtime::WlRuntime) -> Result<(), OverlayEventError> {
+    let Some(state) = rt.try_core() else {
+        return Ok(());
+    };
+    let mut dispatched = DispatchState::new(rt.buffers(), rt.callbacks());
+    state.lock().queue.dispatch_pending(&mut dispatched)?;
+    dispatched
+        .unarmed
+        .map_or(Ok(()), |id| Err(OverlayEventError::Unarmed(id)))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OverlayEventError {
+    #[error("overlay event dispatch: {0}")]
+    Dispatch(#[from] DispatchError),
+    #[error("the callback {0} fired with no waiter armed")]
+    Unarmed(ObjectId),
 }
 
 // =====================================================================
@@ -600,10 +601,23 @@ pub enum InitError {
         #[source]
         source: BindError,
     },
+    #[error("overlay root surface: {0}")]
+    Root(#[from] InvalidId),
 }
 
 pub fn bind_error(interface: &'static str) -> impl FnOnce(BindError) -> InitError {
     move |source| InitError::Bind { interface, source }
+}
+
+pub fn advertised<I>(
+    bound: Result<I, BindError>,
+    interface: &'static str,
+) -> Result<Option<I>, InitError> {
+    match bound {
+        Ok(global) => Ok(Some(global)),
+        Err(BindError::NotPresent) => Ok(None),
+        Err(source) => Err(InitError::Bind { interface, source }),
+    }
 }
 
 /// SAFETY: `display_ptr` must be a live `*mut wl_display` owned by mpv.
@@ -627,7 +641,8 @@ pub unsafe fn init(
         .bind(&qh, 1..=1, ())
         .map_err(bind_error("wl_subcompositor"))?;
     let shm = ShmGlobal::new(globals.bind(&qh, 1..=1, ()).map_err(bind_error("wl_shm"))?);
-    let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 1..=4, ()).ok();
+    let dmabuf: Option<ZwpLinuxDmabufV1> =
+        advertised(globals.bind(&qh, 1..=4, ()), "zwp_linux_dmabuf_v1")?;
     let viewporter: WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .map_err(bind_error("wp_viewporter"))?;
@@ -649,7 +664,7 @@ pub unsafe fn init(
         scene: crate::scene::Scene::default(),
     };
 
-    ensure_root_locked(rt, &mut state);
+    ensure_root_locked(rt, &mut state)?;
 
     Ok(state)
 }
@@ -657,28 +672,13 @@ pub unsafe fn init(
 fn surface_from_handle(
     conn: &Connection,
     handle: crate::root_window::RootSurfaceHandle,
-    what: &str,
-) -> Option<RootParent> {
+) -> Result<RootParent, InvalidId> {
     let raw = handle.as_ptr();
     // SAFETY: the handle carries a live `wl_proxy*` for the root `wl_surface` on
     // the same `wl_display` backing `conn` (minted by root_window from the real
     // root surface, which outlives the process).
-    let id = match unsafe {
-        wayland_client::backend::ObjectId::from_ptr(WlSurface::interface(), raw.cast())
-    } {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: ObjectId::from_ptr: {e}");
-            return None;
-        }
-    };
-    match WlSurface::from_id(conn, id) {
-        Ok(s) => Some(RootParent(s)),
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: WlSurface::from_id: {e}");
-            None
-        }
-    }
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), raw.cast()) }?;
+    WlSurface::from_id(conn, id).map(RootParent)
 }
 
 pub fn parent_layer_locked(st: &WlState, ptr: *mut PlatformSurface) {
@@ -706,23 +706,24 @@ pub fn parent_layer_locked(st: &WlState, ptr: *mut PlatformSurface) {
     s.subsurface = Some(sub);
 }
 
-pub fn ensure_root_locked(rt: &'static crate::runtime::WlRuntime, st: &mut WlState) {
+pub fn ensure_root_locked(
+    rt: &'static crate::runtime::WlRuntime,
+    st: &mut WlState,
+) -> Result<(), InvalidId> {
     if st.root_surface.is_some() {
-        return;
+        return Ok(());
     }
     let Some(handle) = rt.root().root_surface_handle() else {
-        return;
+        return Ok(());
     };
-    let Some(root) = surface_from_handle(&st.conn, handle, "overlay root") else {
-        return;
-    };
-    st.root_surface = Some(root);
+    st.root_surface = Some(surface_from_handle(&st.conn, handle)?);
 
     let pending: Vec<*mut PlatformSurface> = st.stack.clone();
     for ptr in pending {
         parent_layer_locked(st, ptr);
     }
     tracing::info!(target: "Main", "CEF layers parented under app root");
+    Ok(())
 }
 
 // =====================================================================
@@ -730,14 +731,8 @@ pub fn ensure_root_locked(rt: &'static crate::runtime::WlRuntime, st: &mut WlSta
 // =====================================================================
 
 impl WlState {
-    pub(crate) fn flush(&self) {
-        let _ = self.conn.flush();
-    }
-
-    pub(crate) fn empty_region(&self) -> Option<Region> {
+    pub(crate) fn empty_region(&self) -> Result<Region, GlobalError> {
         Region::new(&CompositorGlobal(self.compositor.clone()))
-            .inspect_err(|e| tracing::error!(target: "Main", "empty input region: {e}"))
-            .ok()
     }
 }
 

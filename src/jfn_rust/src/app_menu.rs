@@ -1,13 +1,18 @@
 //! Application menu policy, composed into the shell and CEF adapters at startup.
 
+use std::sync::Arc;
+
+use crate::shell::ShellHandle;
 use jfn_platform_abi::{
-    MenuDelivery, MenuItem, MenuKind, MenuOpenError, MenuRequest, MenuSelection, WindowPoint,
+    LivePlatform, MenuDelivery, MenuItem, MenuItemId, MenuKind, MenuOpenError, MenuOutcome,
+    MenuRequest, MenuSelection, PlatformError, WindowPoint,
 };
+use jfn_playback::Shutdown;
 
 // CEF's custom command range. Shell edit menus use their own request-local IDs.
-const TOGGLE_FULLSCREEN: i32 = 26_500;
-const CLIENT_SETTINGS: i32 = TOGGLE_FULLSCREEN + 1;
-const EXIT: i32 = TOGGLE_FULLSCREEN + 2;
+const TOGGLE_FULLSCREEN: MenuItemId = MenuItemId::new(26_500);
+const CLIENT_SETTINGS: MenuItemId = MenuItemId::new(TOGGLE_FULLSCREEN.get() + 1);
+const EXIT: MenuItemId = MenuItemId::new(TOGGLE_FULLSCREEN.get() + 2);
 
 fn items(restricted: bool) -> Vec<MenuItem> {
     [
@@ -17,62 +22,98 @@ fn items(restricted: bool) -> Vec<MenuItem> {
     ]
     .into_iter()
     .filter(|(id, _)| !restricted || *id != CLIENT_SETTINGS)
-    .map(|(id, label)| MenuItem {
+    .map(|(id, label)| MenuItem::Command {
         id,
         label: label.to_owned(),
         enabled: true,
-        separator: false,
     })
     .collect()
 }
 
-fn dispatch(id: i32) -> bool {
-    match id {
-        TOGGLE_FULLSCREEN => {
-            if let Some(platform) = jfn_platform_abi::try_lease() {
-                platform.toggle_fullscreen();
+#[derive(Clone)]
+pub struct AppMenu {
+    platform: LivePlatform,
+    shell: ShellHandle,
+    shutdown: Shutdown,
+}
+
+impl AppMenu {
+    #[must_use]
+    pub const fn new(platform: LivePlatform, shell: ShellHandle, shutdown: Shutdown) -> Self {
+        Self {
+            platform,
+            shell,
+            shutdown,
+        }
+    }
+
+    fn dispatch(&self, id: MenuItemId) {
+        match id {
+            TOGGLE_FULLSCREEN => {
+                if let Some(lease) = self.platform.lease()
+                    && let Err(error) = lease.platform().toggle_fullscreen()
+                {
+                    lease.failed(error);
+                }
+            }
+            CLIENT_SETTINGS => self.shell.open_client_settings(),
+            EXIT => self.shutdown.request(),
+            _ => {
+                if let Some(lease) = self.platform.lease() {
+                    lease.failed(PlatformError::new(
+                        "application menu",
+                        format!("no command {}", id.get()),
+                    ));
+                }
             }
         }
-        CLIENT_SETTINGS => crate::shell::shell_open_client_settings(),
-        EXIT => jfn_playback::shutdown::jfn_shutdown_initiate(),
-        _ => return false,
     }
-    true
-}
 
-fn open_host(
-    anchor: WindowPoint,
-    basis: jfn_platform_abi::WindowBasis,
-    restricted: bool,
-) -> Result<(), MenuOpenError> {
-    let Some(platform) = jfn_platform_abi::try_lease() else {
-        return Ok(());
-    };
-    let MenuDelivery::Host(host) = platform.menu_delivery(MenuKind::ContextMenu) else {
-        return Ok(());
-    };
-    host.open(MenuRequest {
-        items: items(restricted),
-        anchor,
-        basis,
-        width: 0,
-        initial: jfn_platform_abi::MENU_DISMISSED,
-        on_selected: MenuSelection::new(|id| {
-            dispatch(id);
-        }),
-    })
-    .map(drop)
-}
-
-pub fn shell_actions() -> crate::shell::ApplicationActions {
-    crate::shell::ApplicationActions {
-        open_menu: open_host,
+    fn open_host(
+        &self,
+        anchor: WindowPoint,
+        basis: jfn_platform_abi::WindowBasis,
+        restricted: bool,
+    ) -> Result<(), MenuOpenError> {
+        let Some(lease) = self.platform.lease() else {
+            return Ok(());
+        };
+        let MenuDelivery::Host(host) = lease.platform().menu_delivery(MenuKind::ContextMenu) else {
+            return Ok(());
+        };
+        let menu = self.clone();
+        host.open(MenuRequest {
+            items: items(restricted),
+            anchor,
+            basis,
+            width: 0,
+            initial: None,
+            on_selected: MenuSelection::new(move |outcome| {
+                if let MenuOutcome::Chosen(id) = outcome {
+                    menu.dispatch(id);
+                }
+            }),
+        })
+        .map(drop)
     }
-}
-pub fn cef_menu() -> jfn_cef::ApplicationMenu {
-    jfn_cef::ApplicationMenu {
-        items: items(false),
-        on_selected: std::sync::Arc::new(dispatch),
+
+    #[must_use]
+    pub fn shell_actions(&self) -> crate::shell::ApplicationActions {
+        let menu = self.clone();
+        crate::shell::ApplicationActions {
+            open_menu: Arc::new(move |anchor, basis, restricted| {
+                menu.open_host(anchor, basis, restricted)
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn cef_menu(&self) -> jfn_cef::ApplicationMenu {
+        let menu = self.clone();
+        jfn_cef::ApplicationMenu {
+            items: items(false),
+            on_selected: Arc::new(move |id| menu.dispatch(id)),
+        }
     }
 }
 

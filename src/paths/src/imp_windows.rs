@@ -1,20 +1,14 @@
-use super::APP_DIR_NAME;
+use super::{APP_DIR_NAME, NoDirectory};
 use std::path::PathBuf;
 
-pub(super) const DEFAULT_LOG_TO_FILE: bool = true;
-
-fn local_appdata() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("C:"))
+pub(super) fn config_base() -> Result<PathBuf, NoDirectory> {
+    dirs::config_dir().ok_or(NoDirectory)
 }
 
-pub(super) fn config_base() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from("C:"))
+pub(super) fn cache_base() -> Result<PathBuf, NoDirectory> {
+    dirs::data_local_dir().ok_or(NoDirectory)
 }
 
-pub(super) fn cache_base() -> PathBuf {
-    local_appdata()
-}
-
-pub(super) fn log_dir_path() -> PathBuf {
-    local_appdata().join(APP_DIR_NAME).join("Logs")
+pub(super) fn log_dir_path() -> Result<PathBuf, NoDirectory> {
+    Ok(cache_base()?.join(APP_DIR_NAME).join("Logs"))
 }

@@ -163,9 +163,7 @@ pub struct Surface {
     #[cfg(target_os = "macos")]
     metal_layer: MetalLayer,
     mode: Option<PaintMode>,
-    // Bind group over the last imported shared texture. Rebuilt whenever the
-    // import is not a cache hit, so it can never sample a stale texture.
-    shared_bind: Option<wgpu::BindGroup>,
+    shared_binding: SharedBinding,
     // Set by every configure, drained by `take_configured`. A Cell because
     // configures also happen on `&self` paths inside `draw_and_present`.
     configured: Cell<bool>,
@@ -185,6 +183,25 @@ struct MetalLayer(Option<std::ptr::NonNull<std::ffi::c_void>>);
 // never dereferenced.
 #[cfg(target_os = "macos")]
 unsafe impl Send for MetalLayer {}
+
+/// What the surface samples shared frames through.
+enum SharedBinding {
+    /// No shared frame has been drawn.
+    Unbound,
+    /// Over the texture of the last shared frame.
+    LastFrame(wgpu::BindGroup),
+}
+
+/// The part of the swapchain a frame is drawn into.
+#[derive(Clone, Copy)]
+enum Viewport {
+    Swapchain,
+    /// 1:1 in the top-left corner; the rest stays transparent.
+    TopLeft {
+        width: f32,
+        height: f32,
+    },
+}
 
 struct UploadTexture {
     tex: wgpu::Texture,
@@ -274,7 +291,7 @@ impl Surface {
             #[cfg(target_os = "macos")]
             metal_layer,
             mode: None,
-            shared_bind: None,
+            shared_binding: SharedBinding::Unbound,
             configured: Cell::new(false),
         };
         // Other surfaces may be submitting on the shared device while this
@@ -440,7 +457,7 @@ impl Surface {
         upload.write(&self.ctx.queue, frame, cw, ch);
         let bind_group = upload.bind_group.clone();
         self.upload = Some(upload);
-        self.draw_and_present(&bind_group, None, None, on_present)
+        self.draw_and_present(&bind_group, None, Viewport::Swapchain, on_present)
     }
 
     /// Present a shared texture, latching the shared kind on this surface's
@@ -464,35 +481,29 @@ impl Surface {
         // a size mismatch during resize is a transparent strip / crop, not a
         // stretch. FollowFrame draws fullscreen (swapchain == frame).
         let viewport = match self.policy {
-            SizePolicy::FollowFrame => None,
+            SizePolicy::FollowFrame => Viewport::Swapchain,
             SizePolicy::FollowTarget => {
                 let texels = |v: u32| {
                     u16::try_from(v)
                         .map(f32::from)
                         .map_err(|_| SurfaceLost::from(Kind::BadDimensions(frame.coded())))
                 };
-                Some((0.0, 0.0, texels(fw.min(cw))?, texels(fh.min(ch))?))
+                Viewport::TopLeft {
+                    width: texels(fw.min(cw))?,
+                    height: texels(fh.min(ch))?,
+                }
             }
         };
 
-        // A failed import is not a lost surface: a shared frame has no CPU
-        // pixels, so there is nowhere to degrade to. The last good frame stays
-        // on screen and the producer owes the successor.
-        let imported = match self.importer.import(&self.ctx.device, frame) {
-            Ok(imported) => imported,
-            Err(e) => {
-                tracing::warn!("gpu_paint: {e}");
-                return Err(PresentFailed::Import);
-            }
-        };
+        let imported = self.importer.import(&self.ctx.device, frame)?;
         // A reused import is the importer's cached texture, so the bind group
         // over it is reusable too; anything else must be rebound.
-        let bind_group = match self.shared_bind.take() {
-            Some(bind_group) if imported.reused => bind_group,
+        let bind_group = match std::mem::replace(&mut self.shared_binding, SharedBinding::Unbound) {
+            SharedBinding::LastFrame(bind_group) if imported.reused => bind_group,
             _ => bind_texture(&self.ctx, "jfn_gpu_paint shared bg", &imported.texture),
         };
         let result = self.draw_and_present(&bind_group, imported.acquire, viewport, on_present);
-        self.shared_bind = Some(bind_group);
+        self.shared_binding = SharedBinding::LastFrame(bind_group);
         result
     }
 
@@ -556,7 +567,7 @@ impl Surface {
                 // a later edit reintroducing an off-main configure, not a live
                 // path.
                 Suboptimal(_) | Lost | Outdated if self.configure_site == ConfigureSite::Owner => {
-                    return Err(PresentFailed::Deferred(Deferred::new()));
+                    return Err(PresentFailed::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
                 // The frame is usable, but the swapchain no longer matches the
                 // surface; the caller rebuilds it after presenting.
@@ -575,9 +586,9 @@ impl Surface {
                 }
                 // Transient (occluded, timed out, or still stale after reconfigure):
                 // the surface is fine and the frame is still owed, so the caller
-                // presents it again rather than degrading the backend to SHM.
+                // presents it again.
                 Lost | Outdated | Timeout | Occluded => {
-                    return Err(PresentFailed::Deferred(Deferred::new()));
+                    return Err(PresentFailed::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
                 Validation => return Err(SurfaceLost::from(Kind::Acquire("validation")).into()),
             }
@@ -588,7 +599,7 @@ impl Surface {
         &self,
         bind_group: &wgpu::BindGroup,
         external_image: Option<u64>,
-        viewport: Option<(f32, f32, f32, f32)>,
+        viewport: Viewport,
         on_present: impl FnOnce(),
     ) -> Result<Presented, PresentFailed> {
         let AcquiredFrame { frame, suboptimal } = self.acquire_frame()?;
@@ -606,7 +617,7 @@ impl Surface {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("jfn_gpu_paint shared acquire enc"),
                     });
-            crate::shared::acquire_barrier(&self.ctx.device, &mut acquire_encoder, image);
+            crate::shared::acquire_barrier(&self.ctx.device, &mut acquire_encoder, image)?;
             self.ctx
                 .queue
                 .submit(std::iter::once(acquire_encoder.finish()));
@@ -637,13 +648,11 @@ impl Surface {
             });
             pass.set_pipeline(self.ctx.pipeline(self.alpha));
             pass.set_bind_group(0, bind_group, &[]);
-            // A viewport smaller than the attachment draws the frame 1:1 in the
-            // top-left; the cleared remainder stays transparent.
-            if let Some((x, y, w, h)) = viewport
-                && w > 0.0
-                && h > 0.0
-            {
-                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            match viewport {
+                Viewport::Swapchain => {}
+                Viewport::TopLeft { width, height } => {
+                    pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+                }
             }
             pass.draw(0..3, 0..1);
         }
@@ -675,12 +684,8 @@ pub enum PresentFailed {
     /// is still owed, and the caller presents it again at the named instant.
     #[error("swapchain deferred the frame")]
     Deferred(Deferred),
-    /// The shared frame could not be imported. The surface is fine, the last
-    /// frame stays on screen, and the producer owes the successor.
-    #[error("shared frame import failed")]
-    Import,
-    /// A frame of the other kind reached a surface already latched to one. The
-    /// producer owes the successor.
+    #[error(transparent)]
+    Import(#[from] crate::shared::ImportFailed),
     #[error("frame kind changed on a live surface")]
     Kind,
 }

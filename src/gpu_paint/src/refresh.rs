@@ -1,11 +1,10 @@
-//! The process's one refresh interval, reported by the platform.
+//! The display's refresh, reported by the platform and by mpv.
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod subscribers;
 use parking_lot::Mutex;
-use std::sync::LazyLock;
 use subscribers::Subscribers;
 pub use subscribers::Subscription;
 
@@ -75,71 +74,54 @@ pub enum RefreshSource {
     OutputMode,
 }
 
-impl RefreshSource {
-    const fn rank(self) -> u8 {
-        match self {
-            Self::MpvDisplayFps => 1,
-            Self::OutputMode => 2,
+#[derive(Clone, Copy)]
+struct Reported {
+    source: RefreshSource,
+    rate: RefreshRate,
+}
+
+/// The refresh of the display the app is on. Clones share one display.
+#[derive(Clone)]
+pub struct DisplayRefresh {
+    reported: Arc<Mutex<Option<Reported>>>,
+    subscribers: Subscribers,
+}
+
+impl Default for DisplayRefresh {
+    fn default() -> Self {
+        Self {
+            reported: Arc::default(),
+            subscribers: Subscribers::new(),
         }
     }
 }
 
-/// Millihertz of the published rate; zero while none has been reported.
-static RATE_MILLIHERTZ: AtomicU64 = AtomicU64::new(0);
-/// Nanoseconds of the published interval; zero while none has been reported.
-static INTERVAL_NANOS: AtomicU64 = AtomicU64::new(0);
-/// The rank of the source that published it; zero while none has.
-static SOURCE_RANK: AtomicU8 = AtomicU8::new(0);
-/// Serialises the compare-and-publish, so two reports racing cannot interleave
-/// a rank with another source's interval.
-static PUBLISH: Mutex<()> = Mutex::new(());
-
-/// Subscribers woken after every report that changed the published interval.
-static SUBSCRIBERS: LazyLock<Subscribers> = LazyLock::new(Subscribers::new);
-
-/// Registers `on_change`, called after every report that changed the published
-/// interval, so work that has no cadence until a refresh is known is woken when
-/// one arrives.
-pub fn subscribe(on_change: fn()) -> Subscription {
-    SUBSCRIBERS.subscribe(on_change)
-}
-
-/// Publishes the period `rate` names as the display's refresh, keeping the
-/// highest-ranked source reported so far.
-pub fn report_refresh(source: RefreshSource, rate: RefreshRate) {
-    let Ok(nanos) = u64::try_from(rate.period().as_nanos()) else {
-        return;
-    };
-    if nanos == 0 {
-        return;
-    }
-    let changed = {
-        let _publishing = PUBLISH.lock();
-        if SOURCE_RANK.load(Ordering::Relaxed) > source.rank() {
-            return;
+impl DisplayRefresh {
+    /// Takes `rate` as the display's refresh, unless a higher-ranked source
+    /// reported one before.
+    pub fn report(&self, source: RefreshSource, rate: RefreshRate) {
+        let previous = {
+            let mut reported = self.reported.lock();
+            if reported.is_some_and(|held| held.source > source) {
+                return;
+            }
+            reported.replace(Reported { source, rate })
+        };
+        if previous.map(|held| held.rate.period()) != Some(rate.period()) {
+            self.subscribers.notify();
         }
-        let changed = INTERVAL_NANOS.swap(nanos, Ordering::Relaxed) != nanos;
-        RATE_MILLIHERTZ.store(rate.millihertz(), Ordering::Relaxed);
-        SOURCE_RANK.store(source.rank(), Ordering::Relaxed);
-        changed
-    };
-    if changed {
-        SUBSCRIBERS.notify();
     }
-}
 
-/// The highest-ranked refresh rate published so far, or `None` while no
-/// accepted source has reported one.
-pub fn current_refresh_rate() -> Option<RefreshRate> {
-    NonZeroU64::new(RATE_MILLIHERTZ.load(Ordering::Relaxed)).map(RefreshRate)
-}
+    /// The time between two refreshes; `None` while no source has reported a
+    /// rate.
+    #[must_use]
+    pub fn interval(&self) -> Option<Duration> {
+        self.reported.lock().map(|held| held.rate.period())
+    }
 
-/// The display's reported refresh interval, or `None` while no platform has
-/// reported one.
-pub fn refresh_interval() -> Option<Duration> {
-    match INTERVAL_NANOS.load(Ordering::Relaxed) {
-        0 => None,
-        nanos => Some(Duration::from_nanos(nanos)),
+    /// Calls `on_change` after every report that changed the interval.
+    pub fn subscribe(&self, on_change: impl Fn() + Send + Sync + 'static) -> Subscription {
+        self.subscribers.subscribe(on_change)
     }
 }
 

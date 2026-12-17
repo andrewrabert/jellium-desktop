@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use crate::FrameSize;
-use crate::error::{Kind, SurfaceLost};
+use crate::error::{DeviceFailure, Kind, SurfaceLost};
 use crate::painter::{AlphaSource, Surface};
+use crate::refresh::DisplayRefresh;
 use crate::shared;
 use crate::swapchain::Swapchain;
 use crate::types::WindowTarget;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// The one swapchain format the process presents in, on every window system.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -37,6 +39,7 @@ pub struct Surfaces {
     // acquire fatally panics. Configure takes the write side, submit the read.
     pub(crate) submit_gate: parking_lot::RwLock<()>,
     can_import_shared: bool,
+    pub(crate) refresh: DisplayRefresh,
 }
 
 /// The display server the process presents on, which decides the adapter
@@ -76,30 +79,41 @@ impl Surfaces {
     /// is spawned; otherwise two threads read a half-populated ICD dispatch
     /// table and the NVIDIA proprietary driver crashes.
     ///
+    /// The receiver yields every failure of the device that no call returns.
+    ///
     /// # Errors
     /// [`SurfaceLost`] when no adapter or device can be opened.
     #[cfg(target_os = "linux")]
-    pub async fn open(display: DisplayServer) -> Result<Self, SurfaceLost> {
+    pub async fn open(
+        display: DisplayServer,
+        refresh: DisplayRefresh,
+    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = match display {
-            DisplayServer::X11 => on_render_node(&adapters, crate::egl::x11_render_node()),
+            DisplayServer::X11 => on_render_node(
+                &adapters,
+                crate::egl::x11_render_node().map_err(Kind::RenderNode)?,
+            )?,
             DisplayServer::Wayland => best_ranked(&adapters).map(|adapter| (adapter, true)),
         };
-        Self::on_adapter(instance, chosen).await
+        Self::on_adapter(instance, chosen, refresh).await
     }
 
     /// Open the process's wgpu device, on the best-ranked adapter: this
     /// platform has one backend and no window system to ask.
     ///
     /// wgpu's adapter and device requests are futures; the caller awaits
-    /// them.
+    /// them. The receiver yields every failure of the device that no call
+    /// returns.
     #[cfg(not(target_os = "linux"))]
-    pub async fn open() -> Result<Self, SurfaceLost> {
+    pub async fn open(
+        refresh: DisplayRefresh,
+    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = best_ranked(&adapters).map(|adapter| (adapter, true));
-        Self::on_adapter(instance, chosen).await
+        Self::on_adapter(instance, chosen, refresh).await
     }
 
     /// Open the device on the adapter `chosen` names, with whether that adapter
@@ -107,7 +121,8 @@ impl Surfaces {
     async fn on_adapter(
         instance: wgpu::Instance,
         chosen: Option<(wgpu::Adapter, bool)>,
-    ) -> Result<Self, SurfaceLost> {
+        refresh: DisplayRefresh,
+    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
         let (adapter, device_matched) = chosen.ok_or(Kind::NoAdapter)?;
         let info = adapter.get_info();
 
@@ -118,11 +133,24 @@ impl Surfaces {
             import_capable,
         } = opened;
 
-        device.set_device_lost_callback(|reason, msg| {
-            tracing::error!("gpu_paint: DEVICE LOST: {reason:?}: {msg}");
+        let (failures, failed) = unbounded_channel();
+        device.set_device_lost_callback({
+            let failures = failures.clone();
+            move |reason, message| {
+                if reason == wgpu::DeviceLostReason::Destroyed {
+                    return;
+                }
+                if let Err(unowned) = failures.send(DeviceFailure::Lost { reason, message }) {
+                    tracing::error!("gpu_paint: {}", unowned.0);
+                    std::process::exit(1);
+                }
+            }
         });
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
-            tracing::error!("gpu_paint: wgpu error: {e}");
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            if let Err(unowned) = failures.send(DeviceFailure::Uncaptured(error)) {
+                tracing::error!("gpu_paint: {}", unowned.0);
+                std::process::exit(1);
+            }
         }));
 
         // Importing needs both halves: this device's import path must be live,
@@ -145,7 +173,7 @@ impl Surfaces {
 
         let max_texture_dim = device.limits().max_texture_dimension_2d;
 
-        Ok(Self {
+        let surfaces = Self {
             instance,
             adapter,
             device,
@@ -157,7 +185,9 @@ impl Surfaces {
             pipeline_premultiplied,
             submit_gate: parking_lot::RwLock::new(()),
             can_import_shared,
-        })
+            refresh,
+        };
+        Ok((surfaces, failed))
     }
 
     /// Whether this device can import shared buffers. Whether the producer can
@@ -194,14 +224,13 @@ impl Surfaces {
         Swapchain::new(Arc::clone(self), target, size)
     }
 
-    pub const fn adapter(&self) -> &wgpu::Adapter {
-        &self.adapter
+    /// The display the surfaces present on.
+    pub const fn refresh(&self) -> &DisplayRefresh {
+        &self.refresh
     }
 
-    /// The LUID of the adapter this device was opened on, packed high:low.
-    #[cfg(windows)]
-    pub fn adapter_luid(&self) -> Option<i64> {
-        shared::adapter_luid(&self.adapter)
+    pub const fn adapter(&self) -> &wgpu::Adapter {
+        &self.adapter
     }
 
     pub const fn device(&self) -> &wgpu::Device {
@@ -384,19 +413,19 @@ fn best_ranked(adapters: &[wgpu::Adapter]) -> Option<wgpu::Adapter> {
         .cloned()
 }
 
-/// The adapter on `node`, and whether it is the one asked for. A miss is not
-/// fatal — it only means shared import is unavailable.
 #[cfg(target_os = "linux")]
 fn on_render_node(
     adapters: &[wgpu::Adapter],
     node: Option<shared::RenderNode>,
-) -> Option<(wgpu::Adapter, bool)> {
-    if let Some(want) = node
-        && let Some(found) = adapters.iter().find(|a| shared::adapter_matches(a, want))
-    {
-        return Some((found.clone(), true));
+) -> Result<Option<(wgpu::Adapter, bool)>, SurfaceLost> {
+    if let Some(want) = node {
+        for adapter in adapters {
+            if shared::adapter_matches(adapter, want)? {
+                return Ok(Some((adapter.clone(), true)));
+            }
+        }
     }
     // With no node to match against, the best adapter is as good as it gets
     // and counts as matched; a node we asked for and missed does not.
-    Some((best_ranked(adapters)?, node.is_none()))
+    Ok(best_ranked(adapters).map(|adapter| (adapter, node.is_none())))
 }

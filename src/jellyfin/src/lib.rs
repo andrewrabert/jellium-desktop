@@ -17,6 +17,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use url::{ParseError, Url};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum MediaKind {
@@ -224,14 +225,16 @@ fn transcoding_profiles<'a>(
 }
 
 /// Build the `DeviceProfile` JSON.
-#[must_use]
+///
+/// # Errors
+/// Fails when the profile cannot be written as JSON.
 pub fn build_device_profile(
     decoders: &[Codec],
     demuxers: &[String],
     device_name: &str,
     _app_version: &str,
     force_transcode: bool,
-) -> String {
+) -> Result<String, serde_json::Error> {
     let mut video_codecs: Vec<String> = Vec::new();
     let mut audio_codecs: Vec<String> = Vec::new();
     let mut subtitle_codecs: Vec<String> = Vec::new();
@@ -326,84 +329,78 @@ pub fn build_device_profile(
         container_profiles: EMPTY_LIST,
         codec_profiles: EMPTY_LIST,
     };
-    serde_json::to_string(&profile).unwrap_or_default()
+    serde_json::to_string(&profile)
 }
 
-// ---- URL helpers ----
+// ---- Server URLs ----
 
-const SCHEME_SEPARATOR: &str = "://";
-const DEFAULT_SCHEME: &str = "http://";
+/// The path segment Jellyfin serves its web client under.
+const WEB_CLIENT_SEGMENT: &str = "web";
 
-/// Scheme prefixes normalized to lowercase; every other prefix passes through.
-const LOWERCASE_SCHEMES: [&str; 2] = ["http:", "https:"];
-
-const WEB_PATH_SEGMENT: &str = "/web";
-
-/// Trim surrounding whitespace, lowercase `Http:`/`Https:` scheme prefixes,
-/// and prepend `http://` when no scheme is present.
+/// Parses the server address a user typed; one without a scheme is taken as
+/// `http`.
 ///
-/// Non-ASCII input never panics: the prefix comparison is `get`-guarded.
+/// # Errors
+/// Fails when the address is not a URL.
+pub fn parse_server_address(typed: &str) -> Result<Url, ParseError> {
+    let typed = typed.trim();
+    match Url::parse(typed) {
+        Ok(url) if url.has_host() => Ok(url),
+        Ok(_) | Err(ParseError::RelativeUrlWithoutBase) => Url::parse(&format!("http://{typed}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// The URL the Jellyfin server behind `page` is reached at: the path above
+/// its web client, or the root when `page` is outside the web client.
 #[must_use]
-pub fn normalize_input(user_input: &str) -> String {
-    let trimmed = user_input.trim();
-    let cased = LOWERCASE_SCHEMES
+pub fn server_base(page: &Url) -> Url {
+    let segments: Vec<&str> = page.path_segments().into_iter().flatten().collect();
+    let above_web_client = segments
         .iter()
-        .find(|scheme| {
-            trimmed
-                .get(..scheme.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-        })
-        .map_or_else(
-            || trimmed.to_string(),
-            |scheme| format!("{scheme}{}", &trimmed[scheme.len()..]),
-        );
-    if cased.contains(SCHEME_SEPARATOR) {
-        cased
-    } else {
-        format!("{DEFAULT_SCHEME}{cased}")
-    }
+        .rposition(|segment| segment.eq_ignore_ascii_case(WEB_CLIENT_SEGMENT))
+        .map_or(&[][..], |web| &segments[..web]);
+    let mut base = page.clone();
+    base.set_path(&above_web_client.join("/"));
+    base.set_query(None);
+    base.set_fragment(None);
+    base
 }
 
-/// Reduce a URL to its server base:
-///   - if the URL contains `/web` (case-insensitive) in its path, truncate
-///     at the last occurrence;
-///   - otherwise return the origin (everything up to the first `/` after
-///     `://`, or the whole string if there's no path).
+#[derive(Debug, thiserror::Error)]
+#[error("{0} cannot have a path")]
+pub struct NoPath(Url);
+
+/// Where the server at `base` describes itself without a login.
 ///
-/// The result is a prefix slice of `url`: no percent-encoding, no punycode,
-/// no default-port stripping, no case folding of host or path.
-#[must_use]
-pub fn extract_base_url(url: &str) -> &str {
-    let lower = url.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind(WEB_PATH_SEGMENT) {
-        return &url[..pos];
-    }
-    let host_start = url
-        .find(SCHEME_SEPARATOR)
-        .map_or(0, |i| i + SCHEME_SEPARATOR.len());
-    let end = url[host_start..]
-        .find('/')
-        .map_or(url.len(), |rel| host_start + rel);
-    &url[..end]
+/// # Errors
+/// Fails when `base` is a URL that cannot have a path.
+pub fn public_info_url(base: &Url) -> Result<Url, NoPath> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| NoPath(base.clone()))?
+        .pop_if_empty()
+        .extend(["System", "Info", "Public"]);
+    Ok(url)
 }
 
 /// Whether `url` is a page of the server at `base`.
 ///
-/// `base` is canonical — the probe resolved it, including the path a
-/// subpath-hosted server sits under — so it is compared verbatim and never
-/// reduced again. The match ends on a path boundary, so
-/// `https://host/jellyfin2/web` is not a page of `https://host/jellyfin`, and a
-/// document with no base at all — `about:blank`, an empty URL, a
-/// `chrome-error:` page — is a page of nothing.
+/// The match ends on a path boundary, so `https://host/jellyfin2/web` is not a
+/// page of `https://host/jellyfin`.
 #[must_use]
-pub fn is_page_of(base: &str, url: &str) -> bool {
-    if base.is_empty() {
-        return false;
-    }
-    let Some(rest) = url.strip_prefix(base) else {
+pub fn is_page_of(base: &Url, url: &Url) -> bool {
+    let same_server = base.has_host()
+        && base.scheme() == url.scheme()
+        && base.host() == url.host()
+        && base.port() == url.port();
+    let (Some(base_path), Some(mut url_path)) = (base.path_segments(), url.path_segments()) else {
         return false;
     };
-    rest.is_empty() || rest.starts_with(['/', '?', '#'])
+    same_server
+        && base_path
+            .filter(|segment| !segment.is_empty())
+            .all(|segment| url_path.next() == Some(segment))
 }
 
 /// Validate that a Jellyfin `/System/Info/Public` response body is a JSON

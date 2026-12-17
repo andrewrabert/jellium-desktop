@@ -1,7 +1,7 @@
 use jfn_linux_util::menu::MenuInputEvent;
 use jfn_platform_abi::{
-    Generation, LogicalSize, MENU_DISMISSED, MenuClose, MenuHandle, MenuHost, MenuMetrics,
-    MenuOpenError, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
+    Generation, LogicalSize, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
+    MenuOutcome, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
 };
 
 use crate::popup_protocol::{PopupCommand, PopupParent};
@@ -73,7 +73,7 @@ pub struct WlMenuHost {
 impl MenuHost for WlMenuHost {
     fn open(&self, request: jfn_platform_abi::MenuRequest) -> Result<MenuHandle, MenuOpenError> {
         let Some(menu) = self.rt.menu() else {
-            request.on_selected.resolve(MENU_DISMISSED);
+            request.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::EngineUnavailable);
         };
         menu.open_triggered(request, self.rt.seat().last_input_serial())

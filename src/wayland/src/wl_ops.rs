@@ -1,12 +1,13 @@
 //! Surface lifecycle + paint ops.
 //!
-//! Entry points run under the runtime's `WlState` mutex, and each flushes the
-//! connection before it returns.
+//! Entry points run under the runtime's `WlState` mutex, and each wakes the
+//! root thread before it returns, which flushes the connection.
 
-use jfn_gpu_paint::SharedTexture;
 use jfn_platform_abi::{
-    Ack, Content, PaintFrame, Presented, Unrepresentable, Visibility, VisibilityCommit,
+    Ack, AllocError, Content, Overlay, PaintFrame, Presented, Unrepresentable, Visibility,
+    VisibilityCommit,
 };
+use wayland_client::backend::InvalidId;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
@@ -41,31 +42,33 @@ pub fn alloc_surface(
     rt: &'static WlRuntime,
     overlay: jfn_platform_abi::Overlay,
 ) -> Result<*mut PlatformSurface, jfn_platform_abi::AllocError> {
-    // Take the lock before allocating: bailing out afterwards would leak the box.
-    let mut st = core(rt).ok_or(jfn_platform_abi::AllocError)?;
-    let ptr = Box::into_raw(Box::new(PlatformSurface::new(Visibility::Hidden, overlay)));
-    // SAFETY: ptr is freshly heap-allocated; no aliases yet.
-    let s = unsafe { surface_mut(ptr) };
+    let mut st = core(rt).ok_or(AllocError::Uninitialized)?;
+    let placement = rt
+        .window()
+        .window_extent()
+        .map(|extent| covered(overlay, extent))
+        .transpose()
+        .map_err(AllocError::backend)?;
+    let empty = st.empty_region().map_err(AllocError::backend)?;
+    let mut s = Box::new(PlatformSurface::new(Visibility::Hidden, overlay));
 
     let surface = st.compositor.create_surface(&st.qh, ());
 
     // No input region on subsurface — keystrokes/clicks go to parent only.
-    if let Some(empty) = st.empty_region() {
-        surface.set_input_region(Some(empty.wl_region()));
-    }
+    surface.set_input_region(Some(empty.wl_region()));
 
     let viewport = st.viewporter.get_viewport(&surface, &st.qh, ());
 
     surface.commit();
-    st.flush();
 
-    s.layer_actor = Some(build_actor(rt, &st, &surface, &viewport, s.visibility));
+    s.layer_actor =
+        Some(build_actor(rt, &st, &surface, &viewport, s.visibility).map_err(AllocError::backend)?);
     s.surface = Some(SurfaceRef::new(surface, viewport));
+    let ptr = Box::into_raw(s);
     crate::wl_state::parent_layer_locked(&st, ptr);
-    if let Some(extent) = rt.window().window_extent()
-        && let Err(e) = place(s, extent)
-    {
-        tracing::error!(target: "Main", "new surface: {e}; left unplaced");
+    if let Some(placement) = &placement {
+        // SAFETY: ptr is freshly heap-allocated; no aliases yet.
+        place(unsafe { surface_mut(ptr) }, placement);
     }
 
     crate::scene::dispatch(
@@ -100,9 +103,7 @@ pub fn free_surface(
     // dispatches Wayland events, which would deadlock against the held lock.
     let joined = {
         let s = unsafe { surface_mut(ptr) };
-        s.layer_actor.take().map_or(Ok(()), |actor| {
-            jfn_platform_abi::DetachError::joined("Wayland layer actor", actor.shutdown())
-        })
+        s.layer_actor.take().map_or(Ok(()), LayerActor::shutdown)
     };
 
     {
@@ -129,8 +130,8 @@ pub fn free_surface(
         if let Some(surface) = s.surface.take() {
             surface.destroy();
         }
-        st.flush();
     }
+    rt.root().wake();
     unsafe { drop_boxed(ptr) };
     joined
 }
@@ -177,13 +178,13 @@ struct Covered {
 }
 
 fn covered(
-    s: &PlatformSurface,
+    overlay: Overlay,
     extent: crate::window_state::PublishedWindow,
 ) -> Result<Covered, Unrepresentable> {
     let (logical, physical) = (extent.logical(), extent.physical());
-    let top = match s.overlay {
-        jfn_platform_abi::Overlay::Shell => 0,
-        jfn_platform_abi::Overlay::Web => extent.web_top().unwrap_or(0).clamp(0, logical.h()),
+    let top = match overlay {
+        Overlay::Shell => 0,
+        Overlay::Web => extent.web_top().unwrap_or(0).clamp(0, logical.h()),
     };
     let top_physical = extent.scale().to_physical(top)?.clamp(0, physical.h());
     Ok(Covered {
@@ -195,11 +196,7 @@ fn covered(
     })
 }
 
-fn place(
-    s: &PlatformSurface,
-    extent: crate::window_state::PublishedWindow,
-) -> Result<(), Unrepresentable> {
-    let c = covered(s, extent)?;
+fn place(s: &PlatformSurface, c: &Covered) {
     if let Some(sub) = s.subsurface.as_ref() {
         sub.set_position(0, c.top);
     }
@@ -209,21 +206,17 @@ fn place(
     if let Some(actor) = s.layer_actor.as_ref() {
         actor.resize(c.lw, c.lh, c.pw, c.ph);
     }
-    Ok(())
 }
 
 fn place_all(
     surfaces: &[*mut PlatformSurface],
     extent: crate::window_state::PublishedWindow,
 ) -> Result<(), Unrepresentable> {
-    let mut placed = Ok(());
     for &p in surfaces.iter().filter(|p| !p.is_null()) {
-        let result = place(unsafe { surface_mut(p) }, extent);
-        if placed.is_ok() {
-            placed = result;
-        }
+        let s = unsafe { surface_mut(p) };
+        place(s, &covered(s.overlay, extent)?);
     }
-    placed
+    Ok(())
 }
 
 /// Marks the surface external, desynchronizes it, and hands back its swapchain
@@ -245,7 +238,8 @@ pub fn window_target(
         sub.set_desync();
     }
     let target = s.surface.as_ref()?.window_target();
-    st.flush();
+    drop(st);
+    rt.root().wake();
     target
 }
 
@@ -253,23 +247,13 @@ pub fn window_target(
 // Present (dmabuf / software)
 // =====================================================================
 
-/// Identity of the dmabuf behind a frame, for the buffer pool: CEF recycles a
-/// small set of buffers, so the same `(dev, ino)` means the same `wl_buffer`
-/// can be reattached instead of rebuilt. `None` disables pooling for the frame.
-pub fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
-    let plane = frame.planes().first()?;
-    nix::sys::stat::fstat(&plane.fd)
-        .ok()
-        .map(|st| (st.st_dev, st.st_ino))
-}
-
 fn build_actor(
     rt: &'static WlRuntime,
     st: &WlState,
     surface: &WlSurface,
     viewport: &WpViewport,
     visibility: Visibility,
-) -> LayerActor {
+) -> std::io::Result<LayerActor> {
     let backend = match (st.use_gpu_paint, st.gpu.as_ref()) {
         (true, Some(ctx)) => LayerBackend::Gpu(std::sync::Arc::clone(ctx)),
         _ => LayerBackend::Shm,
@@ -302,32 +286,19 @@ fn window_viewport(rt: &WlRuntime) -> ViewportState {
         })
 }
 
-/// The window extent `content` may be presented against, or `None` when this
+/// The window extent a frame may be presented against, or `None` when this
 /// surface has no commit stream for it right now.
 ///
 /// Asked before the frame is consumed. A window that has published no extent
-/// rejects every frame. A dmabuf frame also needs the protocol.
+/// rejects every frame.
 fn accepts(
     rt: &'static WlRuntime,
-    st: &WlState,
     s: &PlatformSurface,
-    content: &Content<'_>,
 ) -> Option<crate::window_state::PublishedWindow> {
-    if s.surface.is_none() || !s.visibility.is_shown() || s.external || s.layer_actor.is_none() {
+    if s.surface.is_none() || !s.visibility.is_shown() || s.external {
         return None;
     }
-    let extent = rt.window().window_extent()?;
-    match content {
-        Content::Accelerated(tex) => st.dmabuf.is_some() && tex.coded().w > 0 && tex.coded().h > 0,
-        Content::Software { size, pixels, .. } => {
-            size.w > 0
-                && size.h > 0
-                && (size.h as usize)
-                    .checked_mul((size.w as usize).saturating_mul(4))
-                    .is_some_and(|need| pixels.len() >= need)
-        }
-    }
-    .then_some(extent)
+    rt.window().window_extent()
 }
 
 /// Hands `frame` to the surface's actor, or back to its producer when this
@@ -340,22 +311,19 @@ pub fn present<'a>(
     if ptr.is_null() {
         return Err(frame);
     }
-    let Some(st) = core(rt) else {
+    let Some(_st) = core(rt) else {
         return Err(frame);
     };
     let s = unsafe { surface_mut(ptr) };
-    let Some(extent) = accepts(rt, &st, s, frame.content()) else {
+    let (Some(extent), Some(actor)) = (accepts(rt, s), s.layer_actor.as_ref()) else {
         return Err(frame);
     };
-    let c = match covered(s, extent) {
+    let c = match covered(s.overlay, extent) {
         Ok(c) => c,
         Err(e) => {
-            tracing::error!(target: "Main", "surface top: {e}; frame not presented");
+            actor.fail(e.into());
             return Err(frame);
         }
-    };
-    let Some(actor) = s.layer_actor.as_ref() else {
-        return Err(frame);
     };
     actor.resize(c.lw, c.lh, c.pw, c.ph);
     // Taken before the frame is consumed: it names the producer owed a
@@ -374,7 +342,15 @@ pub fn present<'a>(
     }))
 }
 
-pub fn on_configure(rt: &'static WlRuntime, fullscreen: bool) -> Result<(), Unrepresentable> {
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PlacementError {
+    #[error(transparent)]
+    Extent(#[from] Unrepresentable),
+    #[error("overlay root surface: {0}")]
+    Root(#[from] InvalidId),
+}
+
+pub fn on_configure(rt: &'static WlRuntime, fullscreen: bool) -> Result<(), PlacementError> {
     let Some(ext) = rt.window().window_extent() else {
         return Ok(());
     };
@@ -385,10 +361,10 @@ pub fn on_configure(rt: &'static WlRuntime, fullscreen: bool) -> Result<(), Unre
 
     st.was_fullscreen = fullscreen;
 
-    crate::wl_state::ensure_root_locked(rt, &mut st);
+    crate::wl_state::ensure_root_locked(rt, &mut st)?;
+    place_all(&st.stack, ext)?;
+    drop(st);
 
-    let placed = place_all(&st.stack, ext);
-
-    st.flush();
-    placed
+    rt.root().wake();
+    Ok(())
 }

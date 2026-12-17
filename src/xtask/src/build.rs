@@ -57,7 +57,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
     // Single source of truth for the embedded commit hash. xtask always runs
     // (never cargo-cached), so it recomputes every build; the build scripts
     // read these via cargo:rerun-if-env-changed for exact invalidation.
-    let (git_hash, git_dirty) = version::git_info();
+    let (git_hash, git_dirty) = version::git_info()?;
     cmd.env("JFN_GIT_HASH", git_hash.unwrap_or_default());
     cmd.env("JFN_GIT_DIRTY", if git_dirty { "1" } else { "0" });
 

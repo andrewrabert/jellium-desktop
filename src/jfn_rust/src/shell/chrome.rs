@@ -1,47 +1,8 @@
-//! The titlebar view and the state the rest of the process pushes into it.
-
-use std::sync::LazyLock;
-
-use tokio::sync::watch;
-
-use crate::shell::state::ChromeInputs;
-
-static INPUTS: LazyLock<watch::Sender<ChromeInputs>> = LazyLock::new(|| {
-    watch::Sender::new(ChromeInputs {
-        video_active: false,
-        osd_visible: false,
-    })
-});
-
-pub fn inputs() -> ChromeInputs {
-    *INPUTS.borrow()
-}
-
-pub fn subscribe() -> watch::Receiver<ChromeInputs> {
-    INPUTS.subscribe()
-}
-
-/// jellyfin-web's video OSD visibility, pushed from `jfn_playback::chrome`.
-pub fn set_osd_visible(visible: bool) {
-    update(|i| i.osd_visible = visible);
-}
-
-/// jellyfin-web is playing video, pushed from `jfn_playback::chrome`.
-pub fn set_video_active(active: bool) {
-    update(|i| i.video_active = active);
-}
-
-fn update(f: impl FnOnce(&mut ChromeInputs)) {
-    INPUTS.send_if_modified(|inputs| {
-        let before = *inputs;
-        f(inputs);
-        *inputs != before
-    });
-}
-
 use iced_core::{Alignment, Element, Length, Point, Rectangle, Size, mouse};
 use iced_widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced_widget::{Widget as _, button, container, row, space};
+use jfn_platform_abi::PlatformLease;
+use jfn_playback::Shutdown;
 
 use crate::shell::theme::{self, Theme};
 
@@ -78,13 +39,15 @@ enum Icon {
 ///
 /// Dragging and resizing are press gestures and never reach
 /// the tree — `jfn_input::ShellInput::window_gesture` performs them.
-#[derive(Default)]
-pub struct Titlebar;
+pub struct Titlebar {
+    platform: PlatformLease,
+    shutdown: Shutdown,
+}
 
 impl Titlebar {
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub const fn new(platform: PlatformLease, shutdown: Shutdown) -> Self {
+        Self { platform, shutdown }
     }
 
     #[must_use]
@@ -116,13 +79,10 @@ impl Titlebar {
 
     pub fn update(&mut self, message: Message) {
         if matches!(message, Message::Close) {
-            jfn_playback::shutdown::jfn_shutdown_initiate();
+            self.shutdown.request();
             return;
         }
-        let Some(lease) = jfn_platform_abi::try_lease() else {
-            return;
-        };
-        let Some(controls) = lease.platform().titlebar_controls() else {
+        let Some(controls) = self.platform.platform().titlebar_controls() else {
             return;
         };
         match message {

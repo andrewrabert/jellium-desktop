@@ -1,4 +1,6 @@
 use crate::{PackageArgs, install, version};
+#[cfg(not(unix))]
+use anyhow::bail;
 use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -29,7 +31,7 @@ const TARGET: Target = if cfg!(target_os = "windows") {
 };
 
 pub fn run(args: &PackageArgs) -> Result<()> {
-    let ver = version::read();
+    let ver = version::read()?;
     let dist = std::path::absolute(&args.dist)?;
     std::fs::create_dir_all(&dist)?;
 
@@ -38,7 +40,12 @@ pub fn run(args: &PackageArgs) -> Result<()> {
     let arch = current_arch();
     let name = format!("JelliumDesktop-{}-{}-{}", ver.full, TARGET.os_slug, arch);
     let out = dist.join(format!("{name}.{}", TARGET.ext));
-    let _ = std::fs::remove_file(&out);
+    match std::fs::remove_file(&out) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove_file {}", out.display()));
+        }
+        _ => {}
+    }
     write_archive(&prefix, &out)?;
     println!("Wrote {}", out.display());
     Ok(())
@@ -88,7 +95,7 @@ fn tar_gz_dir(dir: &Path, out: &Path) -> Result<()> {
     let mut tar = tar::Builder::new(gz);
     tar.follow_symlinks(false);
     tar.append_dir_all(".", dir)?;
-    tar.finish()?;
+    tar.into_inner()?.finish()?.flush()?;
     Ok(())
 }
 
@@ -98,7 +105,7 @@ fn zip_dir(dir: &Path, out: &Path) -> Result<()> {
     let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     add_dir_to_zip(&mut zw, dir, Path::new(""), opts)?;
-    zw.finish()?;
+    zw.finish()?.flush()?;
     Ok(())
 }
 
@@ -108,7 +115,7 @@ fn zip_dir_with_root(parent: &Path, root_name: &str, out: &Path) -> Result<()> {
     let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     add_dir_to_zip(&mut zw, &parent.join(root_name), Path::new(root_name), opts)?;
-    zw.finish()?;
+    zw.finish()?.flush()?;
     Ok(())
 }
 
@@ -137,10 +144,11 @@ fn add_dir_to_zip<W: Write + Seek>(
                 zw.add_symlink(name, target.to_string_lossy(), sym_opts)?;
             }
             #[cfg(not(unix))]
-            {
-                let _ = target;
-                zw.start_file(name, opts)?;
-            }
+            bail!(
+                "{} links to {}, and the archive holds no links",
+                path.display(),
+                target.display()
+            );
         } else {
             let mut f = File::open(&path)?;
             #[cfg(unix)]

@@ -8,6 +8,32 @@
 
 use crate::sys;
 use std::ffi::CStr;
+use std::num::TryFromIntError;
+use std::os::raw::c_char;
+use std::str::Utf8Error;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    #[error("mpv text: {0}")]
+    Text(#[from] Utf8Error),
+    #[error("mpv list length: {0}")]
+    Length(#[from] TryFromIntError),
+    #[error("mpv's {0} is not a list of names")]
+    NotNames(&'static str),
+    #[error("mpv sent a value of the unsupported format {0}")]
+    UnsupportedFormat(i64),
+}
+
+/// Copy a C string from libmpv; a null one is empty.
+///
+/// # Safety
+/// `text` must be null or point to a NUL-terminated string.
+pub unsafe fn text_from_raw(text: *const c_char) -> Result<String, Utf8Error> {
+    if text.is_null() {
+        return Ok(String::new());
+    }
+    Ok(unsafe { CStr::from_ptr(text) }.to_str()?.to_owned())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
@@ -31,20 +57,18 @@ impl Node {
     ///
     /// # Safety
     /// `raw` must point to a valid `mpv_node` as produced by libmpv.
-    #[must_use]
-    pub unsafe fn from_raw(raw: *const sys::mpv_node) -> Self {
+    ///
+    /// # Errors
+    /// Fails when a string in the tree is not UTF-8 or a list length is
+    /// negative, or a value has a format mpv defines no node for.
+    pub unsafe fn from_raw(raw: *const sys::mpv_node) -> Result<Self, DecodeError> {
         if raw.is_null() {
-            return Self::None;
+            return Ok(Self::None);
         }
         let raw = unsafe { &*raw };
-        match raw.format {
+        Ok(match raw.format {
             sys::mpv_format::MPV_FORMAT_STRING => {
-                let s = unsafe { raw.u.string };
-                if s.is_null() {
-                    Self::String(String::new())
-                } else {
-                    Self::String(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
-                }
+                Self::String(unsafe { text_from_raw(raw.u.string) }?)
             }
             sys::mpv_format::MPV_FORMAT_FLAG => Self::Flag(unsafe { raw.u.flag } != 0),
             sys::mpv_format::MPV_FORMAT_INT64 => Self::Int(unsafe { raw.u.int64 }),
@@ -52,51 +76,47 @@ impl Node {
             sys::mpv_format::MPV_FORMAT_NODE_ARRAY => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Self::Array(Vec::new());
+                    return Ok(Self::Array(Vec::new()));
                 }
                 let l = &*list;
-                let len = usize::try_from(l.num).unwrap_or(0);
+                let len = usize::try_from(l.num)?;
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
                     let v = l.values.add(i);
-                    out.push(Self::from_raw(v));
+                    out.push(Self::from_raw(v)?);
                 }
                 Self::Array(out)
             },
             sys::mpv_format::MPV_FORMAT_NODE_MAP => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Self::Map(Vec::new());
+                    return Ok(Self::Map(Vec::new()));
                 }
                 let l = &*list;
-                let len = usize::try_from(l.num).unwrap_or(0);
+                let len = usize::try_from(l.num)?;
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
-                    let k = *l.keys.add(i);
-                    let key = if k.is_null() {
-                        String::new()
-                    } else {
-                        CStr::from_ptr(k).to_string_lossy().into_owned()
-                    };
+                    let key = text_from_raw(*l.keys.add(i))?;
                     let v = l.values.add(i);
-                    out.push((key, Self::from_raw(v)));
+                    out.push((key, Self::from_raw(v)?));
                 }
                 Self::Map(out)
             },
             sys::mpv_format::MPV_FORMAT_BYTE_ARRAY => unsafe {
                 let ba = raw.u.ba;
                 if ba.is_null() {
-                    return Self::ByteArray(Vec::new());
+                    return Ok(Self::ByteArray(Vec::new()));
                 }
                 let b = &*ba;
                 if b.data.is_null() || b.size == 0 {
-                    return Self::ByteArray(Vec::new());
+                    return Ok(Self::ByteArray(Vec::new()));
                 }
                 let slice = std::slice::from_raw_parts(b.data as *const u8, b.size);
                 Self::ByteArray(slice.to_vec())
             },
-            _ => Self::None,
-        }
+            sys::mpv_format::MPV_FORMAT_NONE => Self::None,
+            other => return Err(DecodeError::UnsupportedFormat(i64::from(other))),
+        })
     }
 
     #[must_use]

@@ -106,7 +106,11 @@ impl Painter {
 
     /// Acquires one frame with no gate held. A stale or occluded swapchain
     /// hands back the retry it owes instead.
-    pub fn acquire(&mut self) -> jfn_gpu_paint::Acquired {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn acquire(&mut self) -> Result<jfn_gpu_paint::Acquired, SurfaceLost> {
         self.swapchain.acquire()
     }
 

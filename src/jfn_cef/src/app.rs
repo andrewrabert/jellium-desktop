@@ -5,14 +5,20 @@
 
 use crate::cef_object::CefObject;
 use cef::*;
+use jfn_platform_abi::PlatformError;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::ffi::c_int;
+use std::string::FromUtf16Error;
+use std::sync::{Arc, OnceLock};
 
+use crate::cef_bool::{CefBool, Handling, Refused};
 use crate::cef_string::userfree_to_string;
 use crate::embedded_js;
-use crate::injection::ExtraInfo;
+use crate::injection::{ExtraInfo, ExtraInfoError};
 use crate::paint_scheduler::PaintScheduler;
-use crate::state;
+use crate::select_popup::{OptionIndex, SelectPopup, ViewPoint};
+use crate::state::PendingSwitch;
 use crate::v8_handler::NativeHandlerBuilder;
 
 // `app://` scheme options. Match CEF_SCHEME_OPTION_* from
@@ -58,22 +64,50 @@ fn split_features(value: &str) -> impl Iterator<Item = String> + '_ {
 
 // ----- App ------------------------------------------------------------------
 
-// Shared profile map. CEF may call `App::render_process_handler()` more than
-// once per process; each call must hand back a handler that shares the same
-// browser-id → injection-profile map. Holding the inner state on JfnApp via
-// Arc lets us clone-cheap on every render_process_handler() invocation while
-// preserving the map across calls.
-type ProfileMap = std::sync::Arc<Mutex<HashMap<i32, ExtraInfo>>>;
+/// What the render process keeps for its whole life. CEF may ask the app for a
+/// render-process handler more than once, and every handler shares this state.
+#[derive(Default)]
+struct RendererState {
+    profiles: Mutex<HashMap<BrowserId, Arc<Result<ExtraInfo, ExtraInfoError>>>>,
+    settings: OnceLock<Result<(), jfn_config::SettingsError>>,
+}
+
+/// CEF's identifier of one browser in this process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BrowserId(c_int);
+
+impl From<&mut Browser> for BrowserId {
+    fn from(browser: &mut Browser) -> Self {
+        Self(browser.identifier())
+    }
+}
 
 #[derive(Clone)]
 pub struct JfnApp {
-    profiles: ProfileMap,
+    platform: jfn_platform_abi::LivePlatform,
+    switches: Vec<PendingSwitch>,
+    renderer: Arc<RendererState>,
 }
 
 impl JfnApp {
-    pub fn new() -> Self {
+    pub fn new(platform: jfn_platform_abi::LivePlatform, switches: Vec<PendingSwitch>) -> Self {
         Self {
-            profiles: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            platform,
+            switches,
+            renderer: Arc::new(RendererState::default()),
+        }
+    }
+
+    fn failed(&self, error: PlatformError) {
+        if let Some(platform) = self.platform.lease() {
+            platform.failed(error);
+        } else {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &error.to_string(),
+            );
+            std::process::exit(libc::EXIT_FAILURE);
         }
     }
 }
@@ -102,7 +136,13 @@ impl cef::ImplApp for JfnAppBuilder {
         process_type: Option<&CefStringUtf16>,
         command_line: Option<&mut CommandLine>,
     ) {
-        let Some(cl) = command_line else { return };
+        let Some(cl) = command_line else {
+            self.inner.failed(PlatformError::new(
+                "Chromium command line",
+                "CEF gave none to add to",
+            ));
+            return;
+        };
 
         // Disable all Google services.
         for sw in [
@@ -142,27 +182,30 @@ impl cef::ImplApp for JfnAppBuilder {
         let mut disable_features: Vec<String> =
             DISABLED_FEATURES.iter().map(|f| (*f).to_string()).collect();
 
-        // Browser-process-only switches from CefRuntime::Set*().
-        let is_browser_process = process_type.is_none_or(|s| s.to_string().is_empty());
+        let is_browser_process = process_type.and_then(CefString::as_slice).is_none();
         if is_browser_process {
-            for sw in state::snapshot_switches() {
-                match (sw.name.as_str(), sw.value) {
+            for sw in &self.inner.switches {
+                match (sw.name.as_str(), sw.value.as_deref()) {
                     ("disable-features", Some(v)) => {
-                        disable_features.extend(split_features(&v));
+                        disable_features.extend(split_features(v));
                     }
                     (name, None) => cl.append_switch(Some(&CefString::from(name))),
                     (name, Some(v)) => cl.append_switch_with_value(
                         Some(&CefString::from(name)),
-                        Some(&CefString::from(v.as_str())),
+                        Some(&CefString::from(v)),
                     ),
                 }
             }
         }
 
         let key = CefString::from("disable-features");
-        if cl.has_switch(Some(&key)) == 1 {
-            let existing = userfree_to_string(&cl.switch_value(Some(&key)));
-            disable_features.extend(split_features(&existing));
+        if CefBool::from(cl.has_switch(Some(&key))) == CefBool::True {
+            match userfree_to_string(&cl.switch_value(Some(&key))) {
+                Ok(existing) => disable_features.extend(split_features(&existing)),
+                Err(e) => self
+                    .inner
+                    .failed(PlatformError::new("Chromium command line", e)),
+            }
         }
         let mut seen = std::collections::HashSet::new();
         disable_features.retain(|f| seen.insert(f.clone()));
@@ -173,29 +216,33 @@ impl cef::ImplApp for JfnAppBuilder {
     }
 
     fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-        let Some(reg) = registrar else { return };
         let name = CefString::from("app");
-        reg.add_custom_scheme(
-            Some(&name),
-            SCHEME_OPTION_STANDARD
-                | SCHEME_OPTION_SECURE
-                | SCHEME_OPTION_LOCAL
-                | SCHEME_OPTION_CORS_ENABLED
-                | SCHEME_OPTION_FETCH_ENABLED,
-        );
+        let registered = registrar.ok_or(Refused).and_then(|registrar| {
+            CefBool::from(registrar.add_custom_scheme(
+                Some(&name),
+                SCHEME_OPTION_STANDARD
+                    | SCHEME_OPTION_SECURE
+                    | SCHEME_OPTION_LOCAL
+                    | SCHEME_OPTION_CORS_ENABLED
+                    | SCHEME_OPTION_FETCH_ENABLED,
+            ))
+            .accepted()
+        });
+        if let Err(e) = registered {
+            self.inner.failed(PlatformError::new("app:// scheme", e));
+        }
     }
 
     fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
         Some(cef::BrowserProcessHandler::new(BphBuilder {
+            app: self.inner.clone(),
             cef: CefObject::default(),
         }))
     }
 
     fn render_process_handler(&self) -> Option<RenderProcessHandler> {
         Some(cef::RenderProcessHandler::new(RphBuilder {
-            inner: JfnRph {
-                profiles: self.inner.profiles.clone(),
-            },
+            renderer: Arc::clone(&self.inner.renderer),
             cef: CefObject::default(),
         }))
     }
@@ -209,6 +256,7 @@ impl cef::ImplApp for JfnAppBuilder {
 
 #[derive(Clone)]
 struct BphBuilder {
+    app: JfnApp,
     cef: CefObject<cef::sys::_cef_browser_process_handler_t, Self>,
 }
 
@@ -234,11 +282,13 @@ impl cef::ImplBrowserProcessHandler for BphBuilder {
             jfn_logging::Level::Info,
             "CEF context initialized",
         );
-        crate::resource::register();
+        if let Err(e) = crate::resource::register(self.app.platform.clone()) {
+            self.app.failed(PlatformError::new("embedded resources", e));
+        }
     }
 
     fn on_schedule_message_pump_work(&self, delay_ms: i64) {
-        if let Some(platform) = jfn_platform_abi::try_lease()
+        if let Some(platform) = self.app.platform.lease()
             && let Some(host) = platform.cef_host()
         {
             host.pump_schedule(delay_ms);
@@ -251,19 +301,10 @@ impl cef::ImplBrowserProcessHandler for BphBuilder {
 }
 
 // ----- RenderProcessHandler -------------------------------------------------
-//
-// Renderer-local map of browser identifier → injection profile passed through
-// extra_info at CreateBrowser time. Populated in on_browser_created, consumed
-// in on_context_created, erased in on_browser_destroyed.
-
-#[derive(Default, Clone)]
-struct JfnRph {
-    profiles: ProfileMap,
-}
 
 #[derive(Clone)]
 struct RphBuilder {
-    inner: JfnRph,
+    renderer: Arc<RendererState>,
     cef: CefObject<cef::sys::_cef_render_process_handler_t, Self>,
 }
 
@@ -291,17 +332,15 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
         let (Some(browser), Some(extra)) = (browser, extra_info) else {
             return;
         };
-        let id = browser.identifier();
-        self.inner
+        self.renderer
             .profiles
             .lock()
-            .insert(id, ExtraInfo::from_dictionary(extra));
+            .insert(browser.into(), Arc::new(ExtraInfo::from_dictionary(extra)));
     }
 
     fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
         let Some(browser) = browser else { return };
-        let id = browser.identifier();
-        self.inner.profiles.lock().remove(&id);
+        self.renderer.profiles.lock().remove(&browser.into());
     }
 
     fn on_context_created(
@@ -314,38 +353,31 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
             return;
         };
         // Top-frame only. jmpNative + player shim must not pollute iframes.
-        if frame.is_main() != 1 {
+        if CefBool::from(frame.is_main()) == CefBool::False {
             return;
         }
 
-        let profile = {
-            let id = browser.identifier();
-            self.inner.profiles.lock().get(&id).cloned()
-        };
-        let Some(profile) = profile else { return };
-
-        if let Some(global) = ctx.global()
-            && let Some(mut jmp_native) = v8_value_create_object(None, None)
-        {
-            let browser_id = browser.identifier();
-            for function in profile.functions() {
-                let cef_name = CefString::from(function.name());
-                let _ = browser_id;
-                let mut handler = cef::V8Handler::new(NativeHandlerBuilder {
-                    cef: CefObject::default(),
-                });
-                let Some(mut fn_val) =
-                    v8_value_create_function(Some(&cef_name), Some(&mut handler))
-                else {
-                    continue;
-                };
-                jmp_native.set_value_bykey(Some(&cef_name), Some(&mut fn_val), readonly_attr());
+        let profile = self.renderer.profiles.lock().get(&browser.into()).cloned();
+        let profile = match profile.as_deref() {
+            Some(Ok(profile)) => profile,
+            Some(Err(e)) => {
+                report_failure(frame, &e.to_string());
+                return;
             }
-            let key = CefString::from("jmpNative");
-            global.set_value_bykey(Some(&key), Some(&mut jmp_native), readonly_attr());
+            None => {
+                report_failure(frame, &ExtraInfoError::Absent.to_string());
+                return;
+            }
+        };
+
+        if let Err(e) = install_native_functions(profile, ctx) {
+            report_failure(frame, &e.to_string());
+            return;
         }
         PaintScheduler::on_context_created(profile.shared_textures_enabled(), frame);
-        run_user_scripts(&profile, frame);
+        if let Err(e) = run_user_scripts(&self.renderer.settings, profile, frame) {
+            report_failure(frame, &e.to_string());
+        }
     }
 
     fn on_process_message_received(
@@ -356,67 +388,20 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
         message: Option<&mut ProcessMessage>,
     ) -> ::std::os::raw::c_int {
         let (Some(frame), Some(msg)) = (frame, message) else {
-            return 0;
+            return Handling::Default.into();
         };
-        let name = userfree_to_string(&msg.name());
-        let args = msg.argument_list();
-
-        match name.as_str() {
-            "savedServerUrl" => {
-                let Some(args) = args else { return 1 };
-                let url = userfree_to_string(&args.string(0));
-                call_js_global_string(frame, "_onSavedServerUrl", &[Arg::Str(&url)]);
-                1
-            }
-            "serverConnectivityResult" => {
-                let Some(args) = args else { return 1 };
-                let url = userfree_to_string(&args.string(0));
-                let ok = args.bool(1) != 0;
-                let detail = userfree_to_string(&args.string(2));
-                call_js_global_string(
-                    frame,
-                    "_onServerConnectivityResult",
-                    &[Arg::Str(&url), Arg::Bool(ok), Arg::Str(&detail)],
-                );
-                1
-            }
-            "getPopupOptions" => {
-                let popup = collect_popup_options(frame);
-                let Some(mut reply) =
-                    process_message_create(Some(&CefString::from("popupOptions")))
-                else {
-                    return 1;
-                };
-                if let Some(reply_args) = reply.argument_list() {
-                    if let Some(mut list) = list_value_create() {
-                        for (i, opt) in popup.options.iter().enumerate() {
-                            list.set_string(i, Some(&CefString::from(opt.as_str())));
-                        }
-                        reply_args.set_list(0, Some(&mut list));
-                    }
-                    reply_args.set_int(1, popup.selected);
-                    if let Some(mut sel_list) = list_value_create() {
-                        for (i, idx) in popup.selectable.iter().enumerate() {
-                            sel_list.set_int(i, *idx);
-                        }
-                        reply_args.set_list(2, Some(&mut sel_list));
-                    }
-                    if let Some((ax, ay)) = popup.anchor {
-                        reply_args.set_int(3, ax);
-                        reply_args.set_int(4, ay);
-                        reply_args.set_int(5, 1);
-                    } else {
-                        reply_args.set_int(5, 0);
-                    }
-                }
-                frame.send_process_message(
+        match userfree_to_string(&msg.name()).as_deref() {
+            Ok("getPopupOptions") => match popup_options_message(frame) {
+                Ok(mut message) => frame.send_process_message(
                     ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
-                    Some(&mut reply),
-                );
-                1
-            }
-            _ => 0,
+                    Some(&mut message),
+                ),
+                Err(e) => report_failure(frame, &format!("select popup: {e}")),
+            },
+            Ok(name) => report_failure(frame, &format!("unknown renderer message {name}")),
+            Err(e) => report_failure(frame, &format!("renderer message name: {e}")),
         }
+        Handling::Handled.into()
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_render_process_handler_t {
@@ -424,35 +409,36 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
     }
 }
 
-enum Arg<'a> {
-    Str(&'a str),
-    Bool(bool),
-}
+#[derive(Debug, thiserror::Error)]
+#[error("CEF could not give the page {0}")]
+struct NativeFunctionRefused(&'static str);
 
-fn call_js_global_string(frame: &Frame, fn_name: &str, args: &[Arg<'_>]) {
-    let Some(ctx) = frame.v8_context() else {
-        return;
-    };
-    if ctx.enter() != 1 {
-        return;
+fn install_native_functions(
+    profile: &ExtraInfo,
+    context: &V8Context,
+) -> Result<(), NativeFunctionRefused> {
+    let global = context.global().ok_or(NativeFunctionRefused("jmpNative"))?;
+    let mut jmp_native =
+        v8_value_create_object(None, None).ok_or(NativeFunctionRefused("jmpNative"))?;
+    for function in profile.functions() {
+        let cef_name = CefString::from(function.name());
+        let mut handler = cef::V8Handler::new(NativeHandlerBuilder {
+            cef: CefObject::default(),
+        });
+        let mut fn_val = v8_value_create_function(Some(&cef_name), Some(&mut handler))
+            .ok_or_else(|| NativeFunctionRefused(function.name()))?;
+        CefBool::from(jmp_native.set_value_bykey(
+            Some(&cef_name),
+            Some(&mut fn_val),
+            readonly_attr(),
+        ))
+        .accepted()
+        .map_err(|Refused| NativeFunctionRefused(function.name()))?;
     }
-    let _drop = ContextExit(&ctx);
-    let Some(global) = ctx.global() else { return };
-    let fn_key = CefString::from(fn_name);
-    let Some(fn_val) = global.value_bykey(Some(&fn_key)) else {
-        return;
-    };
-    if fn_val.is_function() != 1 {
-        return;
-    }
-    let v8_args: Vec<Option<V8Value>> = args
-        .iter()
-        .map(|a| match a {
-            Arg::Str(s) => v8_value_create_string(Some(&CefString::from(*s))),
-            Arg::Bool(b) => v8_value_create_bool(i32::from(*b)),
-        })
-        .collect();
-    fn_val.execute_function(None, Some(&v8_args));
+    let key = CefString::from("jmpNative");
+    CefBool::from(global.set_value_bykey(Some(&key), Some(&mut jmp_native), readonly_attr()))
+        .accepted()
+        .map_err(|Refused| NativeFunctionRefused("jmpNative"))
 }
 
 struct ContextExit<'a>(&'a V8Context);
@@ -463,161 +449,216 @@ impl Drop for ContextExit<'_> {
     }
 }
 
-struct PopupOptions {
-    options: Vec<String>,
-    selected: i32,
-    selectable: Vec<i32>,
-    anchor: Option<(i32, i32)>,
+/// `HTMLSelectElement.selectedIndex` while no option is selected.
+const NO_OPTION_SELECTED: c_int = -1;
+
+#[derive(Debug, thiserror::Error)]
+enum PopupOptionsError {
+    #[error("the frame has no script context to read")]
+    NoContext,
+    #[error("the page does not state {0}")]
+    Unstated(&'static str),
+    #[error(transparent)]
+    Text(#[from] FromUtf16Error),
+    #[error("CEF could not create the message")]
+    Uncreated,
+    #[error("the popup options message: {0}")]
+    Refused(#[from] Refused),
 }
 
-/// Where the popup hangs from: the bottom-left corner of the `<select>`'s
-/// box, when the page reports one.
-fn select_anchor(el: &mut V8Value) -> Option<(i32, i32)> {
-    let rect_key = CefString::from("getBoundingClientRect");
-    let get_rect = el
-        .value_bykey(Some(&rect_key))
-        .filter(|f| f.is_function() == 1)?;
+fn property(object: &V8Value, name: &'static str) -> Result<V8Value, PopupOptionsError> {
+    object
+        .value_bykey(Some(&CefString::from(name)))
+        .ok_or(PopupOptionsError::Unstated(name))
+}
+
+/// The bottom-left corner of the `<select>`'s box.
+fn select_anchor(el: &mut V8Value) -> Result<ViewPoint, PopupOptionsError> {
+    let get_rect = property(el, "getBoundingClientRect")?;
     let rect = get_rect
         .execute_function(Some(el), Some(&[]))
-        .filter(|r| r.is_object() == 1)?;
-    let read = |name: &str| -> Option<f64> {
-        let key = CefString::from(name);
-        rect.value_bykey(Some(&key))
-            .filter(|v| v.is_double() == 1 || v.is_int() == 1)
-            .map(|v| v.double_value())
+        .filter(|rect| CefBool::from(rect.is_object()) == CefBool::True)
+        .ok_or(PopupOptionsError::Unstated("the select's box"))?;
+    let read = |name: &'static str| {
+        let side = property(&rect, name)?;
+        if CefBool::from(side.is_double()) == CefBool::False
+            && CefBool::from(side.is_int()) == CefBool::False
+        {
+            return Err(PopupOptionsError::Unstated(name));
+        }
+        Ok(side.double_value())
     };
-    Some((read("left")?.round() as i32, read("bottom")?.round() as i32))
+    Ok(ViewPoint {
+        x: read("left")?.round() as i32,
+        y: read("bottom")?.round() as i32,
+    })
 }
 
-fn collect_popup_options(frame: &Frame) -> PopupOptions {
-    let mut out = PopupOptions {
-        options: Vec::new(),
-        selected: -1,
-        selectable: Vec::new(),
-        anchor: None,
-    };
-    let Some(ctx) = frame.v8_context() else {
-        return out;
-    };
-    if ctx.enter() != 1 {
-        return out;
-    }
+fn read_select_popup(frame: &Frame) -> Result<SelectPopup, PopupOptionsError> {
+    let mut out = SelectPopup::default();
+    let ctx = frame.v8_context().ok_or(PopupOptionsError::NoContext)?;
+    CefBool::from(ctx.enter())
+        .accepted()
+        .map_err(|Refused| PopupOptionsError::NoContext)?;
     let _drop = ContextExit(&ctx);
-    let Some(global) = ctx.global() else {
-        return out;
-    };
-    let doc_key = CefString::from("document");
-    let Some(doc) = global.value_bykey(Some(&doc_key)) else {
-        return out;
-    };
-    let active_key = CefString::from("activeElement");
-    let Some(mut el) = doc
-        .value_bykey(Some(&active_key))
-        .filter(|el| el.is_object() == 1)
-    else {
-        return out;
-    };
-    let tag_key = CefString::from("tagName");
-    let is_select = el.value_bykey(Some(&tag_key)).is_some_and(|tag| {
-        tag.is_string() == 1 && userfree_to_string(&tag.string_value()) == "SELECT"
-    });
-    if !is_select {
-        return out;
+    let global = ctx.global().ok_or(PopupOptionsError::NoContext)?;
+    let mut el = property(&property(&global, "document")?, "activeElement")?;
+    if CefBool::from(el.is_object()) == CefBool::False {
+        return Ok(out);
     }
-    out.anchor = select_anchor(&mut el);
-    let opts_key = CefString::from("options");
-    let Some(opts) = el
-        .value_bykey(Some(&opts_key))
-        .filter(|o| o.is_object() == 1)
-    else {
-        return out;
+    let tag = property(&el, "tagName")?;
+    if CefBool::from(tag.is_string()) == CefBool::False
+        || userfree_to_string(&tag.string_value())? != "SELECT"
+    {
+        return Ok(out);
+    }
+    out.anchor = Some(select_anchor(&mut el)?);
+    let opts = property(&el, "options")?;
+    let len = property(&opts, "length")?;
+    if CefBool::from(len.is_int()) == CefBool::False {
+        return Err(PopupOptionsError::Unstated("length"));
+    }
+    let read_disabled = |o: &V8Value| {
+        let disabled = property(o, "disabled")?;
+        Ok::<_, PopupOptionsError>(
+            CefBool::from(disabled.is_bool()) == CefBool::True
+                && CefBool::from(disabled.bool_value()) == CefBool::True,
+        )
     };
-    let len_key = CefString::from("length");
-    let Some(len_val) = opts.value_bykey(Some(&len_key)).filter(|l| l.is_int() == 1) else {
-        return out;
-    };
-    let len = len_val.int_value();
-    let text_key = CefString::from("text");
-    let disabled_key = CefString::from("disabled");
-    let parent_key = CefString::from("parentNode");
-    let tagname_key = CefString::from("tagName");
-    let read_disabled = |o: &V8Value| -> bool {
-        o.value_bykey(Some(&disabled_key))
-            .is_some_and(|d| d.is_bool() == 1 && d.bool_value() != 0)
-    };
-    for i in 0..len {
-        let Some(opt) = opts.value_byindex(i) else {
-            out.options.push(String::new());
-            continue;
-        };
-        let mut s = String::new();
-        let mut disabled = false;
-        if opt.is_object() == 1 {
-            if let Some(t) = opt.value_bykey(Some(&text_key))
-                && t.is_string() == 1
-            {
-                s = userfree_to_string(&t.string_value());
-            }
-            disabled = read_disabled(&opt);
-            if !disabled
-                && let Some(parent) = opt.value_bykey(Some(&parent_key))
-                && parent.is_object() == 1
-                && let Some(ptag) = parent.value_bykey(Some(&tagname_key))
-                && ptag.is_string() == 1
-                && userfree_to_string(&ptag.string_value()) == "OPTGROUP"
-            {
-                disabled = read_disabled(&parent);
+    for i in 0..len.int_value() {
+        let opt = opts
+            .value_byindex(i)
+            .filter(|opt| CefBool::from(opt.is_object()) == CefBool::True)
+            .ok_or(PopupOptionsError::Unstated("an option"))?;
+        let text = property(&opt, "text")?;
+        if CefBool::from(text.is_string()) == CefBool::False {
+            return Err(PopupOptionsError::Unstated("text"));
+        }
+        let mut disabled = read_disabled(&opt)?;
+        if !disabled {
+            let parent = property(&opt, "parentNode")?;
+            if CefBool::from(parent.is_object()) == CefBool::True {
+                let tag = property(&parent, "tagName")?;
+                if CefBool::from(tag.is_string()) == CefBool::True
+                    && userfree_to_string(&tag.string_value())? == "OPTGROUP"
+                {
+                    disabled = read_disabled(&parent)?;
+                }
             }
         }
         if !disabled {
-            out.selectable.push(i);
+            out.selectable.push(OptionIndex::new(i));
         }
-        out.options.push(s);
+        out.labels.push(userfree_to_string(&text.string_value())?);
     }
-    let sel_key = CefString::from("selectedIndex");
-    if let Some(sel) = el.value_bykey(Some(&sel_key))
-        && sel.is_int() == 1
-    {
-        out.selected = sel.int_value();
+    let selected = property(&el, "selectedIndex")?;
+    if CefBool::from(selected.is_int()) == CefBool::False {
+        return Err(PopupOptionsError::Unstated("selectedIndex"));
     }
-    out
+    out.selected = match selected.int_value() {
+        NO_OPTION_SELECTED => None,
+        index => Some(OptionIndex::new(index)),
+    };
+    Ok(out)
 }
 
-fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
-    use std::sync::OnceLock;
-    static INITED: OnceLock<()> = OnceLock::new();
+fn popup_options_message(frame: &Frame) -> Result<ProcessMessage, PopupOptionsError> {
+    let popup = read_select_popup(frame)?;
+    let message = process_message_create(Some(&CefString::from("popupOptions")))
+        .ok_or(PopupOptionsError::Uncreated)?;
+    let args = message
+        .argument_list()
+        .ok_or(PopupOptionsError::Uncreated)?;
+    let mut labels = list_value_create().ok_or(PopupOptionsError::Uncreated)?;
+    for (i, label) in popup.labels.iter().enumerate() {
+        CefBool::from(labels.set_string(i, Some(&CefString::from(label.as_str())))).accepted()?;
+    }
+    let mut selectable = list_value_create().ok_or(PopupOptionsError::Uncreated)?;
+    for (i, index) in popup.selectable.iter().enumerate() {
+        CefBool::from(selectable.set_int(i, index.get())).accepted()?;
+    }
+    CefBool::from(args.set_list(0, Some(&mut labels))).accepted()?;
+    CefBool::from(popup.selected.map_or_else(
+        || args.set_null(1),
+        |selected| args.set_int(1, selected.get()),
+    ))
+    .accepted()?;
+    CefBool::from(args.set_list(2, Some(&mut selectable))).accepted()?;
+    CefBool::from(args.set_bool(3, CefBool::from(popup.anchor.is_some()).into())).accepted()?;
+    if let Some(ViewPoint { x, y }) = popup.anchor {
+        CefBool::from(args.set_int(4, x)).accepted()?;
+        CefBool::from(args.set_int(5, y)).accepted()?;
+    }
+    Ok(message)
+}
 
+pub fn report_failure(frame: &Frame, failure: &str) {
+    let Some(mut message) =
+        process_message_create(Some(&CefString::from(crate::ipc::RENDERER_FAILED)))
+    else {
+        std::process::exit(libc::EXIT_FAILURE);
+    };
+    let Some(args) = message.argument_list() else {
+        std::process::exit(libc::EXIT_FAILURE);
+    };
+    if CefBool::from(args.set_string(0, Some(&CefString::from(failure)))) == CefBool::False {
+        std::process::exit(libc::EXIT_FAILURE);
+    }
+    frame.send_process_message(
+        ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
+        Some(&mut message),
+    );
+}
+
+#[derive(Debug, thiserror::Error)]
+enum UserScriptsError<'a> {
+    #[error("config directory: {0}")]
+    ConfigDir(#[from] std::io::Error),
+    #[error("{0}")]
+    Settings(&'a jfn_config::SettingsError),
+    #[error(transparent)]
+    SettingsJson(#[from] jfn_config::SettingsError),
+    #[error("the page scripts have no place for {0}")]
+    NoPlaceholder(&'static str),
+}
+
+fn run_user_scripts<'a>(
+    settings: &'a OnceLock<Result<(), jfn_config::SettingsError>>,
+    profile: &ExtraInfo,
+    frame: &Frame,
+) -> Result<(), UserScriptsError<'a>> {
     let scripts = profile.scripts();
     if scripts.is_empty() {
-        return;
+        return Ok(());
     }
 
     // Renderer is a separate process; load settings here for placeholder
     // substitution.
-    INITED.get_or_init(|| {
-        let path = jfn_paths::config_dir().join("settings.json");
+    let path = jfn_paths::config_dir()?.join("settings.json");
+    let loaded = settings.get_or_init(|| {
         jfn_config::settings_init(&path);
-        let _ = jfn_config::settings_load();
+        jfn_config::settings_load()
     });
+    if let Err(error) = loaded {
+        return Err(UserScriptsError::Settings(error));
+    }
 
     let mut code = String::new();
     for (i, script) in scripts.iter().enumerate() {
         if i > 0 {
             code.push('\n');
         }
-        if let Some(src) = embedded_js::get(script.file_name()) {
-            code.push_str(src);
-        }
+        code.push_str(embedded_js::get(*script));
     }
 
-    let replace_first = |code: &mut String, ph: &str, value: &str| {
-        if let Some(pos) = code.find(ph) {
-            code.replace_range(pos..pos + ph.len(), value);
-        }
+    let replace_first = |code: &mut String, ph: &'static str, value: &str| {
+        let pos = code.find(ph).ok_or(UserScriptsError::NoPlaceholder(ph))?;
+        code.replace_range(pos..pos + ph.len(), value);
+        Ok::<_, UserScriptsError<'_>>(())
     };
-    replace_first(&mut code, "__SERVER_URL__", &jfn_config::server_url());
-    replace_first(&mut code, "__SETTINGS_JSON__", &jfn_config::cli_json());
-    replace_first(&mut code, "__APP_VERSION__", crate::APP_VERSION);
+    replace_first(&mut code, "__SERVER_URL__", &jfn_config::server_url())?;
+    replace_first(&mut code, "__SETTINGS_JSON__", &jfn_config::cli_json()?)?;
+    replace_first(&mut code, "__APP_VERSION__", crate::APP_VERSION)?;
     let decoration_options = profile
         .window_decoration_options()
         .iter()
@@ -628,19 +669,22 @@ fn run_user_scripts(profile: &ExtraInfo, frame: &Frame) {
         &mut code,
         "__WINDOW_DECORATION_OPTIONS__",
         &format!("[{decoration_options}]"),
-    );
+    )?;
 
-    if let Some(dp) = profile.device_profile_json() {
-        replace_first(&mut code, "__DEVICE_PROFILE_JSON__", dp);
-    }
+    replace_first(
+        &mut code,
+        "__DEVICE_PROFILE_JSON__",
+        profile.device_profile_json(),
+    )?;
 
     let window_decorations = profile
         .window_decorations()
         .map_or_else(|| "null".to_string(), |wd| format!("'{wd}'"));
-    replace_first(&mut code, "__WINDOW_DECORATIONS__", &window_decorations);
+    replace_first(&mut code, "__WINDOW_DECORATIONS__", &window_decorations)?;
 
     let url_uf = frame.url();
     let url = CefString::from(&url_uf);
     let code_cef = CefString::from(code.as_str());
     frame.execute_java_script(Some(&code_cef), Some(&url), 0);
+    Ok(())
 }

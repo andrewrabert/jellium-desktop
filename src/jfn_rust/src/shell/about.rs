@@ -1,4 +1,4 @@
-//! The about panel, ported from the former `web/about.js`.
+//! The about panel.
 
 use std::path::{Path, PathBuf};
 
@@ -6,6 +6,7 @@ use iced_core::text::{IntoFragment, Wrapping};
 use iced_core::widget::Id;
 use iced_core::{Alignment, Element, Length, Padding};
 use iced_widget::{Text, Widget as _, button, column, container, image, row, text};
+use jfn_platform_abi::PlatformLease;
 
 use crate::shell::controls;
 use crate::shell::theme::{self, Theme};
@@ -23,14 +24,18 @@ pub enum Message {
 
 pub struct About {
     metadata: crate::shell::metadata::ApplicationMetadata,
+    platform: PlatformLease,
 }
 
 impl About {
     /// Rows: app version, CEF version, config directory, current log file.
     /// The two path rows are absolute and clickable.
     #[must_use]
-    pub const fn new(metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
-        Self { metadata }
+    pub const fn new(
+        metadata: crate::shell::metadata::ApplicationMetadata,
+        platform: PlatformLease,
+    ) -> Self {
+        Self { metadata, platform }
     }
 
     #[must_use]
@@ -92,8 +97,8 @@ impl About {
 
     /// Opens the row's path through `Platform::open_path`.
     pub fn open(&self, path: &Path) {
-        if let Some(lease) = jfn_platform_abi::try_lease() {
-            lease.platform().open_path(path);
+        if let Err(error) = self.platform.platform().open_path(path) {
+            self.platform.failed(error);
         }
     }
 }

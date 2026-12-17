@@ -23,7 +23,8 @@ use smithay_client_toolkit::shell::xdg::window::{
     self as sctk_window, Window, WindowConfigure, WindowHandler,
 };
 use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface as _};
-use smithay_client_toolkit::shm::slot::{Buffer as SlotBuffer, SlotPool};
+use smithay_client_toolkit::shm::CreatePoolError;
+use smithay_client_toolkit::shm::slot::{ActivateSlotError, Buffer as SlotBuffer, SlotPool};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::registry_queue_init;
@@ -48,11 +49,58 @@ use wayland_protocols_plasma::server_decoration_palette::client::{
     org_kde_kwin_server_decoration_palette_manager::OrgKdeKwinServerDecorationPaletteManager,
 };
 
-use jfn_platform_abi::{EffectiveDecorations, WindowDecorations};
+use jfn_platform_abi::{DetachError, EffectiveDecorations, WindowDecorations};
+use jfn_playback::lifecycle::LifecycleEvent;
 
+use crate::app_conn::AppDisplayError;
 use crate::input::SeatShared;
 use crate::runtime::WlRuntime;
-use crate::wl_state::{InitError, ShmGlobal, bind_error, new_slot_pool};
+use crate::scale_probe::ScaleProbeError;
+use crate::window_state::{PublishError, WindowSize};
+use crate::wl_state::{
+    DrawError, InitError, OverlayEventError, ShmGlobal, advertised, bind_error, new_slot_pool,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum RootError {
+    #[error("app display: {0}")]
+    Display(#[from] AppDisplayError),
+    #[error(transparent)]
+    Globals(#[from] InitError),
+    #[error("the root window has already been created")]
+    AlreadyCreated,
+    #[error("the root surface has no wl_proxy")]
+    NoProxy,
+    #[error("output scale: {0}")]
+    OutputScale(#[from] ScaleProbeError),
+    #[error("the compositor prefers the scale {0}/120")]
+    PreferredScale(u32),
+    #[error("shm pool: {0}")]
+    Pool(#[from] CreatePoolError),
+    #[error("background: {0}")]
+    Background(#[from] DrawError),
+    #[error("background attach: {0}")]
+    Attach(#[from] ActivateSlotError),
+    #[error(transparent)]
+    Publish(#[from] PublishError),
+    #[error("an interactive {0} was asked for, but the compositor has no seat")]
+    NoSeat(&'static str),
+    #[error("no xdg_toplevel resize edge is numbered {0}")]
+    ResizeEdge(u32),
+    #[cfg(feature = "kde-palette")]
+    #[error(transparent)]
+    Palette(#[from] crate::kde_palette::PaletteError),
+    #[error("event loop: {0}")]
+    EventLoop(#[from] std::io::Error),
+    #[error("display connection: {0}")]
+    Connection(#[from] WaylandError),
+    #[error("event dispatch: {0}")]
+    Dispatch(#[from] DispatchError),
+    #[error(transparent)]
+    Overlay(#[from] OverlayEventError),
+    #[error("the compositor configured a window extent out of range: {0}")]
+    ConfiguredExtent(#[source] std::num::TryFromIntError),
+}
 
 const APP_ID: &str = "net.nullsum.JelliumDesktop";
 const TITLE: &str = "Jellium Desktop";
@@ -90,7 +138,6 @@ pub struct RootShared {
     decoration_request: Mutex<DecorationRequest>,
     effective: EffectiveState,
     boot: Mutex<BootGeometry>,
-    started: AtomicBool,
     commands_tx: UnboundedSender<WindowCommand>,
     /// Drained only by the root thread; the lock is what lets the receiver
     /// live beside its sender in this shared struct.
@@ -128,7 +175,6 @@ impl RootShared {
                 h: DEFAULT_H,
                 maximized: false,
             }),
-            started: AtomicBool::new(false),
             commands_tx,
             commands_rx: Mutex::new(commands_rx),
             wake: Notify::new(),
@@ -177,7 +223,7 @@ impl RootShared {
         self.root_surface.get().copied()
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }
 
@@ -226,13 +272,6 @@ impl RootShared {
         self.pending_present.store(true, Ordering::Release);
         self.wake();
     }
-
-    #[cfg(feature = "kde-palette")]
-    pub(crate) fn set_titlebar_palette(&self, path: &std::path::Path) {
-        if let Some(s) = path.to_str() {
-            self.send(WindowCommand::SetTitlebarPalette(s.to_owned()));
-        }
-    }
 }
 
 /// The decoration mode in effect. `ClientSide` until a decoration configure
@@ -263,9 +302,8 @@ struct RootState {
     seat: Option<WlSeat>,
     #[cfg(feature = "kde-palette")]
     palette: Option<OrgKdeKwinServerDecorationPalette>,
-    shm_pool: Option<SlotPool>,
+    shm_pool: SlotPool,
     viewport: WpViewport,
-    bg_buffer: Option<SlotBuffer>,
     bg: [u8; 3],
     theme_color: watch::Receiver<Rgb>,
     // Held alive so the compositor keeps delivering preferred_scale.
@@ -274,14 +312,13 @@ struct RootState {
     #[allow(dead_code)]
     frac_scale: Option<WpFractionalScaleV1>,
 
-    current_size: Option<crate::window_state::WindowSize>,
     pending_w: Option<NonZeroI32>,
     pending_h: Option<NonZeroI32>,
     mode: crate::window_state::WindowMode,
     suspended: bool,
     floating: FloatingRestore,
-    pending_configure: Option<Presented>,
-    present: Option<Presented>,
+    presentation: Presentation,
+    handled: Result<(), RootError>,
     pre_fs_maximized: bool,
     stop: Arc<AtomicBool>,
 }
@@ -291,10 +328,6 @@ impl RootState {
         self.window.wl_surface()
     }
 }
-
-/// Upper bound on the bring-up output probe: it round-trips on a second
-/// display connection, which a wedged compositor can stall forever.
-const SCALE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod floating_restore {
     use crate::window_state::{WindowMode, WindowSize};
@@ -332,6 +365,32 @@ mod present_cap {
     }
 }
 use present_cap::Presented;
+
+enum Presentation {
+    Unconfigured,
+    Configured(Presented),
+    Mapped {
+        present: Presented,
+        size: WindowSize,
+        background: SlotBuffer,
+    },
+}
+
+impl Presentation {
+    const fn size(&self) -> Option<WindowSize> {
+        match self {
+            Self::Unconfigured | Self::Configured(_) => None,
+            Self::Mapped { size, .. } => Some(*size),
+        }
+    }
+
+    fn configured(&mut self, acked: Presented) {
+        match self {
+            Self::Unconfigured | Self::Configured(_) => *self = Self::Configured(acked),
+            Self::Mapped { present, .. } => *present = acked,
+        }
+    }
+}
 
 /// Pure presentation state machine. Given what the root window currently
 /// knows — mapped or not, pending configure or not, scale known or not, and
@@ -407,10 +466,10 @@ mod presentation {
 use presentation::resolve_logical_size;
 
 impl RootState {
-    fn resolve_logical(&self) -> Option<crate::window_state::WindowSize> {
+    fn resolve_logical(&self) -> Option<WindowSize> {
         resolve_logical_size(
             (self.pending_w, self.pending_h),
-            self.current_size,
+            self.presentation.size(),
             self.floating.size(),
             self.mode,
         )
@@ -419,118 +478,93 @@ impl RootState {
     /// Effect layer around the pure [`presentation::plan`]: gathers inputs and
     /// runs the decided step's Wayland I/O and notifications. May run inside an
     /// event callback, so it must never block.
-    fn try_present(&mut self) {
+    fn try_present(&mut self) -> Result<(), RootError> {
+        let size = self.resolve_logical();
         let step = presentation::plan(presentation::Inputs {
-            mapped: self.present.is_some(),
-            pending_configure: self.pending_configure.is_some(),
-            size: self.resolve_logical(),
+            mapped: matches!(self.presentation, Presentation::Mapped { .. }),
+            pending_configure: matches!(self.presentation, Presentation::Configured(_)),
+            size,
         });
-        match step {
-            presentation::Step::Wait => {}
-            presentation::Step::Present => self.execute_present(),
+        match (step, size) {
+            (presentation::Step::Present, Some(size)) => self.execute_present(size),
+            (presentation::Step::Present, None) | (presentation::Step::Wait, _) => Ok(()),
         }
     }
 
-    fn execute_present(&mut self) {
-        let Some(size) = self.resolve_logical() else {
-            return;
-        };
+    fn execute_present(&mut self, size: WindowSize) -> Result<(), RootError> {
         let (w, h) = (size.w(), size.h());
-        if let Err(e) = self.rt.window().representable(size) {
-            tracing::error!(
-                target: "Main",
-                "window extent {w}x{h}: {e}; the presented geometry stands"
-            );
-            return;
-        }
+        self.rt
+            .window()
+            .representable(size)
+            .map_err(|source| PublishError::Extent { w, h, source })?;
 
-        let first = self.present.is_none();
-        let present = if let Some(p) = self.pending_configure.take() {
-            self.present = Some(p);
-            p
-        } else if let Some(p) = self.present {
-            p
-        } else {
-            return;
-        };
+        match &mut self.presentation {
+            Presentation::Unconfigured => return Ok(()),
+            Presentation::Configured(present) => {
+                let present = *present;
+                let background = self.attach_background()?;
+                self.presentation = Presentation::Mapped {
+                    present,
+                    size,
+                    background,
+                };
+                tracing::info!(target: "Main", "root window: first configure {w}x{h} (app toplevel is live)");
+            }
+            Presentation::Mapped { size: shown, .. } => *shown = size,
+        }
         // Never commit the root here: the loop's latch drain issues the one root
         // commit that presents geometry with the overlay/video subtree.
         self.window.xdg_surface().set_window_geometry(0, 0, w, h);
-        self.fill_background(w, h, present);
-        self.current_size = Some(size);
+        self.viewport.set_destination(w, h);
+        crate::wl_state::damage_all(self.surface());
         self.floating.record(self.mode, w, h);
-        if first {
-            tracing::info!(target: "Main", "root window: first configure {w}x{h} (app toplevel is live)");
-        }
 
         // Pass logical (not physical) size: mpv and the overlay apply scale
         // themselves, so a physical size here would double-scale.
         self.rt.proxy().set_window_size(size);
-        if let Err(e) = self.rt.window().publish(self.rt, size, self.mode) {
-            tracing::error!(target: "Main", "{e}");
-        }
+        self.rt.window().publish(self.rt, size, self.mode)?;
 
         self.rt
             .root()
             .pending_present
             .store(true, Ordering::Release);
+        Ok(())
     }
 
     fn present_transaction(&self, _present: Presented) {
         self.surface().commit();
     }
 
-    fn fill_background(&mut self, w: i32, h: i32, _present: Presented) {
-        self.viewport.set_destination(w, h);
-        if self.bg_buffer.is_none() {
-            self.bg_buffer = self.create_solid_buffer();
-            self.attach_background();
-        }
-        crate::wl_state::damage_all(self.surface());
-    }
-
-    fn rebuild_background(&mut self, w: i32, h: i32, _present: Presented) {
-        // Build the replacement before retiring the current buffer so an
-        // allocation failure leaves a valid buffer owned rather than none.
-        let Some(new) = self.create_solid_buffer() else {
-            return;
-        };
-        drop(self.bg_buffer.replace(new));
-        self.attach_background();
-        self.viewport.set_destination(w, h);
-        crate::wl_state::damage_all(self.surface());
-    }
-
-    fn set_theme_color(&mut self, color: Rgb) {
+    fn set_theme_color(&mut self, color: Rgb) -> Result<(), RootError> {
         let [_, r, g, b] = color.packed().to_be_bytes();
         let bg = [r, g, b];
         if bg != self.bg {
             self.bg = bg;
-            if let (Some(size), Some(present)) = (self.current_size, self.present) {
-                self.rebuild_background(size.w(), size.h(), present);
+            if matches!(self.presentation, Presentation::Mapped { .. }) {
+                let repainted = self.attach_background()?;
+                if let Presentation::Mapped { background, .. } = &mut self.presentation {
+                    *background = repainted;
+                }
+                crate::wl_state::damage_all(self.surface());
                 self.rt.root().request_present();
             }
         }
         #[cfg(feature = "kde-palette")]
-        crate::kde_palette::set_color(self.rt, color);
-    }
-
-    fn attach_background(&self) {
-        let Some(buf) = self.bg_buffer.as_ref() else {
-            return;
-        };
-        if let Err(e) = buf.attach_to(self.surface()) {
-            tracing::error!(target: "Main", "root window: attach background: {e}");
+        if let Some(titlebar) = &self.palette {
+            crate::kde_palette::set_color(self.rt, titlebar, color)?;
         }
+        Ok(())
     }
 
-    fn create_solid_buffer(&mut self) -> Option<SlotBuffer> {
-        let bg = self.bg;
-        crate::wl_state::draw_argb8888(self.shm_pool.as_mut()?, 1, 1, move |dst| {
+    fn attach_background(&mut self) -> Result<SlotBuffer, RootError> {
+        let [r, g, b] = self.bg;
+        let background = crate::wl_state::draw_argb8888(&mut self.shm_pool, 1, 1, |dst| {
             // ARGB8888 little-endian byte order = [B, G, R, A].
-            dst.copy_from_slice(&[bg[2], bg[1], bg[0], 0xFF]);
-            true
-        })
+            dst.copy_from_slice(&[b, g, r, 0xFF]);
+            Ok(())
+        })?;
+        background.attach_to(self.surface())?;
+        Ok(background)
     }
 }
 
@@ -560,19 +594,12 @@ impl RootSurfaceHandle {
 // — its sole mutator/reader — so a configure can't flip the mode between the
 // read and the protocol request.
 enum WindowCommand {
-    Move {
-        serial: u32,
-    },
-    Resize {
-        serial: u32,
-        edge: u32,
-    },
+    Move { serial: u32 },
+    Resize { serial: u32, edge: u32 },
     Fullscreen(ModeRequest),
     Maximized(ModeRequest),
     Minimize,
     FollowThemeColor(watch::Receiver<Rgb>),
-    #[cfg(feature = "kde-palette")]
-    SetTitlebarPalette(String),
 }
 
 /// A requested window mode: explicit, or the opposite of the current one.
@@ -591,29 +618,18 @@ impl ModeRequest {
     }
 }
 
-fn apply_command(state: &mut RootState, cmd: WindowCommand) {
+fn apply_command(state: &mut RootState, cmd: WindowCommand) -> Result<(), RootError> {
     use crate::window_state::WindowMode;
     match cmd {
         WindowCommand::Move { serial } => {
-            if let Some(seat) = &state.seat {
-                state.window.move_(seat, serial);
-            } else {
-                // Not re-queued: the serial is only valid for the input event it
-                // came from, so replaying it once a seat exists would be stale.
-                tracing::warn!(target: "Main", "interactive move dropped: no seat");
-            }
+            let seat = state.seat.as_ref().ok_or(RootError::NoSeat("move"))?;
+            state.window.move_(seat, serial);
         }
         WindowCommand::Resize { serial, edge } => {
-            if let Some(seat) = &state.seat {
-                match xdg_toplevel::ResizeEdge::try_from(edge) {
-                    Ok(e) => state.window.resize(seat, serial, e),
-                    Err(()) => {
-                        tracing::warn!(target: "Main", "interactive resize dropped: bad edge {edge}");
-                    }
-                }
-            } else {
-                tracing::warn!(target: "Main", "interactive resize dropped: no seat");
-            }
+            let seat = state.seat.as_ref().ok_or(RootError::NoSeat("resize"))?;
+            let edge = xdg_toplevel::ResizeEdge::try_from(edge)
+                .map_err(|()| RootError::ResizeEdge(edge))?;
+            state.window.resize(seat, serial, edge);
         }
         WindowCommand::Fullscreen(request) => {
             let on = request.resolve(matches!(state.mode, WindowMode::Fullscreen));
@@ -628,16 +644,8 @@ fn apply_command(state: &mut RootState, cmd: WindowCommand) {
         }
         WindowCommand::Minimize => state.window.set_minimized(),
         WindowCommand::FollowThemeColor(theme_color) => state.theme_color = theme_color,
-        #[cfg(feature = "kde-palette")]
-        WindowCommand::SetTitlebarPalette(path) => {
-            if let Some(p) = &state.palette {
-                p.set_palette(path);
-            } else {
-                tracing::warn!(target: "Main", "titlebar palette dropped: no palette manager");
-            }
-        }
     }
-    let _ = state.conn.flush();
+    Ok(())
 }
 
 fn apply_fullscreen(state: &mut RootState, on: bool) {
@@ -658,7 +666,6 @@ fn apply_fullscreen(state: &mut RootState, on: bool) {
             state.pre_fs_maximized = false;
         }
     }
-    let _ = state.conn.flush();
 }
 
 // The root `wl_surface.commit` is issued by exactly one owner — this dispatch
@@ -672,19 +679,21 @@ fn apply_fullscreen(state: &mut RootState, on: bool) {
 // roundtrip hangs forever. `cleanup` signals + joins before that roundtrip.
 struct RootThread {
     stop: Arc<AtomicBool>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<JoinHandle<Result<(), RootError>>>>,
 }
 /// Stop and join the dispatch thread, releasing its `wl_display` read barrier.
 /// Must run before mpv's VO teardown, or that roundtrip deadlocks on the barrier.
-/// An error is that thread's panic.
-pub fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
+/// An error is what ended that thread, its panic included.
+pub fn cleanup(rt: &'static WlRuntime) -> Result<(), DetachError> {
     let Some(t) = rt.root().thread.get() else {
         return Ok(());
     };
     t.stop.store(true, Ordering::Relaxed);
     rt.root().wake();
     let handle = t.handle.lock().take();
-    handle.map_or(Ok(()), JoinHandle::join)
+    handle.map_or(Ok(()), |thread| {
+        DetachError::finished("Wayland root window", thread.join())
+    })
 }
 
 struct Required {
@@ -708,40 +717,21 @@ fn bind_required(
     })
 }
 
-/// Creates the app-owned toplevel and starts its dispatch thread. Idempotent:
-/// it is polled until mpv's VO display is available.
-pub async fn ensure_started(rt: &'static WlRuntime) {
-    if rt.root().started.load(Ordering::Acquire) {
-        return;
-    }
-    let Some(display) = crate::app_conn::app_display(rt) else {
-        return;
-    };
-    if rt.root().started.swap(true, Ordering::AcqRel) {
-        return;
-    }
+pub async fn ensure_started(rt: &'static WlRuntime) -> Result<(), RootError> {
+    let display = crate::app_conn::app_display(rt)?;
 
     let backend =
         unsafe { wayland_backend::client::Backend::from_foreign_display(display.as_ptr().cast()) };
     let conn = Connection::from_backend(backend);
-    let Ok((globals, queue)) = registry_queue_init::<RootState>(&conn)
-        .map_err(InitError::from)
-        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
-    else {
-        return;
-    };
+    let (globals, queue) = registry_queue_init::<RootState>(&conn).map_err(InitError::from)?;
     let qh = queue.handle();
 
-    let Ok(Required {
+    let Required {
         compositor,
         shm,
         xdg_shell,
         viewporter,
-    }) = bind_required(&globals, &qh)
-        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
-    else {
-        return;
-    };
+    } = bind_required(&globals, &qh)?;
     let decoration_request = rt.root().decoration_request();
     let window = xdg_shell.create_window(
         compositor.create_surface(&qh),
@@ -751,9 +741,11 @@ pub async fn ensure_started(rt: &'static WlRuntime) {
     let surface = window.wl_surface().clone();
     // Publish the root wl_proxy so wl_state can parent its CEF overlay under
     // this surface.
-    if let Some(p) = std::ptr::NonNull::new(surface.id().as_ptr().cast()) {
-        let _ = rt.root().root_surface.set(RootSurfaceHandle(p));
-    }
+    let proxy = std::ptr::NonNull::new(surface.id().as_ptr().cast()).ok_or(RootError::NoProxy)?;
+    rt.root()
+        .root_surface
+        .set(RootSurfaceHandle(proxy))
+        .map_err(|_| RootError::AlreadyCreated)?;
     window.set_title(TITLE);
     window.set_app_id(APP_ID);
 
@@ -767,16 +759,21 @@ pub async fn ensure_started(rt: &'static WlRuntime) {
     let FractionalScale {
         manager: frac_mgr,
         scale: frac_scale,
-    } = bind_fractional_scale(rt, &globals, &qh, &surface).await;
+    } = bind_fractional_scale(rt, &globals, &qh, &surface).await?;
     let decorations_negotiated = negotiate_decorations(rt, &globals, decoration_request);
 
     #[cfg(feature = "kde-palette")]
-    let palette: Option<OrgKdeKwinServerDecorationPalette> = globals
-        .bind::<OrgKdeKwinServerDecorationPaletteManager, _, _>(&qh, 1..=1, ())
-        .ok()
-        .map(|mgr| mgr.create(&surface, &qh, ()));
+    let palette: Option<OrgKdeKwinServerDecorationPalette> = advertised(
+        globals.bind::<OrgKdeKwinServerDecorationPaletteManager, _, _>(&qh, 1..=1, ()),
+        "org_kde_kwin_server_decoration_palette_manager",
+    )?
+    .map(|manager| manager.create(&surface, &qh, ()));
+    #[cfg(feature = "kde-palette")]
+    if palette.is_some() {
+        crate::kde_palette::init(rt)?;
+    }
 
-    let seat: Option<WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
+    let seat: Option<WlSeat> = advertised(globals.bind(&qh, 1..=8, ()), "wl_seat")?;
 
     window
         .xdg_surface()
@@ -785,11 +782,11 @@ pub async fn ensure_started(rt: &'static WlRuntime) {
     // must not wait for a scale: some compositors send `preferred_scale` only
     // in response to a commit.
     surface.commit();
-    if let Err(e) = conn.flush() {
-        tracing::error!(target: "Main", "root window: first commit flush: {e}");
-    }
 
-    let _ = rt.root().window.set(window.clone());
+    rt.root()
+        .window
+        .set(window.clone())
+        .map_err(|_| RootError::AlreadyCreated)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut floating = FloatingRestore::EMPTY;
@@ -805,26 +802,24 @@ pub async fn ensure_started(rt: &'static WlRuntime) {
         seat,
         #[cfg(feature = "kde-palette")]
         palette,
-        shm_pool: new_slot_pool(&shm, "root window"),
+        shm_pool: new_slot_pool(&shm)?,
         viewport,
-        bg_buffer: None,
         bg: BG,
         theme_color: watch::channel(Rgb::from_packed(0)).1,
         frac_mgr,
         frac_scale,
-        current_size: None,
         pending_w: None,
         pending_h: None,
         mode: crate::window_state::WindowMode::Floating,
         suspended: false,
         floating,
-        pending_configure: None,
-        present: None,
+        presentation: Presentation::Unconfigured,
+        handled: Ok(()),
         pre_fs_maximized: false,
         stop: stop.clone(),
     };
 
-    spawn_root_thread(rt, conn, queue, state, stop);
+    spawn_root_thread(rt, conn, queue, state, stop)
 }
 
 /// The fractional-scale objects for the root surface, when the compositor
@@ -841,34 +836,30 @@ async fn bind_fractional_scale(
     globals: &wayland_client::globals::GlobalList,
     qh: &QueueHandle<RootState>,
     surface: &WlSurface,
-) -> FractionalScale {
-    let manager: Option<WpFractionalScaleManagerV1> = globals.bind(qh, 1..=1, ()).ok();
+) -> Result<FractionalScale, RootError> {
+    let manager: Option<WpFractionalScaleManagerV1> = advertised(
+        globals.bind(qh, 1..=1, ()),
+        "wp_fractional_scale_manager_v1",
+    )?;
     let scale = manager
         .as_ref()
         .map(|m| m.get_fractional_scale(surface, qh, ()));
     if manager.is_none() {
         tracing::warn!(target: "Main", "root window: no wp_fractional_scale_manager_v1; no preferred_scale will arrive");
     }
-    let probed = crate::scale_probe::probe_scale_bounded(
-        crate::scale_probe::ProbeTarget::FirstOutput,
-        SCALE_PROBE_TIMEOUT,
-    )
-    .await;
-    match (probed, manager.is_some()) {
-        (Ok(scale), _) => rt.window().seed_scale(scale),
-        (Err(e), true) => tracing::error!(
-            target: "Main",
-            "root window: no output stated a scale ({e}); waiting for preferred_scale"
-        ),
-        (Err(e), false) => {
-            tracing::error!(
+    let probed =
+        crate::scale_probe::scale_probed(crate::scale_probe::ProbeTarget::FirstOutput).await;
+    match probed {
+        Ok(scale) => rt.window().seed_scale(scale),
+        Err(ScaleProbeError::NoUsableOutput) if manager.is_some() => {
+            tracing::info!(
                 target: "Main",
-                "root window: no output stated a scale ({e}) and no wp_fractional_scale_manager_v1 to send one"
+                "root window: no output stated a scale; waiting for preferred_scale"
             );
-            rt.window().resolve_unstated_scale();
         }
+        Err(e) => return Err(e.into()),
     }
-    FractionalScale { manager, scale }
+    Ok(FractionalScale { manager, scale })
 }
 
 /// Whether the decoration protocol will negotiate the mode. Without it a
@@ -886,9 +877,7 @@ fn negotiate_decorations(
     if !negotiated {
         if request == DecorationRequest::ServerSide {
             tracing::warn!(target: "Main", "root window: no zxdg_decoration_manager_v1; server-side requested, drawing no titlebar");
-            if rt.root().effective.store(EffectiveDecorations::ServerSide) {
-                jfn_platform_abi::notify_decorations_changed();
-            }
+            rt.root().effective.store(EffectiveDecorations::ServerSide);
         } else {
             tracing::warn!(target: "Main", "root window: no zxdg_decoration_manager_v1; client-side decorations");
         }
@@ -902,27 +891,23 @@ fn spawn_root_thread(
     queue: EventQueue<RootState>,
     state: RootState,
     stop: Arc<AtomicBool>,
-) {
-    match thread::Builder::new()
+) -> Result<(), RootError> {
+    let handle = thread::Builder::new()
         .name("wl-root".into())
-        .spawn(move || root_loop(&conn, queue, state))
-    {
-        Ok(handle) => {
-            let _ = rt.root().thread.set(RootThread {
-                stop,
-                handle: Mutex::new(Some(handle)),
-            });
-        }
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: thread spawn: {e}");
-        }
-    }
+        .spawn(move || root_loop(&conn, queue, state))?;
+    rt.root()
+        .thread
+        .set(RootThread {
+            stop,
+            handle: Mutex::new(Some(handle)),
+        })
+        .map_err(|_| RootError::AlreadyCreated)
 }
 
 // Apply queued window-control requests. Runs on the root thread each
 // iteration before it waits, so a request enqueued while it was busy is
 // serviced without waiting for another event.
-fn service_root_requests(state: &mut RootState) -> bool {
+fn service_root_requests(state: &mut RootState) -> Result<bool, RootError> {
     let mut applied = false;
     // The receiver lock is released before each command is applied, so a
     // command queued by an applied command's own effects is serviced in this
@@ -933,22 +918,22 @@ fn service_root_requests(state: &mut RootState) -> bool {
             break;
         };
         applied = true;
-        apply_command(state, cmd);
+        apply_command(state, cmd)?;
     }
-    applied
+    Ok(applied)
 }
 
 impl RootState {
     /// Repeats the pre-wait steps until none makes progress: one step's
     /// effects can be work for another.
-    fn settle(&mut self) -> Result<(), WaylandError> {
+    fn settle(&mut self) -> Result<(), RootError> {
         loop {
             let mut progressed = false;
             // An event handler may have queued a command during dispatch.
-            progressed |= service_root_requests(self);
+            progressed |= service_root_requests(self)?;
             // An event handler may have raised the latch during dispatch.
-            // Without `present` the request stays latched.
-            if let Some(present) = self.present
+            // An unmapped window leaves the request latched.
+            if let Presentation::Mapped { present, .. } = self.presentation
                 && self
                     .rt
                     .root()
@@ -966,7 +951,7 @@ impl RootState {
             // The compositor is behind on our requests; the next turn flushes
             // again.
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-            flushed => flushed,
+            flushed => flushed.map_err(RootError::from),
         }
     }
 }
@@ -975,14 +960,15 @@ impl RootState {
 fn dispatch_queued(
     queue: &mut EventQueue<RootState>,
     state: &mut RootState,
-) -> Result<(), DispatchError> {
+) -> Result<(), RootError> {
     loop {
         let dispatched = queue.dispatch_pending(state)?;
+        std::mem::replace(&mut state.handled, Ok(()))?;
         // This thread is the sole reader of the shared display; the read that
         // woke us distributed events to every queue on it. Pump the CEF
         // overlay queue so its `wl_buffer.release` events are processed and
         // retired buffers get destroyed.
-        crate::wl_state::pump_events(state.rt);
+        crate::wl_state::pump_events(state.rt)?;
         if dispatched == 0 {
             return Ok(());
         }
@@ -997,22 +983,18 @@ async fn drive(
     conn: &Connection,
     queue: &mut EventQueue<RootState>,
     state: &mut RootState,
-) -> Result<(), DispatchError> {
+) -> Result<(), RootError> {
     let root: &'static RootShared = state.rt.root();
     // A dup of the display fd, so dropping the registration leaves the
     // connection's fd open.
-    let fd = conn
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(|fd| {
-            // SAFETY: the registration owns the dup, so the fd stays open until
-            // the registration drops.
-            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
-                .map_err(std::io::Error::from)
-        })
-        .map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
+    let fd = conn.as_fd().try_clone_to_owned().and_then(|fd| {
+        // SAFETY: the registration owns the dup, so the fd stays open until
+        // the registration drops.
+        unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(std::io::Error::from)
+    })?;
     loop {
-        state.settle().map_err(DispatchError::Backend)?;
+        state.settle()?;
         if state.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1027,43 +1009,46 @@ async fn drive(
             Ok(()) = state.theme_color.changed() => {
                 drop(guard);
                 let color = *state.theme_color.borrow_and_update();
-                state.set_theme_color(color);
+                state.set_theme_color(color)?;
             }
             ready = fd.readable() => {
-                let mut ready = ready.map_err(|e| DispatchError::Backend(WaylandError::Io(e)))?;
+                let mut ready = ready?;
                 match guard.read() {
                     Ok(_) => {}
                     // Another reader on the shared display got there first.
                     Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(DispatchError::Backend(e)),
+                    Err(e) => return Err(e.into()),
                 }
                 // tokio reports readiness once per arrival, so it is cleared
                 // only once the socket is seen empty.
-                let _ = ready.try_io(|fd| crate::input::socket_pending(fd.get_ref()));
+                if let Ok(Err(e)) =
+                    ready.try_io(|fd| crate::input::socket_pending(fd.get_ref()))
+                {
+                    return Err(e.into());
+                }
                 dispatch_queued(queue, state)?;
             }
         }
     }
 }
 
-fn root_loop(conn: &Connection, mut queue: EventQueue<RootState>, mut state: RootState) {
-    match tokio::runtime::Builder::new_current_thread()
+fn root_loop(
+    conn: &Connection,
+    mut queue: EventQueue<RootState>,
+    mut state: RootState,
+) -> Result<(), RootError> {
+    let driven = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
-    {
-        Ok(runtime) => {
-            if let Err(e) = runtime.block_on(drive(conn, &mut queue, &mut state)) {
-                tracing::error!(target: "Main", "root window: event loop: {e}");
-            }
-        }
-        Err(e) => tracing::error!(target: "Main", "root window: event loop: {e}"),
-    }
+        .map_err(RootError::from)
+        .and_then(|runtime| runtime.block_on(drive(conn, &mut queue, &mut state)));
     // This loop is the only dispatcher of compositor acknowledgements; once it
     // is gone none can ever resolve, so every waiter is released here.
     state.rt.callbacks().close();
     // Do not drain the bg's release here: this thread shares the wl_display fd
     // with the other readers, so a blocking roundtrip would deadlock them.
-    state.bg_buffer = None;
+    state.presentation = Presentation::Unconfigured;
+    driven.inspect_err(|_| state.rt.playback().shutdown().request())
 }
 
 /// Scaling is owned by `wp_fractional_scale_v1`, which SCTK does not implement,
@@ -1123,7 +1108,9 @@ impl RootState {
             .filter(|mhz| *mhz > 0)
             && let Some(rate) = jfn_gpu_paint::RefreshRate::from_millihertz(refresh)
         {
-            jfn_gpu_paint::report_refresh(jfn_gpu_paint::RefreshSource::OutputMode, rate);
+            self.rt
+                .refresh()
+                .report(jfn_gpu_paint::RefreshSource::OutputMode, rate);
         }
     }
 }
@@ -1143,7 +1130,7 @@ impl OutputHandler for RootState {
 
 impl WindowHandler for RootState {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        jfn_playback::shutdown::jfn_shutdown_initiate();
+        self.rt.playback().shutdown().request();
     }
 
     /// SCTK has already acked the serial and coalesced the toplevel size,
@@ -1156,9 +1143,21 @@ impl WindowHandler for RootState {
         configure: WindowConfigure,
         _: u32,
     ) {
+        if self.handled.is_err() {
+            return;
+        }
         let (w, h) = configure.new_size;
-        self.pending_w = w.and_then(logical_extent);
-        self.pending_h = h.and_then(logical_extent);
+        let extents = w
+            .map(NonZeroI32::try_from)
+            .transpose()
+            .and_then(|w| Ok((w, h.map(NonZeroI32::try_from).transpose()?)));
+        (self.pending_w, self.pending_h) = match extents {
+            Ok(extents) => extents,
+            Err(e) => {
+                self.handled = Err(RootError::ConfiguredExtent(e));
+                return;
+            }
+        };
 
         self.mode = if configure.is_fullscreen() {
             crate::window_state::WindowMode::Fullscreen
@@ -1175,7 +1174,10 @@ impl WindowHandler for RootState {
         let suspended = configure.state.contains(WindowState::SUSPENDED);
         if suspended != self.suspended {
             self.suspended = suspended;
-            jfn_playback::lifecycle::jfn_lifecycle_set_visible(!suspended);
+            self.rt
+                .playback()
+                .lifecycle()
+                .report(LifecycleEvent::Visible(!suspended));
         }
 
         // Absent the decoration protocol SCTK reports its client-side default,
@@ -1187,17 +1189,12 @@ impl WindowHandler for RootState {
             };
             if self.rt.root().effective.store(effective) {
                 tracing::info!(target: "Main", "decorations: compositor set {effective:?}");
-                jfn_platform_abi::notify_decorations_changed();
             }
         }
 
-        self.pending_configure = Some(present_cap::acked(&configure));
-        self.try_present();
+        self.presentation.configured(present_cap::acked(&configure));
+        self.handled = self.try_present();
     }
-}
-
-fn logical_extent(v: std::num::NonZeroU32) -> Option<NonZeroI32> {
-    NonZeroI32::new(i32::try_from(v.get()).ok()?)
 }
 
 impl Dispatch<WpFractionalScaleV1, ()> for RootState {
@@ -1210,13 +1207,17 @@ impl Dispatch<WpFractionalScaleV1, ()> for RootState {
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if state.handled.is_err() {
+                return;
+            }
             let Some(scale) = crate::scale::Scale120::from_wire(scale) else {
+                state.handled = Err(RootError::PreferredScale(scale));
                 return;
             };
             state.rt.window().report_scale(scale);
             // Scale arrives without a configure (output change, or the first
             // scale completing a withheld configure), so drive a present here too.
-            state.try_present();
+            state.handled = state.try_present();
         }
     }
 }

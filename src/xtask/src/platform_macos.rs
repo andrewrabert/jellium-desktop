@@ -37,7 +37,12 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
     // libEGL / libGLESv2 symlinks (CEF expects them next to the binary on macOS).
     for lib in ["libEGL.dylib", "libGLESv2.dylib"] {
         let dst = out.join(lib);
-        let _ = std::fs::remove_file(&dst);
+        match std::fs::remove_file(&dst) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove_file {}", dst.display()));
+            }
+            _ => {}
+        }
         let target = format!("Frameworks/{FRAMEWORK_NAME}.framework/Libraries/{lib}");
         std::os::unix::fs::symlink(&target, &dst)
             .with_context(|| format!("symlink {} -> {}", dst.display(), target))?;
@@ -50,9 +55,7 @@ pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if src.exists() {
-        xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
     Ok(())
 }
 
@@ -108,14 +111,19 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
     // libEGL / libGLESv2 symlinks (bundle layout: MacOS/ → ../Frameworks/...).
     for lib in ["libEGL.dylib", "libGLESv2.dylib"] {
         let dst = macos_dir.join(lib);
-        let _ = std::fs::remove_file(&dst);
+        match std::fs::remove_file(&dst) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove_file {}", dst.display()));
+            }
+            _ => {}
+        }
         let target = format!("../Frameworks/{FRAMEWORK_NAME}.framework/Libraries/{lib}");
         std::os::unix::fs::symlink(&target, &dst)
             .with_context(|| format!("symlink {} -> {}", dst.display(), target))?;
     }
 
     // Info.plist
-    let ver = version::read();
+    let ver = version::read()?;
     let mut vars = HashMap::new();
     vars.insert("APP_VERSION_FULL", ver.full.clone());
     template::configure_file(
@@ -132,9 +140,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
         .join("resources")
         .join("macos")
         .join("AppIcon.icns");
-    if icon_src.exists() {
-        xfs::copy_file(&icon_src, &resources_dir.join("AppIcon.icns"))?;
-    }
+    xfs::copy_file(&icon_src, &resources_dir.join("AppIcon.icns"))?;
 
     // MoltenVK ICD descriptor.
     let icd_dir = resources_dir.join("vulkan").join("icd.d");
@@ -153,9 +159,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if scripts_src.exists() {
-        xfs::copy_dir_recursive(&scripts_src, &resources_dir.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&scripts_src, &resources_dir.join("mpv").join("scripts"))?;
 
     // Complete the bundle: dep-walk, install_name rewrites, codesign.
     bundle_macos::complete(&app)?;

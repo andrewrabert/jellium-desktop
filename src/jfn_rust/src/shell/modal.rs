@@ -5,18 +5,25 @@ use std::time::Instant;
 use iced_core::widget::Id;
 use iced_core::{Color, Element};
 use iced_widget::Widget as _;
+use jfn_config::SaveRequests;
+use jfn_gpu_paint::DisplayRefresh;
+use jfn_platform_abi::{PlatformError, PlatformLease};
 
 use crate::connection::{Connection, Screen};
 
 use crate::shell::actor::Deadline;
 use crate::shell::connect::Connect;
+use crate::shell::lang::Strings;
 use crate::shell::settings_overlay::{Outcome as OverlayOutcome, SettingsOverlay, Tab};
 use crate::shell::theme::Theme;
 
 /// The shell overlay's modal views, bottom first. The top is drawn.
 pub struct Stack {
-    settings_factory: fn() -> crate::shell::settings::Settings,
+    platform: PlatformLease,
     metadata: crate::shell::metadata::ApplicationMetadata,
+    strings: Strings,
+    display: DisplayRefresh,
+    save_settings: SaveRequests,
     views: Vec<View>,
 }
 
@@ -30,7 +37,7 @@ pub enum Identity {
 
 /// One modal view.
 pub enum View {
-    Connect(Connect),
+    Connect(Box<Connect>),
     SettingsOverlay(Box<SettingsOverlay>),
 }
 
@@ -57,13 +64,20 @@ pub enum Message {
 }
 
 impl Stack {
-    pub fn empty(
+    #[must_use]
+    pub const fn empty(
         metadata: crate::shell::metadata::ApplicationMetadata,
-        settings_factory: fn() -> crate::shell::settings::Settings,
+        platform: PlatformLease,
+        strings: Strings,
+        display: DisplayRefresh,
+        save_settings: SaveRequests,
     ) -> Self {
         Self {
-            settings_factory,
+            platform,
             metadata,
+            strings,
+            display,
+            save_settings,
             views: Vec::new(),
         }
     }
@@ -121,8 +135,11 @@ impl Stack {
             Transition::Escape => match self.top() {
                 Some(View::Connect(_)) => connection.cancel(),
                 Some(View::SettingsOverlay(_)) => {
-                    if let Some(View::SettingsOverlay(overlay)) = self.views.last_mut() {
-                        overlay.dismiss();
+                    if let Some(View::SettingsOverlay(overlay)) = self.views.last_mut()
+                        && let Err(error) = overlay.dismiss()
+                    {
+                        self.platform
+                            .failed(PlatformError::new("client settings", error));
                     }
                     self.views.pop();
                 }
@@ -137,12 +154,18 @@ impl Stack {
         if let Some(overlay) = self.overlay_mut() {
             overlay.select(tab);
         } else {
-            let overlay = SettingsOverlay::with_settings(
+            let opened = SettingsOverlay::new(
                 tab,
                 self.metadata.clone(),
-                (self.settings_factory)(),
+                self.platform.clone(),
+                self.save_settings.clone(),
             );
-            self.views.push(View::SettingsOverlay(Box::new(overlay)));
+            match opened {
+                Ok(overlay) => self.views.push(View::SettingsOverlay(Box::new(overlay))),
+                Err(error) => self
+                    .platform
+                    .failed(PlatformError::new("client settings", error)),
+            }
         }
     }
 
@@ -151,20 +174,23 @@ impl Stack {
     fn deliver(&mut self, message: Message, connection: &mut Connection) {
         match (self.views.last_mut(), message) {
             (Some(View::Connect(_)), Message::Connect(m)) => match m {
-                crate::shell::connect::Message::UrlEdited(url) => connection.edit_url(url),
+                crate::shell::connect::Message::UrlEdited(url) => connection.edit_address(url),
                 crate::shell::connect::Message::Submit => connection.connect(),
                 crate::shell::connect::Message::DismissFailure => connection.dismiss_failure(),
             },
             (Some(View::SettingsOverlay(overlay)), Message::SettingsOverlay(message)) => {
                 match overlay.update(message) {
-                    OverlayOutcome::None => {}
-                    OverlayOutcome::Dismiss => {
+                    Ok(OverlayOutcome::None) => {}
+                    Ok(OverlayOutcome::Dismiss) => {
                         self.views.pop();
                     }
-                    OverlayOutcome::ResetSavedServer => {
-                        connection.edit_url(String::new());
+                    Ok(OverlayOutcome::ResetSavedServer) => {
+                        connection.edit_address(String::new());
                         self.views.pop();
                     }
+                    Err(error) => self
+                        .platform
+                        .failed(PlatformError::new("client settings", error)),
                 }
             }
             _ => {}
@@ -180,7 +206,17 @@ impl Stack {
                 self.views.remove(at);
             }
             (Screen::Gone, None) | (_, Some(_)) => {}
-            (_, None) => self.views.insert(0, View::Connect(Connect::new())),
+            (_, None) => {
+                let backend = self.platform.platform().display();
+                self.views.insert(
+                    0,
+                    View::Connect(Box::new(Connect::new(
+                        backend,
+                        self.strings,
+                        self.display.clone(),
+                    ))),
+                );
+            }
         }
     }
 

@@ -1,14 +1,15 @@
 //! The crate's owned state root.
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
 use crate::app_conn::AppConn;
-use crate::decoration_probe::DecorationGlobals;
+use crate::decoration_probe::{DecorationGlobals, DecorationProbeError};
 use crate::selection::Selections;
+use jfn_gpu_paint::DisplayRefresh;
 use jfn_linux_util::menu::{MenuSpawnError, SoftwareMenu};
+use jfn_playback::CoordinatorHandle;
 
 use crate::input::{InputThread, SeatShared};
 use crate::mpv_proxy::ProxyShared;
@@ -17,10 +18,11 @@ use crate::root_window::RootShared;
 use crate::window_state::WindowState;
 use crate::wl_state::{Callbacks, DmabufRegistry, WlState};
 
-const DECORATION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
 pub struct WlRuntime {
     paint_request: Option<WlPaintOverride>,
+    router: Arc<jfn_input::Router>,
+    playback: CoordinatorHandle,
+    refresh: DisplayRefresh,
     decorations: OnceLock<DecorationGlobals>,
     /// The probe `early_init` started, until startup has waited for it.
     decoration_probe: Mutex<Option<crate::decoration_probe::Pending>>,
@@ -41,9 +43,17 @@ pub struct WlRuntime {
 }
 
 impl WlRuntime {
-    pub(crate) fn install(paint_request: Option<WlPaintOverride>) -> &'static Self {
+    pub(crate) fn install(
+        paint_request: Option<WlPaintOverride>,
+        router: Arc<jfn_input::Router>,
+        playback: CoordinatorHandle,
+        refresh: DisplayRefresh,
+    ) -> &'static Self {
         Box::leak(Box::new(Self {
             paint_request,
+            router,
+            playback,
+            refresh,
             decorations: OnceLock::new(),
             decoration_probe: Mutex::new(None),
             window: WindowState::new(),
@@ -61,6 +71,18 @@ impl WlRuntime {
             #[cfg(feature = "kde-palette")]
             palette: crate::kde_palette::Palette::new(),
         }))
+    }
+
+    pub(crate) const fn router(&self) -> &Arc<jfn_input::Router> {
+        &self.router
+    }
+
+    pub(crate) const fn playback(&self) -> &CoordinatorHandle {
+        &self.playback
+    }
+
+    pub(crate) const fn refresh(&self) -> &DisplayRefresh {
+        &self.refresh
     }
 
     pub(crate) const fn window(&self) -> &WindowState {
@@ -107,9 +129,10 @@ impl WlRuntime {
         if let Some(menu) = self.menu.get() {
             return Ok(menu);
         }
-        let menu = SoftwareMenu::spawn(std::sync::Arc::new(crate::popup::WlPopupSurface {
-            rt: self,
-        }))?;
+        let menu = SoftwareMenu::spawn(
+            Arc::new(crate::popup::WlPopupSurface { rt: self }),
+            self.playback.shutdown().clone(),
+        )?;
         Ok(self.menu.get_or_init(|| menu))
     }
 
@@ -143,33 +166,25 @@ impl WlRuntime {
     /// `WAYLAND_DISPLAY`, or the probe connects to the proxy socket instead of
     /// the real compositor. This starts the probe; the caller that can wait
     /// awaits [`Self::decorations_probed`] before startup goes on.
-    pub(crate) fn probe_decorations(&self) {
-        *self.decoration_probe.lock() = match crate::decoration_probe::start() {
-            Ok(pending) => Some(pending),
-            Err(e) => {
-                tracing::warn!(target: "Main", "decoration probe: thread spawn: {e}");
-                None
-            }
-        };
+    pub(crate) fn probe_decorations(&self) -> Result<(), DecorationProbeError> {
+        let pending = crate::decoration_probe::start()?;
+        *self.decoration_probe.lock() = Some(pending);
+        Ok(())
     }
 
-    /// Waits, within the probe's bound, for the answer of the probe
-    /// [`Self::probe_decorations`] started, and records it.
-    pub(crate) async fn decorations_probed(&self) {
+    pub(crate) async fn decorations_probed(&self) -> Result<(), DecorationProbeError> {
         let pending = self.decoration_probe.lock().take();
-        let globals = match pending {
-            Some(pending) => {
-                crate::decoration_probe::answer(pending, DECORATION_PROBE_TIMEOUT).await
-            }
-            None => DecorationGlobals::default(),
-        };
-        let _ = self.decorations.set(globals);
+        let globals =
+            crate::decoration_probe::answer(pending.ok_or(DecorationProbeError::NotStarted)?)
+                .await?;
+        self.decorations
+            .set(globals)
+            .map_err(|_| DecorationProbeError::AlreadyAnswered)
     }
 
-    /// Probe failure (or a missed [`Self::probe_decorations`]) reads as "no
-    /// globals", which resolves to CSD — the only mode that never depends on
-    /// the compositor.
-    pub(crate) fn decorations(&self) -> DecorationGlobals {
-        self.decorations.get().copied().unwrap_or_default()
+    pub(crate) fn titlebar_palette_advertised(&self) -> bool {
+        self.decorations
+            .get()
+            .is_some_and(|globals| globals.kde_palette)
     }
 }

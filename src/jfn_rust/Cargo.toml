@@ -30,6 +30,7 @@ jfn-input = { path = "../input" }
 wgpu.workspace = true
 keycode = "1"
 tracing.workspace = true
+url.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

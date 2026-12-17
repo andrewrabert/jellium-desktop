@@ -5,17 +5,37 @@ use std::num::NonZeroU64;
 /// naming a generation it no longer owns.
 pub type Generation = NonZeroU64;
 
-/// Selection value meaning "nothing was chosen".
-pub const MENU_DISMISSED: c_int = -1;
+/// Names one command of the menu it belongs to.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct MenuItemId(c_int);
+
+impl MenuItemId {
+    #[must_use]
+    pub const fn new(id: c_int) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> c_int {
+        self.0
+    }
+}
+
+/// How a menu ended.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MenuOutcome {
+    Chosen(MenuItemId),
+    Dismissed,
+}
 
 /// Resolves exactly once: through [`MenuSelection::resolve`], or with
-/// [`MENU_DISMISSED`] when dropped first.
+/// [`MenuOutcome::Dismissed`] when dropped first.
 pub struct MenuSelection {
-    resolve: Option<Box<dyn FnOnce(c_int) + Send>>,
+    resolve: Option<Box<dyn FnOnce(MenuOutcome) + Send>>,
 }
 
 impl MenuSelection {
-    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> Self {
+    pub fn new(f: impl FnOnce(MenuOutcome) + Send + 'static) -> Self {
         Self {
             resolve: Some(Box::new(f)),
         }
@@ -23,9 +43,9 @@ impl MenuSelection {
 
     /// Runs on the calling thread; never call it while holding a lock the
     /// callback can reach.
-    pub fn resolve(mut self, id: c_int) {
+    pub fn resolve(mut self, outcome: MenuOutcome) {
         if let Some(f) = self.resolve.take() {
-            f(id);
+            f(outcome);
         }
     }
 }
@@ -33,34 +53,36 @@ impl MenuSelection {
 impl Drop for MenuSelection {
     fn drop(&mut self) {
         if let Some(f) = self.resolve.take() {
-            f(MENU_DISMISSED);
+            f(MenuOutcome::Dismissed);
         }
     }
 }
 
 #[derive(Clone)]
-pub struct MenuItem {
-    pub id: c_int,
-    pub label: String,
-    pub enabled: bool,
-    pub separator: bool,
+pub enum MenuItem {
+    Separator,
+    Command {
+        id: MenuItemId,
+        label: String,
+        enabled: bool,
+    },
 }
 
-/// True when at least one item is enabled and not a separator.
+/// True when at least one command is enabled.
 #[must_use]
 pub fn menu_has_selectable(items: &[MenuItem]) -> bool {
-    items.iter().any(|i| i.enabled && !i.separator)
+    items
+        .iter()
+        .any(|item| matches!(item, MenuItem::Command { enabled: true, .. }))
 }
 
-/// `initial` when it names an enabled, non-separator item, else
-/// [`MENU_DISMISSED`].
+/// The row of the enabled command `initial` names.
 #[must_use]
-pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
-    usize::try_from(initial)
-        .ok()
-        .and_then(|i| items.get(i))
-        .filter(|i| i.enabled && !i.separator)
-        .map_or(MENU_DISMISSED, |_| initial)
+pub fn menu_initial_row(items: &[MenuItem], initial: Option<MenuItemId>) -> Option<usize> {
+    let initial = initial?;
+    items.iter().position(
+        |item| matches!(item, MenuItem::Command { id, enabled: true, .. } if *id == initial),
+    )
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -79,8 +101,8 @@ pub struct MenuRequest {
     pub basis: crate::geometry::WindowBasis,
     /// Desired logical width; `<= 0` is content-sized.
     pub width: c_int,
-    /// Row highlighted at open; `-1` for none.
-    pub initial: c_int,
+    /// The command highlighted at open.
+    pub initial: Option<MenuItemId>,
     pub on_selected: MenuSelection,
 }
 
@@ -96,11 +118,8 @@ pub enum MenuScript {
 }
 
 #[must_use]
-pub fn menu_scripts(kind: MenuKind) -> &'static [MenuScript] {
-    let Some(lease) = crate::try_lease() else {
-        return &[];
-    };
-    match (lease.menu_delivery(kind), kind) {
+pub fn menu_scripts(platform: &dyn crate::Platform, kind: MenuKind) -> &'static [MenuScript] {
+    match (platform.menu_delivery(kind), kind) {
         (MenuDelivery::Page, MenuKind::Dropdown) => &[MenuScript::SelectMenu],
         _ => &[],
     }
@@ -146,6 +165,10 @@ pub enum MenuShutdownError {
     ThreadPanicked,
     #[error("the end request could not be delivered to the menu thread")]
     Undeliverable,
+    #[error("menu extent: {0}")]
+    Extent(#[from] crate::geometry::ExtentError),
+    #[error("the menu's pixels could not be allocated")]
+    Paint,
 }
 
 pub trait MenuHost: Send + Sync {
@@ -163,11 +186,12 @@ pub trait MenuHost: Send + Sync {
         Ok(())
     }
 
-    /// Resolves any pending selection with [`MENU_DISMISSED`].
+    /// Resolves any pending selection with [`MenuOutcome::Dismissed`].
     ///
     /// # Errors
-    /// Fails when the menu thread panicked or the end request cannot be
-    /// delivered to it.
+    /// Fails when the menu thread panicked, the end request cannot be
+    /// delivered to it, or a menu was closed because it could not be laid out
+    /// or painted.
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
         Ok(())
     }

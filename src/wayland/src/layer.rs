@@ -8,6 +8,8 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use jfn_gpu_paint::WindowTarget;
 
+use smithay_client_toolkit::shm::slot::ActivateSlotError;
+
 use crate::wl_state::{Acked, Callbacks, DispatchState, FrameBuffer};
 
 /// Proof that the layer's surface was committed, minted at the commit.
@@ -23,20 +25,20 @@ impl Committed {
 pub enum PresentError {
     #[error("gpu paint failed: {0}")]
     Gpu(#[from] jfn_gpu_paint::PresentFailed),
-    #[error("shm buffer allocation failed")]
-    ShmAlloc,
-    #[error("dmabuf buffer creation failed")]
-    DmabufCreate,
-}
-
-impl PresentError {
-    /// Only a lost surface degrades. Every other GPU failure names what its
-    /// producer still owes — a deferred frame is presented again, a failed
-    /// shared import has no CPU fallback to degrade to — and the backend stays
-    /// put.
-    pub(crate) const fn is_degrading(&self) -> bool {
-        matches!(self, Self::Gpu(jfn_gpu_paint::PresentFailed::Lost(_)))
-    }
+    #[error("the layer has no wl_surface to present to")]
+    NoTarget,
+    #[error("the frame is not of the layer's paint tier")]
+    WrongBackend,
+    #[error(transparent)]
+    ShmDraw(#[from] crate::wl_state::DrawError),
+    #[error("shm buffer attach: {0}")]
+    Attach(#[from] ActivateSlotError),
+    #[error("a shared frame arrived, but the compositor has no zwp_linux_dmabuf_v1")]
+    NoDmabuf,
+    #[error("a shared frame arrived without a plane")]
+    NoPlane,
+    #[error("dmabuf identity: {0}")]
+    DmabufIdentity(#[source] nix::Error),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -97,11 +99,12 @@ impl LayerSurface {
         }
     }
 
-    pub(crate) fn present(&self, frame: &FrameCommit<'_>) {
+    pub(crate) fn present(&self, frame: &FrameCommit<'_>) -> Result<(), ActivateSlotError> {
         self.set_viewport(frame.src_w, frame.src_h, frame.dst_w, frame.dst_h);
-        frame.buf.attach_to(&self.surface);
+        frame.buf.attach_to(&self.surface)?;
         self.surface.damage_buffer(0, 0, frame.buf_w, frame.buf_h);
         self.surface.commit();
+        Ok(())
     }
 
     pub(crate) fn commit(&self) {
@@ -120,18 +123,14 @@ impl LayerSurface {
         if carries_buffer {
             // Requested before the commit: a `wl_surface.frame` applies to the
             // commit that follows it.
-            let acked = callbacks.arm(&self.surface.frame(qh, ()));
+            let acked = callbacks.arm(|| self.surface.frame(qh, ()));
             self.surface.commit();
             return acked;
         }
         self.surface.commit();
         // An emptied surface is never painted again, so it has no frame
         // callback; the display round-trip is what tells us the commit landed.
-        callbacks.arm(&self.conn.display().sync(qh, ()))
-    }
-
-    pub(crate) fn flush(&self) {
-        let _ = self.conn.flush();
+        callbacks.arm(|| self.conn.display().sync(qh, ()))
     }
 }
 

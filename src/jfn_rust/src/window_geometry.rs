@@ -3,55 +3,48 @@
 //! Live state comes from one [`WindowSource`] — Wayland reads native compositor
 //! state, mpv-backed backends (macOS / Windows / X11) read mpv ingest.
 
-use std::sync::OnceLock;
-
 use jfn_platform_abi::{
-    BootGeometry, LogicalSize, PlacedGeometry, Platform, Scale, Unrepresentable, WindowGeometry,
-    WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
+    BootGeometry, LogicalSize, PlacedGeometry, Platform, PlatformError, Scale, Unrepresentable,
+    WindowGeometry, WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
 };
 
 use jfn_config::JfnWindowGeometry;
+use jfn_playback::ScreenMode;
 
 const DEFAULT_LOGICAL: LogicalSize = LogicalSize { w: 1600, h: 900 };
 
-fn plat() -> &'static dyn Platform {
-    // SAFETY: geometry wiring is owned by the app boot/run/teardown sequence.
-    unsafe { jfn_platform_abi::get() }
-}
-
 /// Owns the boot→live→persist lifecycle for window geometry.
 pub struct WindowGeometryController {
-    source: &'static dyn WindowSource,
+    platform: &'static dyn Platform,
 }
 
 impl WindowGeometryController {
-    fn new() -> Self {
-        Self {
-            source: plat().window_owner().source(),
-        }
-    }
-
-    pub fn source(&self) -> &dyn WindowSource {
-        self.source
+    pub const fn new(platform: &'static dyn Platform) -> Self {
+        Self { platform }
     }
 
     /// Resolve saved config into typed boot geometry, sourcing the display
     /// scale + clamp from the platform.
-    pub fn boot() -> Result<BootGeometry, BootGeometryError> {
+    pub fn boot(&self) -> Result<BootGeometry, BootGeometryError> {
         let g = jfn_config::window_geometry();
-        let scale = plat().display_scale(g.placement.as_ref().map(WindowPlacement::position));
-        resolve_boot(g, scale, |w| plat().clamp_window_geometry(w))
+        let scale = self
+            .platform
+            .display_scale(g.placement.as_ref().map(WindowPlacement::position))?;
+        resolve_boot(g, scale, |w| self.platform.clamp_window_geometry(w))
     }
 
     /// Read live state and write it back to config. Called at teardown before
     /// any thread-join that could hang.
-    pub fn persist(&self) -> Result<(), WindowStateError> {
-        let was_max_before_fs =
-            jfn_playback::browser_sink::jfn_playback_was_maximized_before_fullscreen();
+    pub fn persist(&self, screen: ScreenMode) -> Result<(), WindowStateError> {
         if let Some(g) = geometry_to_persist(
-            self.source(),
+            self.platform.window_owner().source(),
             jfn_config::window_geometry(),
-            was_max_before_fs,
+            matches!(
+                screen,
+                ScreenMode::Fullscreen {
+                    was_maximized: true
+                }
+            ),
         )? {
             jfn_config::set_window_geometry(g);
         }
@@ -89,20 +82,17 @@ fn resolve_boot(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum BootGeometryError {
     #[error(transparent)]
+    DisplayScale(#[from] PlatformError),
+    #[error(transparent)]
     Size(#[from] Unrepresentable),
-    #[error("not clamped on-screen: {error}")]
+    #[error("{unclamped:?} not clamped on-screen: {error}")]
     Clamp {
         error: ClampError,
         unclamped: BootGeometry,
     },
-}
-
-pub fn controller() -> &'static WindowGeometryController {
-    static CONTROLLER: OnceLock<WindowGeometryController> = OnceLock::new();
-    CONTROLLER.get_or_init(WindowGeometryController::new)
 }
 
 fn geometry_to_persist(

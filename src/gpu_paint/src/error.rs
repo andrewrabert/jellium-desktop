@@ -1,16 +1,10 @@
 use crate::FrameSize;
 use thiserror::Error;
 
-/// This surface can no longer present; the caller should abandon it.
+/// The surface can no longer present, so its owner must drop it.
 ///
-/// Its *existence* is the whole signal — there is no severity to interrogate,
-/// which is why it is opaque. Anything recoverable comes back as another
-/// [`crate::PresentFailed`] arm, each naming what its producer still owes: a
-/// stale, occluded or timed-out swapchain, and a shared-texture import that
-/// failed.
-///
-/// The detail below exists for the log line, and reaches callers only through
-/// `Display`.
+/// The cause is private; `Display` prints it. A failure after which the
+/// surface still works is another arm of [`crate::PresentFailed`].
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct SurfaceLost(Kind);
@@ -19,6 +13,21 @@ pub struct SurfaceLost(Kind);
 pub enum Kind {
     #[error("no usable adapter available")]
     NoAdapter,
+    #[cfg(target_os = "linux")]
+    #[error("the X display's render node: {0}")]
+    RenderNode(String),
+    #[cfg(target_os = "linux")]
+    #[error("{query}: {source}")]
+    DeviceQuery {
+        query: &'static str,
+        source: ash::vk::Result,
+    },
+    #[cfg(target_os = "linux")]
+    #[error("device open failed: {0}")]
+    DeviceOpen(#[from] wgpu_hal::DeviceError),
+    #[cfg(windows)]
+    #[error("adapter description: {0}")]
+    AdapterDescription(#[from] windows::core::Error),
     #[error("device request failed: {0}")]
     DeviceRequest(#[from] wgpu::RequestDeviceError),
     #[error("surface creation failed: {0}")]
@@ -38,6 +47,17 @@ pub enum Kind {
         stride: u32,
         len: usize,
     },
+}
+
+#[derive(Debug, Error)]
+pub enum DeviceFailure {
+    #[error("device lost ({reason:?}): {message}")]
+    Lost {
+        reason: wgpu::DeviceLostReason,
+        message: String,
+    },
+    #[error("{0}")]
+    Uncaptured(#[from] wgpu::Error),
 }
 
 impl<E: Into<Kind>> From<E> for SurfaceLost {

@@ -3,7 +3,10 @@ use cef::*;
 use std::os::raw::c_int;
 use std::sync::Arc;
 
+use crate::cef_bool::Handling;
+use crate::cef_string::loaded_url;
 use crate::client::Inner;
+use jfn_platform_abi::PlatformError;
 
 #[derive(Clone)]
 pub struct JfnLifeSpanHandlerBuilder {
@@ -47,8 +50,16 @@ impl cef::ImplLifeSpanHandler for JfnLifeSpanHandlerBuilder {
         _extra_info: Option<&mut Option<DictionaryValue>>,
         _no_javascript_access: Option<&mut c_int>,
     ) -> c_int {
-        let url = target_url.map_or_default(std::string::ToString::to_string);
-        i32::from(crate::client::Inner::on_before_popup(&url))
+        match loaded_url(target_url) {
+            Ok(Some(url)) => self.inner.open_outside(&url),
+            Ok(None) => {}
+            Err(e) => self
+                .inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("browser popup", e)),
+        }
+        Handling::Handled.into()
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_life_span_handler_t {

@@ -31,7 +31,7 @@ impl NavigationPresented {
 
 #[derive(Clone, Debug)]
 pub enum WebEvent {
-    ProbeFinished { cycle: u64, base: Option<String> },
+    ProbeFinished { cycle: u64, base: Option<url::Url> },
     NavigationFailed(Navigation),
     FramePresented(NavigationPresented),
 }

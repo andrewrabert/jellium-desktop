@@ -1,9 +1,8 @@
 //! Test whether the GPU stack can import a GBM-allocated dmabuf as an EGL
 //! image and bind it to a GL texture.
 //!
-//! Run once during Wayland init to decide
-//! whether CEF's shared-texture path will work; if not, we fall back to
-//! software CEF rendering.
+//! Run once during platform init to decide
+//! whether CEF's shared-texture path will work.
 //!
 //! libEGL, libX11, and libgbm are all dlopened so the binary keeps no link
 //! dependency on them (the X11 case only fires when CEF runs under
@@ -12,9 +11,10 @@
 use crate::egl;
 use drm_fourcc::DrmFourcc;
 use libloading::Library;
+use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
@@ -23,6 +23,9 @@ use std::ptr;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_NO_ERROR: c_uint = 0;
 const GBM_BO_USE_RENDERING: u32 = 0x0002;
+
+const DMA_BUF_IMPORT: &str = "EGL_EXT_image_dma_buf_import";
+const SURFACELESS_CONTEXT: &str = "EGL_KHR_surfaceless_context";
 
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
 const EGL_LINUX_DRM_FOURCC_EXT: egl::Int = 0x3271;
@@ -55,47 +58,31 @@ type FnEglCreateImageKhr = unsafe extern "C" fn(
 ) -> *mut c_void;
 type FnEglDestroyImageKhr = unsafe extern "C" fn(egl::EGLDisplay, *mut c_void) -> c_uint;
 
-/// Returns true if a GBM-allocated ARGB8888 dmabuf can be imported as an EGL
+/// Whether a GBM-allocated ARGB8888 dmabuf can be imported as an EGL
 /// image and bound to a GL texture on the EGL display CEF will use.
 ///
 /// The
 /// `ozone_platform` selects which display type to test (`"wayland"` uses the
 /// passed `wayland_egl_dpy`; anything else opens an `XWayland` display).
 ///
-/// When libgbm or the DRM render node is unavailable the probe returns true
-/// (assume supported) — same fallback the C++ version used, so the platform
-/// can opt into shared textures and let Chromium fail loudly if the runtime
-/// stack disagrees.
+/// A display that advertises no dmabuf import, offers no config to test with or
+/// names no DRM render node answers no, as does one that refuses the image.
 ///
 /// `wayland_egl_dpy` may be NULL when `ozone_platform != "wayland"`.
 ///
+/// # Errors
+/// The operation that failed before the question could be answered.
+///
 /// # Safety
-/// `ozone_platform` must be NUL-terminated or null. `wayland_egl_dpy`
-/// must be a live `*mut wl_display` when `ozone_platform == "wayland"`.
+/// `wayland_egl_dpy` must be a live `EGLDisplay` when
+/// `ozone_platform == "wayland"`.
 pub unsafe fn jfn_wl_dmabuf_probe(
-    ozone_platform: *const c_char,
+    ozone: &str,
     wayland_egl_dpy: *mut c_void,
-) -> bool {
-    let ozone = if ozone_platform.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(ozone_platform) }
-            .to_str()
-            .unwrap_or_default()
-    };
-    match probe(ozone, wayland_egl_dpy) {
-        Ok(b) => b,
-        Err(msg) => {
-            tracing::warn!("dmabuf probe: {}", msg);
-            false
-        }
-    }
-}
-
-fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
+) -> Result<bool, String> {
     let egl = egl::load()?;
 
-    // The X11 case owns its connection and the EGL display on it; dropping
+    // The X11 case owns its connection and the EGL display on it; closing
     // this terminates the display and closes the connection.
     let x11;
     let display = if ozone == "wayland" {
@@ -118,6 +105,17 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
     };
 
     let result = (|| -> Result<bool, String> {
+        let extensions = egl
+            .query_string(Some(display), khronos_egl::EXTENSIONS)
+            .map_err(|e| format!("eglQueryString failed: {e}"))?
+            .to_str()
+            .map_err(|e| format!("EGL extension list: {e}"))?;
+        let advertised = |name: &str| extensions.split_ascii_whitespace().any(|e| e == name);
+        if !advertised(DMA_BUF_IMPORT) {
+            tracing::info!("dmabuf probe: {DMA_BUF_IMPORT} is not advertised");
+            return Ok(false);
+        }
+
         egl.bind_api(khronos_egl::OPENGL_ES_API)
             .map_err(|e| format!("eglBindAPI failed: {e}"))?;
 
@@ -132,7 +130,8 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
             .choose_first_config(display, &cfg_attrs)
             .map_err(|e| format!("eglChooseConfig failed: {e}"))?
         else {
-            return Err("no suitable EGL config".to_string());
+            tracing::info!("dmabuf probe: no suitable EGL config");
+            return Ok(false);
         };
 
         let ctx_attrs = [khronos_egl::CONTEXT_CLIENT_VERSION, 2, khronos_egl::NONE];
@@ -147,47 +146,45 @@ fn probe(ozone: &str, wayland_egl_dpy: *mut c_void) -> Result<bool, String> {
             1,
             khronos_egl::NONE,
         ];
-        // A pbuffer may legitimately be unavailable; a surfaceless context
-        // still makes current on drivers that advertise
-        // EGL_KHR_surfaceless_context.
-        let pbuf = egl.create_pbuffer_surface(display, config, &pb_attrs).ok();
-
-        // Teardown runs on both paths; a failure in it is reported and does
-        // not replace the probe's own answer.
-        let release = || {
-            if let Some(pbuf) = pbuf
-                && let Err(e) = egl.destroy_surface(display, pbuf)
-            {
-                tracing::warn!("dmabuf probe: eglDestroySurface failed: {e}");
-            }
-            if let Err(e) = egl.destroy_context(display, ctx) {
-                tracing::warn!("dmabuf probe: eglDestroyContext failed: {e}");
-            }
+        let pbuf = if advertised(SURFACELESS_CONTEXT) {
+            None
+        } else {
+            Some(
+                egl.create_pbuffer_surface(display, config, &pb_attrs)
+                    .map_err(|e| format!("eglCreatePbufferSurface failed: {e}"))?,
+            )
         };
 
-        if let Err(e) = egl.make_current(display, pbuf, pbuf, Some(ctx)) {
-            release();
-            return Err(format!("eglMakeCurrent failed: {e}"));
-        }
+        egl.make_current(display, pbuf, pbuf, Some(ctx))
+            .map_err(|e| format!("eglMakeCurrent failed: {e}"))?;
 
         let gl_result = run_gl_test(&egl, display);
 
-        if let Err(e) = egl.make_current(display, None, None, None) {
-            tracing::warn!("dmabuf probe: releasing the context failed: {e}");
-        }
-        release();
+        let uncurrent = egl
+            .make_current(display, None, None, None)
+            .map_err(|e| format!("releasing the context failed: {e}"));
+        let surface = pbuf.map_or(Ok(()), |pbuf| {
+            egl.destroy_surface(display, pbuf)
+                .map_err(|e| format!("eglDestroySurface failed: {e}"))
+        });
+        let context = egl
+            .destroy_context(display, ctx)
+            .map_err(|e| format!("eglDestroyContext failed: {e}"));
 
-        gl_result
+        let importable = gl_result?;
+        uncurrent.and(surface).and(context)?;
+        Ok(importable)
     })();
 
-    drop(x11);
-
-    match &result {
-        Ok(true) => tracing::info!("dmabuf probe: GBM -> EGL -> GL import OK"),
-        Ok(false) => tracing::warn!("dmabuf probe: ARGB8888 dmabuf import failed"),
-        Err(e) => tracing::warn!("dmabuf probe: {}", e),
+    let closed = x11.map_or(Ok(()), egl::X11Display::close);
+    let importable = result?;
+    closed?;
+    if importable {
+        tracing::info!("dmabuf probe: GBM -> EGL -> GL import OK");
+    } else {
+        tracing::info!("dmabuf probe: ARGB8888 dmabuf import is unsupported");
     }
-    result
+    Ok(importable)
 }
 
 fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
@@ -199,18 +196,17 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     let create_image = get_gl::<FnEglCreateImageKhr>(egl, "eglCreateImageKHR")?;
     let destroy_image = get_gl::<FnEglDestroyImageKhr>(egl, "eglDestroyImageKHR")?;
 
-    let Ok(gbm_lib) = (unsafe { Library::new("libgbm.so.1") }) else {
-        tracing::warn!("dmabuf probe: libgbm not available, assuming supported");
-        return Ok(true);
-    };
-    let Some(gbm) = GbmFns::load(&gbm_lib) else {
-        tracing::warn!("dmabuf probe: libgbm missing symbols, assuming supported");
-        return Ok(true);
-    };
+    let gbm_lib =
+        unsafe { Library::new("libgbm.so.1") }.map_err(|e| format!("libgbm not available: {e}"))?;
+    let gbm = GbmFns::load(&gbm_lib).map_err(|e| format!("libgbm lacks a symbol: {e}"))?;
 
-    let Some(drm_fd) = find_drm_node(egl, display).or_else(open_legacy_node) else {
-        tracing::warn!("dmabuf probe: no DRM render node, assuming supported");
-        return Ok(true);
+    let render_node = match find_drm_node(egl, display)? {
+        Some(fd) => Some(fd),
+        None => open_legacy_node()?,
+    };
+    let Some(drm_fd) = render_node else {
+        tracing::info!("dmabuf probe: no DRM render node");
+        return Ok(false);
     };
 
     let device = unsafe { (gbm.create_device)(drm_fd.as_raw_fd()) };
@@ -264,8 +260,8 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                 )
             };
             if image.is_null() {
-                tracing::warn!(
-                    "dmabuf probe: eglCreateImageKHR failed ({:?})",
+                tracing::info!(
+                    "dmabuf probe: eglCreateImageKHR refused the buffer ({:?})",
                     egl.get_error()
                 );
                 Ok(false)
@@ -276,16 +272,15 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                     bind_tex(GL_TEXTURE_2D, tex);
                     img_target(GL_TEXTURE_2D, image);
                     let err = get_err();
-                    let ok = err == GL_NO_ERROR;
-                    if !ok {
-                        tracing::warn!(
-                            "dmabuf probe: glEGLImageTargetTexture2DOES failed (0x{:x})",
-                            err
-                        );
-                    }
                     del_tex(1, &raw const tex);
-                    destroy_image(display.as_ptr(), image);
-                    Ok(ok)
+                    let destroyed = destroy_image(display.as_ptr(), image);
+                    if err != GL_NO_ERROR {
+                        Err(format!("glEGLImageTargetTexture2DOES failed (0x{err:x})"))
+                    } else if destroyed == 0 {
+                        Err(format!("eglDestroyImageKHR failed ({:?})", egl.get_error()))
+                    } else {
+                        Ok(true)
+                    }
                 }
             }
         },
@@ -309,50 +304,48 @@ struct GbmFns {
 }
 
 impl GbmFns {
-    fn load(lib: &Library) -> Option<Self> {
+    fn load(lib: &Library) -> Result<Self, libloading::Error> {
         unsafe {
-            Some(Self {
-                create_device: *lib.get::<FnGbmCreateDevice>(b"gbm_create_device\0").ok()?,
-                device_destroy: *lib
-                    .get::<FnGbmDeviceDestroy>(b"gbm_device_destroy\0")
-                    .ok()?,
-                bo_create: *lib.get::<FnGbmBoCreate>(b"gbm_bo_create\0").ok()?,
-                bo_destroy: *lib.get::<FnGbmBoDestroy>(b"gbm_bo_destroy\0").ok()?,
-                bo_get_fd: *lib.get::<FnGbmBoGetFd>(b"gbm_bo_get_fd\0").ok()?,
-                bo_get_stride: *lib.get::<FnGbmBoGetStride>(b"gbm_bo_get_stride\0").ok()?,
+            Ok(Self {
+                create_device: *lib.get::<FnGbmCreateDevice>(b"gbm_create_device\0")?,
+                device_destroy: *lib.get::<FnGbmDeviceDestroy>(b"gbm_device_destroy\0")?,
+                bo_create: *lib.get::<FnGbmBoCreate>(b"gbm_bo_create\0")?,
+                bo_destroy: *lib.get::<FnGbmBoDestroy>(b"gbm_bo_destroy\0")?,
+                bo_get_fd: *lib.get::<FnGbmBoGetFd>(b"gbm_bo_get_fd\0")?,
+                bo_get_stride: *lib.get::<FnGbmBoGetStride>(b"gbm_bo_get_stride\0")?,
             })
         }
     }
 }
 
-fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
-    let node = egl::render_node_path(egl, display)?;
+fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Result<Option<OwnedFd>, String> {
+    let Some(node) = egl::render_node_path(egl, display) else {
+        return Ok(None);
+    };
     let fd = open(
         node.as_c_str(),
         OFlag::O_RDWR | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .inspect_err(|e| {
-        tracing::warn!(
-            "dmabuf probe: opening render node {}: {e}",
-            node.to_string_lossy()
-        );
-    })
-    .ok()?;
+    .map_err(|e| format!("opening render node {}: {e}", node.to_string_lossy()))?;
     tracing::info!("dmabuf probe using render node: {}", node.to_string_lossy());
-    Some(fd)
+    Ok(Some(fd))
 }
 
-fn open_legacy_node() -> Option<OwnedFd> {
-    (128..136).find_map(|i| {
+fn open_legacy_node() -> Result<Option<OwnedFd>, String> {
+    for i in 128..136 {
         let path = format!("/dev/dri/renderD{i}");
-        open(
+        match open(
             path.as_str(),
             OFlag::O_RDWR | OFlag::O_CLOEXEC,
             Mode::empty(),
-        )
-        .ok()
-    })
+        ) {
+            Ok(fd) => return Ok(Some(fd)),
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(format!("opening render node {path}: {e}")),
+        }
+    }
+    Ok(None)
 }
 
 fn get_gl<T>(egl: &egl::Egl, name: &str) -> Result<T, String> {

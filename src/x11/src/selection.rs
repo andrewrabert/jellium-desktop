@@ -4,14 +4,36 @@
 //! window: the selection events an owner receives are delivered without an
 //! event mask, and the input thread is the only one polling that connection.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use xcb::{Xid, XidNew, x};
 
-use jfn_platform_abi::OnText;
+use jfn_platform_abi::{OnText, PlatformError};
 
-use crate::x11_state::Atoms;
+use crate::x11_state::{Atoms, HostServices};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SelectionError {
+    #[error("the host screen is gone")]
+    ScreenMissing,
+    #[error("the selections are not installed yet")]
+    NotInstalled,
+    #[error("the server did not honour the selection owner")]
+    OwnerRefused,
+    #[error("selection request: {0:?}")]
+    Request(#[from] xcb::Error),
+    #[error("selection request: {0:?}")]
+    Refused(#[from] xcb::ProtocolError),
+    #[error("selection connection: {0:?}")]
+    Connection(#[from] xcb::ConnError),
+    #[error("{0} bytes of selected text exceed the server's maximum request")]
+    TooLarge(usize),
+    #[error("the selection is only offered incrementally")]
+    Incremental,
+    #[error("the selected text is not UTF-8: {0}")]
+    NotUtf8(#[from] std::string::FromUtf8Error),
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -51,27 +73,17 @@ pub struct Selections {
     pending: Mutex<Option<Pending>>,
 }
 
-static SELECTIONS: OnceLock<Selections> = OnceLock::new();
-
-/// The served selections, `None` until the input thread created them.
-pub fn selections() -> Option<&'static Selections> {
-    SELECTIONS.get()
-}
-
-/// Creates the selections once, on the input thread's connection.
-pub fn install(conn: &Arc<xcb::Connection>, screen_num: i32) {
-    let Some(selections) = Selections::new(conn, screen_num) else {
-        return;
-    };
-    drop(SELECTIONS.set(selections));
-}
-
 impl Selections {
     /// Creates the selection-owner window on `conn`.
-    pub(crate) fn new(conn: &Arc<xcb::Connection>, screen_num: i32) -> Option<Self> {
-        let atoms = crate::x11_state::host()?.atoms;
+    pub(crate) fn new(
+        conn: &Arc<xcb::Connection>,
+        host: &HostServices,
+    ) -> Result<Self, SelectionError> {
         let setup = conn.get_setup();
-        let screen = setup.roots().nth(screen_num.max(0) as usize)?;
+        let screen = setup
+            .roots()
+            .nth(host.screen.into())
+            .ok_or(SelectionError::ScreenMissing)?;
         let owner: x::Window = conn.generate_id();
         let cookie = conn.send_request_checked(&x::CreateWindow {
             depth: x::COPY_FROM_PARENT as u8,
@@ -86,11 +98,11 @@ impl Selections {
             visual: x::COPY_FROM_PARENT,
             value_list: &[],
         });
-        conn.check_request(cookie).ok()?;
-        Some(Self {
+        conn.check_request(cookie)?;
+        Ok(Self {
             conn: Arc::clone(conn),
             owner,
-            atoms,
+            atoms: host.atoms,
             stored: Mutex::new([None, None]),
             pending: Mutex::new(None),
         })
@@ -100,7 +112,7 @@ impl Selections {
     ///
     /// A `SetSelectionOwner` the server did not honour leaves the previous
     /// owner and the previous contents.
-    pub(crate) fn write_text(&self, kind: Kind, text: &str) {
+    pub(crate) fn write_text(&self, kind: Kind, text: &str) -> Result<(), SelectionError> {
         let selection = kind.atom(&self.atoms);
         self.conn.send_request(&x::SetSelectionOwner {
             owner: self.owner,
@@ -108,32 +120,28 @@ impl Selections {
             time: x::CURRENT_TIME,
         });
         let cookie = self.conn.send_request(&x::GetSelectionOwner { selection });
-        drop(self.conn.flush());
-        let Ok(reply) = self.conn.wait_for_reply(cookie) else {
-            return;
-        };
-        if reply.owner() != self.owner {
-            return;
+        if self.conn.wait_for_reply(cookie)?.owner() != self.owner {
+            return Err(SelectionError::OwnerRefused);
         }
         self.stored.lock()[kind.slot()] = Some(text.to_owned());
+        Ok(())
     }
 
     /// Converts the selection to `UTF8_STRING`.
     ///
-    /// `on_done` fires with `None` for an unowned selection, a refused
-    /// conversion, and an `INCR` reply.
+    /// `on_done` fires with `None` for an unowned selection and a refused
+    /// conversion.
     /// A second read supersedes the first, resolving it with `None`.
-    pub(crate) fn read_text_async(&self, kind: Kind, on_done: OnText) {
+    pub(crate) fn read_text_async(
+        &self,
+        kind: Kind,
+        on_done: OnText,
+    ) -> Result<(), SelectionError> {
         let selection = kind.atom(&self.atoms);
         let cookie = self.conn.send_request(&x::GetSelectionOwner { selection });
-        drop(self.conn.flush());
-        let owned = self
-            .conn
-            .wait_for_reply(cookie)
-            .is_ok_and(|reply| reply.owner() != x::Window::none());
-        if !owned {
+        if self.conn.wait_for_reply(cookie)?.owner() == x::Window::none() {
             on_done(None);
-            return;
+            return Ok(());
         }
         let superseded = self.pending.lock().replace(Pending { on_done });
         if let Some(superseded) = superseded {
@@ -146,17 +154,20 @@ impl Selections {
             property: x::Atom::new(self.atoms.jfn_selection),
             time: x::CURRENT_TIME,
         });
-        drop(self.conn.flush());
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Answers `TARGETS`, `TIMESTAMP`, `UTF8_STRING`, `STRING`, `TEXT` and
     /// `text/plain;charset=utf-8`.
     ///
-    /// A request naming any other target, and one whose value exceeds the
-    /// connection's maximum request length, is refused with a
-    /// `SelectionNotify` naming no property.
-    pub(crate) fn on_selection_request(&self, ev: &x::SelectionRequestEvent) {
-        let property = self.answer(ev).unwrap_or(x::ATOM_NONE);
+    /// A request naming any other target is refused with a `SelectionNotify`
+    /// naming no property.
+    pub(crate) fn on_selection_request(
+        &self,
+        ev: &x::SelectionRequestEvent,
+    ) -> Result<(), SelectionError> {
+        let property = self.answer(ev)?.unwrap_or(x::ATOM_NONE);
         self.conn.send_request(&x::SendEvent {
             propagate: false,
             destination: x::SendEventDest::Window(ev.requestor()),
@@ -169,18 +180,23 @@ impl Selections {
                 property,
             ),
         });
-        drop(self.conn.flush());
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// The property the answer was written into, or `None` for a refusal.
-    fn answer(&self, ev: &x::SelectionRequestEvent) -> Option<x::Atom> {
+    fn answer(&self, ev: &x::SelectionRequestEvent) -> Result<Option<x::Atom>, SelectionError> {
         let property = if ev.property() == x::ATOM_NONE {
             ev.target()
         } else {
             ev.property()
         };
-        let kind = self.kind_of(ev.selection())?;
-        let text = self.stored.lock()[kind.slot()].clone()?;
+        let Some(kind) = self.kind_of(ev.selection()) else {
+            return Ok(None);
+        };
+        let Some(text) = self.stored.lock()[kind.slot()].clone() else {
+            return Ok(None);
+        };
         let target = ev.target();
         if target == x::Atom::new(self.atoms.targets) {
             let targets: [u32; 6] = [
@@ -191,18 +207,16 @@ impl Selections {
                 self.atoms.text,
                 self.atoms.text_plain_utf8,
             ];
-            self.put(ev.requestor(), property, x::ATOM_ATOM, 32, &targets)?;
-            return Some(property);
+            return self.put(ev.requestor(), property, x::ATOM_ATOM, 32, &targets);
         }
         if target == x::Atom::new(self.atoms.timestamp) {
-            self.put(
+            return self.put(
                 ev.requestor(),
                 property,
                 x::ATOM_INTEGER,
                 32,
                 &[x::CURRENT_TIME],
-            )?;
-            return Some(property);
+            );
         }
         let text_targets = [
             self.atoms.utf8_string,
@@ -211,14 +225,11 @@ impl Selections {
             self.atoms.text_plain_utf8,
         ];
         if !text_targets.contains(&target.resource_id()) {
-            return None;
+            return Ok(None);
         }
-        self.put(ev.requestor(), property, target, 8, text.as_bytes())?;
-        Some(property)
+        self.put(ev.requestor(), property, target, 8, text.as_bytes())
     }
 
-    /// Writes one property, refusing a value the connection cannot carry in a
-    /// single request rather than starting an `INCR` transfer.
     fn put<T: x::PropEl>(
         &self,
         window: x::Window,
@@ -226,12 +237,12 @@ impl Selections {
         type_: x::Atom,
         format: u8,
         data: &[T],
-    ) -> Option<()> {
+    ) -> Result<Option<x::Atom>, SelectionError> {
         let units = data.len() * (format as usize / 8);
         // The request header costs a handful of words; the whole value must
         // still fit inside one request.
         if units / 4 + 8 > self.conn.get_maximum_request_length() as usize {
-            return None;
+            return Err(SelectionError::TooLarge(units));
         }
         let cookie = self.conn.send_request_checked(&x::ChangeProperty {
             mode: x::PropMode::Replace,
@@ -240,22 +251,31 @@ impl Selections {
             r#type: type_,
             data,
         });
-        self.conn.check_request(cookie).ok()
+        match self.conn.check_request(cookie) {
+            Ok(()) => Ok(Some(property)),
+            Err(xcb::ProtocolError::X(x::Error::Window(_), _)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    pub(crate) fn on_selection_notify(&self, ev: &x::SelectionNotifyEvent) {
+    pub(crate) fn on_selection_notify(
+        &self,
+        ev: &x::SelectionNotifyEvent,
+    ) -> Result<(), SelectionError> {
         let Some(pending) = self.pending.lock().take() else {
-            return;
+            return Ok(());
         };
-        if ev.property() == x::ATOM_NONE {
-            (pending.on_done)(None);
-            return;
-        }
-        (pending.on_done)(self.take_property(ev.property()).as_deref());
+        let text = if ev.property() == x::ATOM_NONE {
+            None
+        } else {
+            self.take_property(ev.property())?
+        };
+        (pending.on_done)(text.as_deref());
+        Ok(())
     }
 
     /// Reads and deletes the property a conversion was delivered into.
-    fn take_property(&self, property: x::Atom) -> Option<String> {
+    fn take_property(&self, property: x::Atom) -> Result<Option<String>, SelectionError> {
         let cookie = self.conn.send_request(&x::GetProperty {
             delete: true,
             window: self.owner,
@@ -264,12 +284,12 @@ impl Selections {
             long_offset: 0,
             long_length: u32::MAX / 4,
         });
-        let reply = self.conn.wait_for_reply(cookie).ok()?;
+        let reply = self.conn.wait_for_reply(cookie)?;
         if reply.r#type() == x::Atom::new(self.atoms.incr) {
-            return None;
+            return Err(SelectionError::Incremental);
         }
-        let text = String::from_utf8(reply.value::<u8>().to_vec()).ok()?;
-        (!text.is_empty()).then_some(text)
+        let text = String::from_utf8(reply.value::<u8>().to_vec())?;
+        Ok((!text.is_empty()).then_some(text))
     }
 
     /// Drops the stored text for the selection another client took.
@@ -300,19 +320,14 @@ impl Selections {
     }
 }
 
-pub struct X11Primary;
-
-impl jfn_platform_abi::PrimarySelection for X11Primary {
-    fn read_text_async(&self, on_done: OnText) {
-        match selections() {
-            Some(selections) => selections.read_text_async(Kind::Primary, on_done),
-            None => on_done(None),
-        }
+impl jfn_platform_abi::PrimarySelection for Selections {
+    fn read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
+        self.read_text_async(Kind::Primary, on_done)
+            .map_err(|e| PlatformError::new("X11 primary selection read", e))
     }
 
-    fn write_text(&self, text: &str) {
-        if let Some(selections) = selections() {
-            selections.write_text(Kind::Primary, text);
-        }
+    fn write_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.write_text(Kind::Primary, text)
+            .map_err(|e| PlatformError::new("X11 primary selection write", e))
     }
 }

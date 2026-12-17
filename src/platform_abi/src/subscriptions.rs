@@ -1,8 +1,7 @@
-//! Scoped registrations for platform window and decoration wakeups.
+//! Scoped registrations for platform window wakeups.
 //! Publishers release the registry lock before invoking a recipient.
 
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -19,47 +18,33 @@ impl Callback {
     }
 }
 
-#[derive(Default)]
-struct Registry {
-    next_id: u64,
-    callbacks: BTreeMap<u64, Arc<Callback>>,
-}
-
 /// A set of independent registrations, including duplicate callback functions.
-#[derive(Default)]
+/// Clones share one set.
+#[derive(Clone, Default)]
 pub struct Subscribers {
-    registry: Arc<Mutex<Registry>>,
+    registry: Arc<Mutex<Vec<Arc<Callback>>>>,
 }
 
 impl Subscribers {
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn subscribe(&self, callback: impl Fn() + Send + Sync + 'static) -> Subscription {
+    pub fn subscribe(&self, callback: impl Fn() + Send + Sync + 'static) -> Subscription {
         let callback = Arc::new(Callback {
             active: AtomicBool::new(true),
             call: Box::new(callback),
         });
-        let mut registry = self.registry.lock();
-        // Exhausting IDs must never replace an existing registration.
-        #[allow(clippy::expect_used)]
-        let id = registry
-            .next_id
-            .checked_add(1)
-            .expect("notification IDs exhausted");
-        registry.next_id = id;
-        registry.callbacks.insert(id, Arc::clone(&callback));
-        drop(registry);
+        self.registry.lock().push(Arc::clone(&callback));
         Subscription {
-            id,
             callback,
             registry: Arc::downgrade(&self.registry),
         }
     }
 
-    pub(crate) fn notify(&self) {
-        let callbacks: Vec<_> = self.registry.lock().callbacks.values().cloned().collect();
+    pub fn notify(&self) {
+        let callbacks: Vec<_> = self.registry.lock().clone();
         for callback in callbacks {
             callback.invoke();
         }
@@ -73,16 +58,17 @@ impl Subscribers {
 /// native resources must additionally serialize revocation with their work.
 #[must_use = "dropping the subscription unregisters its callback"]
 pub struct Subscription {
-    id: u64,
     callback: Arc<Callback>,
-    registry: Weak<Mutex<Registry>>,
+    registry: Weak<Mutex<Vec<Arc<Callback>>>>,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.callback.active.store(false, Ordering::Release);
         if let Some(registry) = self.registry.upgrade() {
-            registry.lock().callbacks.remove(&self.id);
+            registry
+                .lock()
+                .retain(|callback| !Arc::ptr_eq(callback, &self.callback));
         }
     }
 }

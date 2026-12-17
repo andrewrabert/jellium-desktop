@@ -26,7 +26,8 @@ struct Registry {
 }
 
 /// A set of independent registrations, including duplicate callback functions.
-#[derive(Default)]
+/// Clones share one set.
+#[derive(Clone, Default)]
 pub struct Subscribers {
     registry: Arc<Mutex<Registry>>,
 }

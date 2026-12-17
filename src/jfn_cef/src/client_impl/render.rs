@@ -3,8 +3,10 @@ use cef::*;
 use std::os::raw::c_int;
 use std::sync::Arc;
 
+use crate::cef_bool::CefBool;
 use crate::client::Inner;
-use crate::platform_ops;
+use crate::select_popup::ViewPoint;
+use jfn_platform_abi::{JfnRect, PlatformError};
 
 #[derive(Clone)]
 pub struct JfnRenderHandlerBuilder {
@@ -38,9 +40,11 @@ impl cef::ImplRenderHandler for JfnRenderHandlerBuilder {
         _browser: Option<&mut Browser>,
         screen_info: Option<&mut ScreenInfo>,
     ) -> c_int {
-        let Some(si) = screen_info else { return 0 };
+        let Some(si) = screen_info else {
+            return CefBool::False.into();
+        };
         let Some((scale, w, h)) = self.inner.screen_info_values() else {
-            return 0;
+            return CefBool::False.into();
         };
         si.device_scale_factor = scale.as_f32();
         si.rect = Rect {
@@ -50,14 +54,16 @@ impl cef::ImplRenderHandler for JfnRenderHandlerBuilder {
             height: h,
         };
         si.available_rect = si.rect.clone();
-        1
+        CefBool::True.into()
     }
     fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
-        self.inner.on_popup_show(show != 0);
+        self.inner
+            .on_popup_show(CefBool::from(show) == CefBool::True);
     }
     fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
         let Some(r) = rect else { return };
-        self.inner.on_popup_size(r.x, r.y, r.width, r.height);
+        self.inner
+            .on_popup_size(ViewPoint { x: r.x, y: r.y }, r.width, r.height);
     }
     fn on_paint(
         &self,
@@ -72,11 +78,17 @@ impl cef::ImplRenderHandler for JfnRenderHandlerBuilder {
         let is_popup = match kind {
             sys::cef_paint_element_type_t::PET_POPUP => true,
             sys::cef_paint_element_type_t::PET_VIEW => false,
-            _ => return,
+            kind => {
+                self.inner.surface().platform().failed(PlatformError::new(
+                    "browser paint",
+                    format!("CEF painted an unknown element {kind:?}"),
+                ));
+                return;
+            }
         };
-        let rects: Vec<platform_ops::JfnRect> = dirty_rects.map_or_default(|d| {
+        let rects: Vec<JfnRect> = dirty_rects.map_or_default(|d| {
             d.iter()
-                .map(|r| platform_ops::JfnRect {
+                .map(|r| JfnRect {
                     x: r.x,
                     y: r.y,
                     w: r.width,
@@ -97,9 +109,21 @@ impl cef::ImplRenderHandler for JfnRenderHandlerBuilder {
         let is_popup = match kind {
             sys::cef_paint_element_type_t::PET_POPUP => true,
             sys::cef_paint_element_type_t::PET_VIEW => false,
-            _ => return,
+            kind => {
+                self.inner.surface().platform().failed(PlatformError::new(
+                    "browser paint",
+                    format!("CEF painted an unknown element {kind:?}"),
+                ));
+                return;
+            }
         };
-        let Some(info) = info else { return };
+        let Some(info) = info else {
+            self.inner.surface().platform().failed(PlatformError::new(
+                "browser accelerated paint",
+                "CEF described no frame",
+            ));
+            return;
+        };
         self.inner.on_accelerated_paint(is_popup, info);
     }
 

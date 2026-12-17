@@ -1,41 +1,48 @@
 use std::ffi::c_int;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Sleep;
 use x11rb::connection::Connection;
-use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
+use x11rb::errors::{ConnectError, ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::Event;
 use x11rb::protocol::shm::ConnectionExt as ShmConnectionExt;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, XIEventMask};
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt as XprotoConnectionExt, CreateGCAux, CreateWindowAux,
-    EventMask, GrabMode, GrabStatus, ImageFormat, StackMode, WindowClass,
+    Colormap, ConfigureWindowAux, ConnectionExt as XprotoConnectionExt, CreateGCAux,
+    CreateWindowAux, EventMask, Gcontext, GrabMode, GrabStatus, ImageFormat, Keysym, StackMode,
+    Visualid, Window as XWindow, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 use jfn_linux_util::menu::{MenuInputEvent, MenuPoint, MenuSpawnError, SoftwareMenu};
 use jfn_platform_abi::{
-    Generation, MENU_DISMISSED, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
-    MenuPaint, MenuPlacement, MenuRequest, MenuShutdownError, PhysicalSize, PopupSurface,
-    Unrepresentable, WindowBasis, WindowPoint,
+    DetachError, Generation, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
+    MenuOutcome, MenuPaint, MenuPlacement, MenuRequest, MenuShutdownError, PhysicalSize,
+    PopupSurface, Unrepresentable, WindowBasis, WindowPoint,
 };
+use jfn_playback::Shutdown;
 
-use crate::conn_source::X11Source;
-use crate::shm::{shm_alloc, shm_free};
-use crate::x11_state::ShmBuffer;
+use crate::conn_source::{X11Source, X11SourceError};
+use crate::shm::{ShmError, shm_alloc, shm_free};
+use crate::x11_state::{AlreadyInitialized, HostServices, PaintServices, ShmBuffer};
 
 // Preserve the former 40 × 5 ms failure bound, without periodic retries.
 const GRAB_WAIT: Duration = Duration::from_millis(200);
 
-static MENU: OnceLock<SoftwareMenu> = OnceLock::new();
+struct X11Menu {
+    engine: Arc<SoftwareMenu>,
+    popup: Arc<X11PopupSurface>,
+    thread: Mutex<Option<JoinHandle<Result<(), PopupError>>>>,
+}
 
 #[derive(Debug, thiserror::Error)]
 enum BuildError {
-    #[error("no host services, paint services, published parent or screen")]
+    #[error("the host window's screen is not on the menu's display connection")]
     NoMenuSite,
     #[error(transparent)]
     Anchor(#[from] Unrepresentable),
@@ -54,92 +61,155 @@ enum BuildError {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum PresentError {
-    #[error("no shared memory buffer")]
-    Shm,
-    #[error(transparent)]
-    Connection(#[from] ConnectionError),
+enum PopupError {
+    #[error("X11 connection: {0}")]
+    Connect(#[from] ConnectError),
+    #[error("runtime or socket: {0}")]
+    Runtime(#[from] std::io::Error),
+    #[error("events: {0}")]
+    Source(#[from] X11SourceError),
+    #[error("window: {0}")]
+    Build(#[from] BuildError),
+    #[error("pixels: {0}")]
+    Shm(#[from] ShmError),
+    #[error("{got} bytes of menu pixels do not fill {want}")]
+    PixelCount { got: usize, want: usize },
+    #[error("request: {0}")]
+    Request(#[from] ConnectionError),
+    #[error("reply: {0}")]
+    Reply(#[from] ReplyError),
+    #[error("the server refused the menu's grab: {0:?}")]
+    GrabRefused(GrabStatus),
+    #[error("another client kept its grab for {wait:?}", wait = GRAB_WAIT)]
+    GrabContended,
+}
+
+/// The context menu, running between [`Self::start`] and the cleanup.
+#[derive(Default)]
+pub struct X11MenuHost {
+    menu: OnceLock<X11Menu>,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum QueueError {
-    #[error("popup thread not running")]
-    NotRunning,
-    #[error("popup thread gone")]
-    Gone,
+pub enum MenuStartError {
+    #[error(transparent)]
+    Spawn(#[from] MenuSpawnError),
+    #[error("menu: {0}")]
+    Started(#[from] AlreadyInitialized),
 }
 
-pub fn start() -> Result<(), MenuSpawnError> {
-    if MENU.get().is_some() {
-        return Ok(());
+impl X11MenuHost {
+    /// # Errors
+    ///
+    /// Fails when a menu thread cannot be created or the menu runs already.
+    pub fn start(
+        &self,
+        host: Arc<HostServices>,
+        paint: Arc<PaintServices>,
+        shutdown: &Shutdown,
+    ) -> Result<(), MenuStartError> {
+        let (ops, mut queued) = unbounded_channel::<Op>();
+        let popup = Arc::new(X11PopupSurface {
+            tx: Mutex::new(Some(ops)),
+            host: Arc::clone(&host),
+            shutdown: shutdown.clone(),
+        });
+        let engine = Arc::new(SoftwareMenu::spawn(
+            Arc::clone(&popup) as Arc<dyn PopupSurface>,
+            shutdown.clone(),
+        )?);
+        let thread = std::thread::Builder::new()
+            .name("jfn-x11-menu".into())
+            .spawn({
+                let (popup, engine) = (Arc::clone(&popup), Arc::clone(&engine));
+                let shutdown = shutdown.clone();
+                move || {
+                    let ended = popup_thread(&mut queued, host, paint, &engine)
+                        .inspect_err(|_| shutdown.request());
+                    popup.close(queued, &engine);
+                    ended
+                }
+            })
+            .map_err(|source| MenuSpawnError::Thread {
+                thread: "menu popup",
+                source,
+            })?;
+        engine.warm();
+        self.menu
+            .set(X11Menu {
+                engine,
+                popup,
+                thread: Mutex::new(Some(thread)),
+            })
+            .map_err(|_| AlreadyInitialized)?;
+        Ok(())
     }
-    let surface = Arc::new(X11PopupSurface {
-        tx: Mutex::new(None),
-    });
-    spawn_popup(&surface).map_err(|source| MenuSpawnError::Thread {
-        thread: "menu popup",
-        source,
-    })?;
-    let menu = SoftwareMenu::spawn(surface)?;
-    MENU.get_or_init(|| menu).warm();
-    Ok(())
-}
 
-fn dismiss(generation: Generation) {
-    if let Some(menu) = MENU.get() {
-        menu.on_done(generation);
+    /// Ends the menu and joins its threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first menu thread that failed or panicked.
+    pub fn release(&self) -> Result<(), DetachError> {
+        let Some(menu) = self.menu.get() else {
+            return Ok(());
+        };
+        let engine = menu
+            .engine
+            .shutdown()
+            .map_err(|e| DetachError::new("X11 menu", e));
+        *menu.popup.tx.lock() = None;
+        let thread = menu.thread.lock().take();
+        let popup = thread.map_or(Ok(()), |thread| {
+            DetachError::finished("X11 menu popup", thread.join())
+        });
+        DetachError::first([engine, popup])
     }
 }
-
-pub struct X11MenuHost;
 
 impl MenuHost for X11MenuHost {
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError> {
-        let Some(menu) = MENU.get() else {
-            req.on_selected.resolve(MENU_DISMISSED);
+        let Some(menu) = self.menu.get() else {
+            req.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::EngineUnavailable);
         };
-        menu.open(req)
+        menu.engine.open(req)
     }
 
     fn hide(&self, handle: MenuHandle) -> Result<(), jfn_platform_abi::MenuHideError> {
-        MENU.get().map_or(Ok(()), |menu| menu.hide(handle))
+        self.menu
+            .get()
+            .map_or(Ok(()), |menu| menu.engine.hide(handle))
     }
 
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
-        MENU.get().map_or(Ok(()), MenuHost::shutdown)
+        self.menu
+            .get()
+            .map_or(Ok(()), |menu| menu.engine.shutdown())
     }
 }
 
 struct X11PopupSurface {
+    /// `None` once the popup thread takes no more work.
     tx: Mutex<Option<UnboundedSender<Op>>>,
+    host: Arc<HostServices>,
+    shutdown: Shutdown,
 }
 
 impl X11PopupSurface {
-    fn send(&self, op: Op) -> Result<(), QueueError> {
-        self.tx
-            .lock()
-            .as_ref()
-            .ok_or(QueueError::NotRunning)?
-            .send(op)
-            .map_err(|_| QueueError::Gone)
+    fn send(&self, op: Op) {
+        let sent = self.tx.lock().as_ref().map(|tx| tx.send(op));
+        if !matches!(sent, Some(Ok(()))) {
+            self.shutdown.request();
+        }
     }
 
-    /// Stops accepting ops, then dismisses every menu left in the queue. `rx` is
-    /// `None` once the popup loop has run: it consumed the queue itself.
-    fn close(&self, rx: Option<UnboundedReceiver<Op>>) {
+    fn close(&self, mut rx: UnboundedReceiver<Op>, engine: &SoftwareMenu) {
         *self.tx.lock() = None;
-        let doomed: Vec<Generation> = rx
-            .into_iter()
-            .flat_map(|mut rx| {
-                std::iter::from_fn(move || rx.try_recv().ok()).filter_map(|op| match op {
-                    Op::Create { generation, .. } => Some(generation),
-                    _ => None,
-                })
-            })
-            .collect();
-        for generation in doomed {
-            dismiss(generation);
+        while let Ok(op) = rx.try_recv() {
+            if let Op::Create { generation, .. } = op {
+                engine.on_done(generation);
+            }
         }
     }
 }
@@ -147,7 +217,7 @@ impl X11PopupSurface {
 impl PopupSurface for X11PopupSurface {
     fn metrics(&self) -> MenuMetrics {
         MenuMetrics {
-            scale: crate::scale::window_scale(),
+            scale: self.host.parent.load().scale,
             clamp_ph: None,
         }
     }
@@ -157,22 +227,15 @@ impl PopupSurface for X11PopupSurface {
     }
 
     fn create(&self, generation: Generation, place: MenuPlacement) {
-        if let Err(e) = self.send(Op::Create { generation, place }) {
-            tracing::error!(target: "x11::menu", "create: {e}; dismissing menu");
-            dismiss(generation);
-        }
+        self.send(Op::Create { generation, place });
     }
 
     fn present(&self, paint: MenuPaint) {
-        if let Err(e) = self.send(Op::Present(paint)) {
-            tracing::error!(target: "x11::menu", "present: {e}");
-        }
+        self.send(Op::Present(paint));
     }
 
     fn destroy(&self, generation: Generation, _reason: MenuClose) {
-        if let Err(e) = self.send(Op::Destroy { generation }) {
-            tracing::error!(target: "x11::menu", "destroy: {e}");
-        }
+        self.send(Op::Destroy { generation });
     }
 }
 
@@ -187,93 +250,66 @@ enum Op {
     },
 }
 
-fn spawn_popup(surface: &Arc<X11PopupSurface>) -> std::io::Result<()> {
-    let (tx, rx) = unbounded_channel::<Op>();
-    let thread_surface = Arc::clone(surface);
-    std::thread::Builder::new()
-        .name("jfn-x11-menu".into())
-        .spawn(move || popup_thread(&thread_surface, rx))?;
-    *surface.tx.lock() = Some(tx);
-    Ok(())
-}
-
 /// Runs on the popup thread: a private current-thread runtime waits on the X
 /// connection, the op queue and the grab deadline.
-fn popup_thread(surface: &Arc<X11PopupSurface>, mut rx: UnboundedReceiver<Op>) {
-    let (conn, screen) = match x11rb::connect(None) {
-        Ok(connected) => connected,
-        Err(e) => {
-            tracing::error!(target: "x11::menu", "popup: X11 connect: {e}; menus disabled");
-            surface.close(Some(rx));
-            return;
-        }
-    };
+fn popup_thread(
+    rx: &mut UnboundedReceiver<Op>,
+    host: Arc<HostServices>,
+    paint: Arc<PaintServices>,
+    engine: &SoftwareMenu,
+) -> Result<(), PopupError> {
+    let (conn, screen) = x11rb::connect(None)?;
     let conn = Arc::new(conn);
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
-        .build()
-    else {
-        tracing::error!(target: "x11::menu", "popup: runtime init failed; menus disabled");
-        surface.close(Some(rx));
-        return;
-    };
+        .build()?;
     // The socket registers with the runtime entered here, the one that awaits
     // it below.
-    let source = {
+    let mut source = {
         let _entered = runtime.enter();
         X11Source::new(conn.clone())
-    };
-    let Ok(mut source) = source else {
-        tracing::error!(target: "x11::menu", "popup: event source setup failed; menus disabled");
-        surface.close(Some(rx));
-        return;
-    };
+    }?;
     // XI 2.1 delivers raw releases even while another client owns the grab.
     // Select before the first attempt, so a release cannot be lost between a
     // failed grab and arming its wakeup. Selection lasts only while waiting.
-    let raw_root = match conn
-        .xinput_xi_query_version(2, 1)
-        .map_err(ReplyError::from)
-        .and_then(x11rb::cookie::Cookie::reply)
-    {
-        Ok(version) => ((version.major_version, version.minor_version) >= (2, 1))
-            .then(|| conn.setup().roots[screen].root),
-        Err(e) => {
-            tracing::warn!(target: "x11::menu", "popup: XInput query: {e}; grabs wait out contention");
-            None
+    let raw_root = match conn.xinput_xi_query_version(2, 1) {
+        Ok(version) => {
+            let version = version.reply()?;
+            ((version.major_version, version.minor_version) >= (2, 1))
+                .then(|| conn.setup().roots[screen].root)
         }
+        Err(ConnectionError::UnsupportedExtension) => None,
+        Err(e) => return Err(e.into()),
     };
     let mut state = PopupLoop {
-        keymap: Keymap::query(&conn),
+        keymap: Keymap::query(&conn)?,
         conn,
+        host,
+        paint,
+        engine,
         phase: Phase::Idle,
         raw_root,
         grab_timeout: None,
     };
     tracing::debug!(target: "x11::menu", "popup: started");
-    runtime.block_on(async {
+    let ended: Result<(), PopupError> = runtime.block_on(async {
         loop {
             tokio::select! {
-                event = source.next() => match event {
-                    Ok(event) => state.on_event(&event),
-                    Err(e) => {
-                        tracing::error!(target: "x11::menu", "popup: loop error: {e}");
-                        break;
-                    }
-                },
-                op = rx.recv() => if let Some(op) = op { state.on_op(op) } else {
-                    state.tear_down_reporting("channel closed");
-                    break;
+                event = source.next() => state.on_event(&event?)?,
+                op = rx.recv() => match op {
+                    Some(op) => state.on_op(op)?,
+                    None => return Ok(()),
                 },
                 generation = grab_deadline(&mut state.grab_timeout) => {
-                    state.on_grab_deadline(generation);
+                    state.on_grab_deadline(generation)?;
                 }
             }
         }
     });
-    state.tear_down_reporting("popup exit");
-    surface.close(None);
+    let torn_down = state.tear_down();
+    ended?;
+    Ok(torn_down?)
 }
 
 enum Phase {
@@ -294,16 +330,19 @@ impl Phase {
 struct Window {
     generation: Generation,
     logical: jfn_platform_abi::LogicalSize,
-    win: u32,
-    gc: u32,
+    win: XWindow,
+    gc: Gcontext,
     buf: ShmBuffer,
 }
 
-struct PopupLoop {
+struct PopupLoop<'a> {
     conn: Arc<RustConnection>,
+    host: Arc<HostServices>,
+    paint: Arc<PaintServices>,
+    engine: &'a SoftwareMenu,
     keymap: Keymap,
     phase: Phase,
-    raw_root: Option<u32>,
+    raw_root: Option<XWindow>,
     /// The armed grab deadline and the menu it was armed for.
     grab_timeout: Option<(Generation, Pin<Box<Sleep>>)>,
 }
@@ -320,22 +359,18 @@ async fn grab_deadline(timeout: &mut Option<(Generation, Pin<Box<Sleep>>)>) -> G
     }
 }
 
-impl PopupLoop {
-    fn on_op(&mut self, op: Op) {
+impl PopupLoop<'_> {
+    fn on_op(&mut self, op: Op) -> Result<(), PopupError> {
         match op {
-            Op::Create { generation, place } => self.create(generation, place),
-            Op::Present(paint) => {
-                let generation = paint.generation;
-                if let Err(e) = self.present(&paint) {
-                    tracing::error!(target: "x11::menu", "present {generation}: {e}");
-                }
-            }
+            Op::Create { generation, place } => self.create(generation, place)?,
+            Op::Present(paint) => self.present(&paint)?,
             Op::Destroy { generation } => {
                 if self.owns(generation) {
-                    self.tear_down_reporting("destroy");
+                    self.tear_down()?;
                 }
             }
         }
+        Ok(())
     }
 
     fn owns(&mut self, generation: Generation) -> bool {
@@ -344,42 +379,31 @@ impl PopupLoop {
             .is_some_and(|w| w.generation == generation)
     }
 
-    fn create(&mut self, generation: Generation, place: MenuPlacement) {
-        self.tear_down_reporting("create");
-        let window = match self.build(generation, place) {
-            Ok(window) => window,
-            Err(e) => {
-                tracing::error!(target: "x11::menu", "build: {e}; dismissing");
-                dismiss(generation);
-                return;
-            }
-        };
-        self.phase = Phase::Grabbing(window);
-        if let Err(e) = self.watch_releases(true) {
-            tracing::warn!(target: "x11::menu", "raw release subscription: {e}; the grab deadline still applies");
+    fn create(&mut self, generation: Generation, place: MenuPlacement) -> Result<(), PopupError> {
+        self.tear_down()?;
+        self.phase = Phase::Grabbing(self.build(generation, place)?);
+        self.watch_releases(true)?;
+        self.try_grab()?;
+        if matches!(self.phase, Phase::Grabbing(_)) {
+            self.grab_timeout = Some((generation, Box::pin(tokio::time::sleep(GRAB_WAIT))));
         }
-        self.report_grab();
-        if !matches!(self.phase, Phase::Grabbing(_)) {
-            return;
-        }
-        self.grab_timeout = Some((generation, Box::pin(tokio::time::sleep(GRAB_WAIT))));
+        Ok(())
     }
 
     /// The grab deadline armed for `generation` passed. It fires once: the
     /// deadline is disarmed before anything else.
-    fn on_grab_deadline(&mut self, generation: Generation) {
+    fn on_grab_deadline(&mut self, generation: Generation) -> Result<(), PopupError> {
         self.grab_timeout = None;
         if self.owns(generation) && matches!(self.phase, Phase::Grabbing(_)) {
             // One final attempt covers owners releasing an explicit grab
             // without a button/key event. This is a failure deadline, not
             // a recurring poll.
-            self.report_grab();
+            self.try_grab()?;
             if matches!(self.phase, Phase::Grabbing(_)) {
-                tracing::error!(target: "x11::menu", "grab: deadline expired; dismissing");
-                self.tear_down_reporting("grab deadline");
-                dismiss(generation);
+                return Err(PopupError::GrabContended);
             }
         }
+        Ok(())
     }
 
     fn watch_releases(&self, enabled: bool) -> Result<(), ReplyError> {
@@ -405,7 +429,7 @@ impl PopupLoop {
 
     fn build(&self, generation: Generation, place: MenuPlacement) -> Result<Window, BuildError> {
         let (anchor, extent) = (place.anchor, place.view.physical());
-        let site = menu_site(&self.conn).ok_or(BuildError::NoMenuSite)?;
+        let site = self.menu_site().ok_or(BuildError::NoMenuSite)?;
         let (wx, wy) = Self::place(&site, anchor, extent)?;
         let win = self.conn.generate_id()?;
         let aux = CreateWindowAux::new()
@@ -444,7 +468,7 @@ impl PopupLoop {
         })
     }
 
-    fn unwind(&self, cause: BuildError, win: u32, gc: Option<u32>) -> BuildError {
+    fn unwind(&self, cause: BuildError, win: XWindow, gc: Option<Gcontext>) -> BuildError {
         let released = gc
             .map_or(Ok(()), |gc| self.conn.free_gc(gc).map(drop))
             .and_then(|()| self.conn.destroy_window(win).map(drop));
@@ -457,7 +481,7 @@ impl PopupLoop {
         }
     }
 
-    fn realize(&self, win: u32, gc: u32) -> Result<(), BuildError> {
+    fn realize(&self, win: XWindow, gc: Gcontext) -> Result<(), BuildError> {
         let conn = &*self.conn;
         let create_gc = conn.create_gc(gc, win, &CreateGCAux::new())?;
         let map = conn.map_window(win)?;
@@ -470,6 +494,30 @@ impl PopupLoop {
         map.check()?;
         raise.check()?;
         Ok(())
+    }
+
+    /// Where a menu window opens, or `None` when the host window's screen is not
+    /// on this connection.
+    fn menu_site(&self) -> Option<MenuSite> {
+        let (host, paint) = (&self.host, &self.paint);
+        let parent = host.parent.load();
+        let screen = self
+            .conn
+            .setup()
+            .roots
+            .iter()
+            .find(|s| s.root == host.root)?;
+        Some(MenuSite {
+            visual: paint.argb_visual,
+            depth: paint.argb_depth,
+            colormap: paint.colormap,
+            root: host.root,
+            parent_x: parent.origin_x,
+            parent_y: parent.origin_y,
+            scale: parent.scale,
+            root_w: i32::from(screen.width_in_pixels),
+            root_h: i32::from(screen.height_in_pixels),
+        })
     }
 
     /// The root-relative top-left of a window of `extent` whose anchor is
@@ -497,7 +545,7 @@ impl PopupLoop {
         Ok((x.max(0), y.max(0)))
     }
 
-    fn present(&mut self, paint: &MenuPaint) -> Result<(), PresentError> {
+    fn present(&mut self, paint: &MenuPaint) -> Result<(), PopupError> {
         if !self.owns(paint.generation) {
             return Ok(());
         }
@@ -506,12 +554,15 @@ impl PopupLoop {
             return Ok(());
         };
         let (w, h) = (paint.buffer.w.max(1), paint.buffer.h.max(1));
-        if !shm_alloc(&mut window.buf, &conn, w, h) {
-            return Err(PresentError::Shm);
-        }
+        shm_alloc(&mut window.buf, &conn, w, h)?;
         let pixels = window.buf.pixels_mut();
-        let len = pixels.len().min(paint.pixels.len());
-        pixels[..len].copy_from_slice(&paint.pixels[..len]);
+        if pixels.len() != paint.pixels.len() {
+            return Err(PopupError::PixelCount {
+                got: paint.pixels.len(),
+                want: pixels.len(),
+            });
+        }
+        pixels.copy_from_slice(&paint.pixels);
         conn.shm_put_image(
             window.win,
             window.gc,
@@ -532,55 +583,38 @@ impl PopupLoop {
         Ok(conn.flush()?)
     }
 
-    fn try_grab(&mut self) -> Result<(), GrabError> {
+    fn try_grab(&mut self) -> Result<(), PopupError> {
         let Phase::Grabbing(window) = &self.phase else {
             return Ok(());
         };
         let (generation, logical) = (window.generation, window.logical);
-        match grab_modal(&self.conn, window.win) {
+        match grab_modal(&self.conn, window.win)? {
             GrabAttempt::Ready => {
-                let unwatched = self.finish_grab_wait();
+                self.finish_grab_wait()?;
                 let Phase::Grabbing(window) = std::mem::replace(&mut self.phase, Phase::Idle)
                 else {
-                    return unwatched.map_err(GrabError::Unwatch);
+                    return Ok(());
                 };
                 self.phase = Phase::Open(window);
                 tracing::debug!(target: "x11::menu", "grab: menu is modal");
-                if let Some(menu) = MENU.get() {
-                    menu.on_ready(generation, logical);
-                }
-                unwatched.map_err(GrabError::Unwatch)
+                self.engine.on_ready(generation, logical);
+                Ok(())
             }
             GrabAttempt::Busy => Ok(()),
-            GrabAttempt::Failed => {
-                let torn_down = self.tear_down();
-                dismiss(generation);
-                match torn_down {
-                    Ok(()) => Err(GrabError::Refused),
-                    Err(e) => Err(GrabError::RefusedTearDown(e)),
-                }
-            }
         }
     }
 
-    fn report_grab(&mut self) {
-        if let Err(e) = self.try_grab() {
-            tracing::error!(target: "x11::menu", "grab: {e}");
-        }
-    }
-
-    fn on_event(&mut self, ev: &Event) {
+    fn on_event(&mut self, ev: &Event) -> Result<(), PopupError> {
         if matches!(self.phase, Phase::Grabbing(_))
             && matches!(
                 ev,
                 Event::XinputRawButtonRelease(_) | Event::XinputRawKeyRelease(_)
             )
         {
-            self.report_grab();
-            return;
+            return self.try_grab();
         }
         let Phase::Open(window) = &self.phase else {
-            return;
+            return Ok(());
         };
         let pointer = |x: i16, y: i16, press: bool| MenuInputEvent::Pointer {
             at: MenuPoint::Physical {
@@ -594,17 +628,10 @@ impl PopupLoop {
             Event::MotionNotify(e) => pointer(e.event_x, e.event_y, false),
             Event::ButtonPress(e) => pointer(e.event_x, e.event_y, true),
             Event::KeyPress(e) => MenuInputEvent::Key(self.keymap.lookup(e.detail)),
-            _ => return,
+            _ => return Ok(()),
         };
-        if let Some(menu) = MENU.get() {
-            menu.input(window.generation, event);
-        }
-    }
-
-    fn tear_down_reporting(&mut self, context: &str) {
-        if let Err(e) = self.tear_down() {
-            tracing::error!(target: "x11::menu", "tear_down ({context}): {e}");
-        }
+        self.engine.input(window.generation, event);
+        Ok(())
     }
 
     fn tear_down(&mut self) -> Result<(), ReplyError> {
@@ -616,22 +643,23 @@ impl PopupLoop {
         };
         let pointer = self.conn.ungrab_pointer(x11rb::CURRENT_TIME).map(drop);
         let keyboard = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).map(drop);
-        shm_free(&mut window.buf, Some(&*self.conn));
+        let detached = shm_free(&mut window.buf, &self.conn);
         let gc = self.conn.free_gc(window.gc).map(drop);
         let destroyed = self.conn.destroy_window(window.win).map(drop);
         let flushed = self.conn.flush();
         tracing::debug!(target: "x11::menu", "tear_down: window 0x{:x} gone", window.win);
         unwatched?;
+        detached?;
         pointer.and(keyboard).and(gc).and(destroyed).and(flushed)?;
         Ok(())
     }
 }
 
 struct MenuSite {
-    visual: u32,
+    visual: Visualid,
     depth: u8,
-    colormap: u32,
-    root: u32,
+    colormap: Colormap,
+    root: XWindow,
     parent_x: i32,
     parent_y: i32,
     scale: jfn_platform_abi::Scale,
@@ -639,55 +667,21 @@ struct MenuSite {
     root_h: i32,
 }
 
-fn menu_site(conn: &RustConnection) -> Option<MenuSite> {
-    let host = crate::x11_state::host()?;
-    let paint = crate::x11_state::paint()?;
-    let parent = crate::x11_state::published_parent()?;
-    let screen = conn
-        .setup()
-        .roots
-        .iter()
-        .find(|s| s.root == host.root)
-        .or_else(|| conn.setup().roots.first())?;
-    Some(MenuSite {
-        visual: paint.argb_visual,
-        depth: paint.argb_depth,
-        colormap: paint.colormap,
-        root: host.root,
-        parent_x: parent.origin_x,
-        parent_y: parent.origin_y,
-        scale: parent.scale,
-        root_w: i32::from(screen.width_in_pixels),
-        root_h: i32::from(screen.height_in_pixels),
-    })
-}
-
-#[derive(Debug, thiserror::Error)]
-enum GrabError {
-    #[error("non-retryable failure; dismissed")]
-    Refused,
-    #[error("non-retryable failure; dismissed, teardown: {0}")]
-    RefusedTearDown(#[source] ReplyError),
-    #[error("modal, but raw release unsubscription: {0}")]
-    Unwatch(#[source] ReplyError),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum GrabAttempt {
     Ready,
     Busy,
-    Failed,
 }
 
-const fn grab_status(status: GrabStatus) -> GrabAttempt {
+const fn grab_status(status: GrabStatus) -> Result<GrabAttempt, PopupError> {
     match status {
-        GrabStatus::SUCCESS => GrabAttempt::Ready,
-        GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN => GrabAttempt::Busy,
-        _ => GrabAttempt::Failed,
+        GrabStatus::SUCCESS => Ok(GrabAttempt::Ready),
+        GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN => Ok(GrabAttempt::Busy),
+        refused => Err(PopupError::GrabRefused(refused)),
     }
 }
 
-fn grab_modal(conn: &RustConnection, win: u32) -> GrabAttempt {
+fn grab_modal(conn: &RustConnection, win: XWindow) -> Result<GrabAttempt, PopupError> {
     let pointer = conn
         .grab_pointer(
             false,
@@ -698,12 +692,10 @@ fn grab_modal(conn: &RustConnection, win: u32) -> GrabAttempt {
             x11rb::NONE,
             x11rb::NONE,
             x11rb::CURRENT_TIME,
-        )
-        .ok()
-        .and_then(|cookie| cookie.reply().ok());
-    let pointer = pointer.map_or(GrabAttempt::Failed, |reply| grab_status(reply.status));
-    if pointer != GrabAttempt::Ready {
-        return pointer;
+        )?
+        .reply()?;
+    if grab_status(pointer.status)? == GrabAttempt::Busy {
+        return Ok(GrabAttempt::Busy);
     }
     let keyboard = conn
         .grab_keyboard(
@@ -712,43 +704,38 @@ fn grab_modal(conn: &RustConnection, win: u32) -> GrabAttempt {
             x11rb::CURRENT_TIME,
             GrabMode::ASYNC,
             GrabMode::ASYNC,
-        )
-        .ok()
-        .and_then(|cookie| cookie.reply().ok());
-    let keyboard = keyboard.map_or(GrabAttempt::Failed, |reply| grab_status(reply.status));
-    if keyboard != GrabAttempt::Ready {
+        )?
+        .reply()?;
+    let keyboard = grab_status(keyboard.status)?;
+    if keyboard == GrabAttempt::Busy {
         // Do not hold half a modal grab while waiting for another owner.
-        let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        let _ = conn.flush();
+        conn.ungrab_pointer(x11rb::CURRENT_TIME)?;
+        conn.flush()?;
     }
-    keyboard
+    Ok(keyboard)
 }
 
 struct Keymap {
     min_keycode: u8,
     per: u8,
-    syms: Vec<u32>,
+    syms: Vec<Keysym>,
 }
 
 impl Keymap {
-    fn query(conn: &RustConnection) -> Self {
+    fn query(conn: &RustConnection) -> Result<Self, ReplyError> {
         let setup = conn.setup();
         let min = setup.min_keycode;
         let max = setup.max_keycode;
         let count = max - min + 1;
-        let syms = conn
-            .get_keyboard_mapping(min, count)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map_or((0, Vec::new()), |r| (r.keysyms_per_keycode, r.keysyms));
-        Self {
+        let mapping = conn.get_keyboard_mapping(min, count)?.reply()?;
+        Ok(Self {
             min_keycode: min,
-            per: syms.0,
-            syms: syms.1,
-        }
+            per: mapping.keysyms_per_keycode,
+            syms: mapping.keysyms,
+        })
     }
 
-    fn lookup(&self, keycode: u8) -> u32 {
+    fn lookup(&self, keycode: u8) -> Keysym {
         if self.per == 0 || keycode < self.min_keycode {
             return 0;
         }

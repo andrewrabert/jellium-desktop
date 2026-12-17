@@ -17,7 +17,7 @@ const PIXELS_PER_TICK: f32 = 40.0;
 const DRAIN: f32 = 0.45;
 
 /// An integer scroll chunk to forward to CEF. Mirrors the arguments of
-/// `jfn_input_dispatch_scroll_precise`.
+/// [`crate::Router::scroll_precise`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollFlush {
     pub x: i32,

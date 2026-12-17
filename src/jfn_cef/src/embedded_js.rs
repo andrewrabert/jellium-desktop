@@ -1,13 +1,14 @@
 //! Embedded JS shim sources, included at compile time from `src/web/*.js`.
 
-pub fn get(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "native-shim.js" => include_str!("../../web/native-shim.js"),
-        "mpv-player-base.js" => include_str!("../../web/mpv-player-base.js"),
-        "mpv-video-player.js" => include_str!("../../web/mpv-video-player.js"),
-        "mpv-audio-player.js" => include_str!("../../web/mpv-audio-player.js"),
-        "input-plugin.js" => include_str!("../../web/input-plugin.js"),
-        "select-menu.js" => include_str!("../../web/select-menu.js"),
-        _ => return None,
-    })
+use crate::injection::InjectedScript;
+
+pub const fn get(script: InjectedScript) -> &'static str {
+    match script {
+        InjectedScript::NativeShim => include_str!("../../web/native-shim.js"),
+        InjectedScript::MpvPlayerBase => include_str!("../../web/mpv-player-base.js"),
+        InjectedScript::MpvVideoPlayer => include_str!("../../web/mpv-video-player.js"),
+        InjectedScript::MpvAudioPlayer => include_str!("../../web/mpv-audio-player.js"),
+        InjectedScript::InputPlugin => include_str!("../../web/input-plugin.js"),
+        InjectedScript::SelectMenu => include_str!("../../web/select-menu.js"),
+    }
 }

@@ -1,209 +1,14 @@
-//! Post-init mpv handle accessors used by sibling crates.
-//!
-//! All entry points borrow the global handle published by
-//! [`crate::boot::jfn_mpv_handle_init`]. They no-op silently if the
-//! handle has not yet been initialized or has already been terminated.
+//! The player requests sibling crates issue on a live [`Handle`].
 //!
 //! Property writes and commands go through libmpv's async API
-//! (`reply_userdata == 0`, fire-and-forget). Property reads are
-//! synchronous and must only be issued from non-event contexts; observed
-//! properties should be read from the `jfn_playback_*` atomics instead.
-//!
-//! Stateful helpers — `LoadFile` / `ApplyPendingTrackSelectionAndPlay`
-//! / `SetAspectMode` — live here too. The pending-track state is
-//! single-threaded by usage but guarded by a Mutex so callers from any
-//! thread stay safe.
-//!
-//! # Safety
-//!
-//! Every `pub unsafe fn` in this module accepts raw C-string / raw struct
-//! pointers preserved from the original FFI surface. Callers must ensure
-//! all `*const c_char` arguments point to NUL-terminated UTF-8 (or are
-//! null where the function documents tolerance), and that struct
-//! pointers reference live values for the duration of the call.
+//! ([`FIRE_AND_FORGET_REPLY`]): `Ok` means mpv queued the request. Property
+//! reads are synchronous and must only be issued from non-event contexts.
 
-#![allow(clippy::missing_safety_doc)]
+use jfn_color::{MalformedColor, Rgb};
 
-use parking_lot::Mutex;
-use std::ffi::{CStr, CString, c_char};
-use std::os::raw::c_void;
-
+use crate::event::{FIRE_AND_FORGET_REPLY, ReplyUserdata};
 use crate::sys;
-
-// =============================================================================
-// Internal helpers
-// =============================================================================
-
-fn raw() -> *mut sys::mpv_handle {
-    crate::boot::current_raw_handle().unwrap_or(std::ptr::null_mut())
-}
-
-const unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a CStr> {
-    if p.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(p) })
-    }
-}
-
-// =============================================================================
-// Generic property R/W + command
-// =============================================================================
-
-/// Async (`reply_userdata == 0`) flag write. No-op if the handle is
-/// missing or `name` is NULL.
-pub unsafe fn jfn_mpv_set_property_flag_async(name: *const c_char, value: bool) {
-    let h = raw();
-    if h.is_null() {
-        return;
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return;
-    };
-    let mut flag: i32 = i32::from(value);
-    unsafe {
-        sys::mpv_set_property_async(
-            h,
-            0,
-            n.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_FLAG,
-            (&raw mut flag).cast::<c_void>(),
-        );
-    }
-}
-
-pub unsafe fn jfn_mpv_set_property_double_async(name: *const c_char, value: f64) {
-    let h = raw();
-    if h.is_null() {
-        return;
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return;
-    };
-    let mut v = value;
-    unsafe {
-        sys::mpv_set_property_async(
-            h,
-            0,
-            n.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_DOUBLE,
-            (&raw mut v).cast::<c_void>(),
-        );
-    }
-}
-
-pub unsafe fn jfn_mpv_set_property_int_async(name: *const c_char, value: i64) {
-    let h = raw();
-    if h.is_null() {
-        return;
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return;
-    };
-    let mut v = value;
-    unsafe {
-        sys::mpv_set_property_async(
-            h,
-            0,
-            n.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_INT64,
-            (&raw mut v).cast::<c_void>(),
-        );
-    }
-}
-
-pub unsafe fn jfn_mpv_set_property_string_async(name: *const c_char, value: *const c_char) {
-    let h = raw();
-    if h.is_null() {
-        return;
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return;
-    };
-    let Some(v) = (unsafe { cstr(value) }) else {
-        return;
-    };
-    let mut ptr = v.as_ptr();
-    unsafe {
-        sys::mpv_set_property_async(
-            h,
-            0,
-            n.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_STRING,
-            (&raw mut ptr).cast::<c_void>(),
-        );
-    }
-}
-
-/// Sync int property read. Writes the value into `*out` and returns
-/// libmpv's error code (0 on success, negative on failure). NULL `out`
-/// or missing handle returns `MPV_ERROR_INVALID_PARAMETER` (-4).
-pub unsafe fn jfn_mpv_get_property_int(name: *const c_char, out: *mut i64) -> i32 {
-    let h = raw();
-    if h.is_null() || out.is_null() {
-        return -4;
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return -4;
-    };
-    unsafe {
-        sys::mpv_get_property(
-            h,
-            n.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_INT64,
-            out.cast::<c_void>(),
-        )
-    }
-}
-
-/// Sync string property read. Returns a malloc'd UTF-8 C string the
-/// caller must free with [`jfn_mpv_free_string`], or NULL on failure.
-#[must_use]
-pub unsafe fn jfn_mpv_get_property_string(name: *const c_char) -> *mut c_char {
-    let h = raw();
-    if h.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Some(n) = (unsafe { cstr(name) }) else {
-        return std::ptr::null_mut();
-    };
-    let p = unsafe { sys::mpv_get_property_string(h, n.as_ptr()) };
-    if p.is_null() {
-        return std::ptr::null_mut();
-    }
-    // libmpv owns p (mpv_free required). Copy into a Rust-allocated
-    // CString so the caller's free pairs with `jfn_mpv_free_string`.
-    let out = unsafe { CStr::from_ptr(p) }.to_owned();
-    unsafe { sys::mpv_free(p.cast::<c_void>()) };
-    out.into_raw()
-}
-
-pub unsafe fn jfn_mpv_free_string(s: *mut c_char) {
-    if !s.is_null() {
-        drop(unsafe { CString::from_raw(s) });
-    }
-}
-
-/// Async command. `args` is a `const char* const*` table of length `n`
-/// (no NULL terminator required — the wrapper appends one). No-op on
-/// missing handle, empty argv, or NULL entries.
-pub unsafe fn jfn_mpv_command_async(args: *const *const c_char, n: usize) {
-    let h = raw();
-    if h.is_null() || args.is_null() || n == 0 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(args, n) };
-    if slice.iter().any(|p| p.is_null()) {
-        return;
-    }
-    let mut terminated: Vec<*const c_char> = slice.to_vec();
-    terminated.push(std::ptr::null());
-    unsafe { sys::mpv_command_async(h, 0, terminated.as_ptr().cast_mut()) };
-}
-
-// =============================================================================
-// Event drain (wait_event / wakeup).
-// =============================================================================
+use crate::{Command, Error, Handle, PropertyValue, ReadError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WaitEvent {
@@ -212,401 +17,308 @@ pub enum WaitEvent {
     Event(crate::Event),
 }
 
-/// Pumps libmpv's event queue. Returns the raw `mpv_event*` libmpv owns;
-/// valid only until the next call on the same handle. NULL if the handle
-/// is missing.
-#[must_use]
-pub fn jfn_mpv_wait_event(timeout: f64) -> *mut sys::mpv_event {
-    let h = raw();
-    if h.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe { sys::mpv_wait_event(h, timeout) }
-}
-
 pub const NO_WAIT: f64 = 0.0;
+
 pub const WAIT_FOREVER: f64 = -1.0;
-
-/// A missing handle and `MPV_EVENT_NONE` both collapse to [`WaitEvent::None`].
-#[must_use]
-pub fn wait_event_owned(timeout: f64) -> WaitEvent {
-    let ev = jfn_mpv_wait_event(timeout);
-    if ev.is_null() {
-        return WaitEvent::None;
-    }
-    match unsafe { crate::Event::from_raw(ev) } {
-        crate::Event::None => WaitEvent::None,
-        crate::Event::LogMessage(m) => WaitEvent::LogMessage(m),
-        event => WaitEvent::Event(event),
-    }
-}
-
-pub fn jfn_mpv_wakeup() {
-    let h = raw();
-    if !h.is_null() {
-        unsafe { sys::mpv_wakeup(h) };
-    }
-}
-
-/// Install a C-style wakeup callback against the singleton mpv handle.
-///
-/// The
-/// callback fires from a foreign thread whenever libmpv queues a new
-/// event; per the libmpv docs it must return promptly and call no
-/// blocking API.
-///
-/// # Safety
-/// `cb` must remain valid for as long as the mpv handle is in use.
-pub unsafe fn jfn_mpv_set_wakeup_callback(
-    cb: unsafe extern "C" fn(*mut std::ffi::c_void),
-    data: *mut std::ffi::c_void,
-) {
-    let h = raw();
-    if !h.is_null() {
-        unsafe { sys::mpv_set_wakeup_callback(h, Some(cb), data) };
-    }
-}
-
-/// Clear any previously-installed wakeup callback. After this call libmpv
-/// will not fire a foreign-thread notification on new events.
-pub fn jfn_mpv_clear_wakeup_callback() {
-    let h = raw();
-    if !h.is_null() {
-        unsafe { sys::mpv_set_wakeup_callback(h, None, std::ptr::null_mut()) };
-    }
-}
-
-// =============================================================================
-// Player API — convenience wrappers over property writes / commands.
-// =============================================================================
-
-unsafe fn set_flag(name: &CStr, v: bool) {
-    unsafe { jfn_mpv_set_property_flag_async(name.as_ptr(), v) };
-}
-unsafe fn set_double(name: &CStr, v: f64) {
-    unsafe { jfn_mpv_set_property_double_async(name.as_ptr(), v) };
-}
-unsafe fn set_str(name: &CStr, v: &CStr) {
-    unsafe { jfn_mpv_set_property_string_async(name.as_ptr(), v.as_ptr()) };
-}
-fn cmd(args: &[&CStr]) {
-    let ptrs: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
-    unsafe { jfn_mpv_command_async(ptrs.as_ptr(), ptrs.len()) };
-}
-
-pub fn jfn_mpv_play() {
-    unsafe { set_flag(c"pause", false) };
-}
-pub fn jfn_mpv_pause() {
-    unsafe { set_flag(c"pause", true) };
-}
-pub fn jfn_mpv_toggle_pause() {
-    cmd(&[c"cycle", c"pause"]);
-}
-pub fn jfn_mpv_stop() {
-    cmd(&[c"stop"]);
-}
-pub fn jfn_mpv_seek_absolute(secs: f64) {
-    let s = CString::new(format!("{secs}")).unwrap_or_default();
-    cmd(&[c"seek", &s, c"absolute"]);
-}
-pub fn jfn_mpv_set_volume(v: f64) {
-    unsafe { set_double(c"volume", v) };
-}
-pub fn jfn_mpv_set_muted(v: bool) {
-    unsafe { set_flag(c"mute", v) };
-}
-pub fn jfn_mpv_set_speed(v: f64) {
-    unsafe { set_double(c"speed", v) };
-}
-pub fn jfn_mpv_set_audio_delay(s: f64) {
-    unsafe { set_double(c"audio-delay", s) };
-}
-pub fn jfn_mpv_set_subtitle_delay(s: f64) {
-    unsafe { set_double(c"sub-delay", s) };
-}
-pub fn jfn_mpv_set_start_position(s: f64) {
-    unsafe { set_double(c"start", s) };
-}
 
 /// Track id sentinel: 0 = disabled. >=1 = explicit mpv track id.
 /// Mpv's auto-track-selection is globally disabled (boot applies
 /// `track-auto-selection=no`); jellyfin-web is the authority.
-const TRACK_DISABLE: i64 = 0;
+pub const TRACK_DISABLE: i64 = 0;
 
-fn track_to_mpv_str(id: i64) -> CString {
-    if id == TRACK_DISABLE {
-        CString::new("no").unwrap_or_default()
-    } else {
-        CString::new(id.to_string()).unwrap_or_default()
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSelection {
+    Track(i64),
+    Demuxer,
 }
 
-pub fn jfn_mpv_set_audio_track(id: i64) {
-    let s = track_to_mpv_str(id);
-    unsafe { set_str(c"aid", &s) };
-}
-
-pub fn jfn_mpv_set_subtitle_track(id: i64) {
-    let s = track_to_mpv_str(id);
-    unsafe { set_str(c"sid", &s) };
-}
-
-pub unsafe fn jfn_mpv_sub_add(url: *const c_char) {
-    let Some(u) = (unsafe { cstr(url) }) else {
-        return;
-    };
-    cmd(&[c"sub-add", u, c"select"]);
-}
-
-pub unsafe fn jfn_mpv_audio_add(url: *const c_char) {
-    let Some(u) = (unsafe { cstr(url) }) else {
-        return;
-    };
-    cmd(&[c"audio-add", u, c"select"]);
-}
-
-// =============================================================================
-// LoadFile + deferred track selection (stateful)
-// =============================================================================
-
-/// Load options for `LoadFile`. NULL string pointers are treated as empty.
-#[repr(C)]
-pub struct JfnMpvLoadOptions {
-    pub start_secs: f64,
-    pub video_track: i64,
-    pub audio_track: i64,
-    pub sub_track: i64,
-    pub external_audio_url: *const c_char,
-    pub external_sub_url: *const c_char,
-    pub is_infinite_stream: bool,
-}
-
-struct PendingTrack {
-    vid: i64,
-    aid: i64,
-    sid: i64,
-    external_audio_url: String,
-    external_sub_url: String,
-    defer_audio_to_mpv: bool,
-    valid: bool,
-}
-
-fn pending_slot() -> &'static Mutex<PendingTrack> {
-    use std::sync::OnceLock;
-    static SLOT: OnceLock<Mutex<PendingTrack>> = OnceLock::new();
-    SLOT.get_or_init(|| {
-        Mutex::new(PendingTrack {
-            vid: 1,
-            aid: TRACK_DISABLE,
-            sid: TRACK_DISABLE,
-            external_audio_url: String::new(),
-            external_sub_url: String::new(),
-            defer_audio_to_mpv: false,
-            valid: false,
-        })
-    })
-}
-
-unsafe fn cstr_to_string(p: *const c_char) -> String {
-    unsafe { cstr(p) }.map_or_else(String::new, |s| s.to_string_lossy().into_owned())
-}
-
-pub unsafe fn jfn_mpv_load_file(path: *const c_char, opts: *const JfnMpvLoadOptions) {
-    let Some(path_c) = (unsafe { cstr(path) }) else {
-        return;
-    };
-    let Some(o) = (unsafe { opts.as_ref() }) else {
-        return;
-    };
-
-    let ext_audio = unsafe { cstr_to_string(o.external_audio_url) };
-    let ext_sub = unsafe { cstr_to_string(o.external_sub_url) };
-    let defer_audio =
-        o.is_infinite_stream && o.audio_track == TRACK_DISABLE && ext_audio.is_empty();
-
-    // Track selection is owned by Jellyfin. With track-auto-selection=no,
-    // mpv silently drops aid/vid/sid in loadfile options (loadfile.c
-    // skips select_default_track entirely). Load the file *paused* with
-    // no selectors, stash the intended ids, and apply them via property
-    // writes after FILE_LOADED. The async writes + final pause=false are
-    // FIFO-ordered on mpv's core thread, so playback only begins after
-    // track-switch reinits land.
-    {
-        let mut s = pending_slot().lock();
-        s.vid = o.video_track;
-        s.aid = o.audio_track;
-        s.sid = o.sub_track;
-        s.external_audio_url = ext_audio;
-        s.external_sub_url = ext_sub;
-        s.defer_audio_to_mpv = defer_audio;
-        s.valid = true;
-    }
-
-    let mut opts_str = format!("start={},pause=yes", o.start_secs);
-    if defer_audio {
-        // Per-file enable so mpv's demuxer picks the format-correct
-        // audio track (HLS DEFAULT=YES, MPEG-TS first PMT, etc.). We
-        // explicitly write `sid=no` after FILE_LOADED to keep subs off.
-        opts_str.push_str(",track-auto-selection=yes");
-    }
-    let opts_c = CString::new(opts_str).unwrap_or_default();
-    cmd(&[c"loadfile", path_c, c"replace", c"-1", &opts_c]);
-}
-
-pub fn jfn_mpv_apply_pending_track_selection_and_play() {
-    let snapshot = {
-        let mut s = pending_slot().lock();
-        if !s.valid {
-            return;
-        }
-        let snap = (
-            s.vid,
-            s.aid,
-            s.sid,
-            std::mem::take(&mut s.external_audio_url),
-            std::mem::take(&mut s.external_sub_url),
-            s.defer_audio_to_mpv,
-        );
-        s.valid = false;
-        s.defer_audio_to_mpv = false;
-        snap
-    };
-    let (vid, aid, sid, ext_audio, ext_sub, defer_audio) = snapshot;
-
-    let vid_s = track_to_mpv_str(vid);
-    unsafe { set_str(c"vid", &vid_s) };
-    if !defer_audio {
-        // Normal path: jellyfin-web is authoritative. Skipped only for
-        // the unprobed-live case (track-auto-selection=yes was set
-        // per-file in load_file so mpv's demuxer already picked).
-        let aid_s = track_to_mpv_str(aid);
-        unsafe { set_str(c"aid", &aid_s) };
-    }
-    let sid_s = track_to_mpv_str(sid);
-    unsafe { set_str(c"sid", &sid_s) };
-    if !ext_audio.is_empty() {
-        match CString::new(ext_audio) {
-            Ok(u) => cmd(&[c"audio-add", &u, c"select"]),
-            Err(e) => tracing::warn!("ext audio path has interior NUL: {e}"),
-        }
-    }
-    if !ext_sub.is_empty() {
-        match CString::new(ext_sub) {
-            Ok(u) => cmd(&[c"sub-add", &u, c"select"]),
-            Err(e) => tracing::warn!("ext sub path has interior NUL: {e}"),
-        }
-    }
-    unsafe { set_flag(c"pause", false) };
-}
-
-// =============================================================================
-// Aspect-mode helper
-// =============================================================================
-
-pub unsafe fn jfn_mpv_set_aspect_mode(mode: *const c_char) {
-    let Some(m) = (unsafe { cstr(mode) }) else {
-        return;
-    };
-    let (keepaspect, panscan) = match m.to_bytes() {
-        b"auto" => (true, 0.0),
-        b"cover" => (true, 1.0),
-        b"fill" => (false, 0.0),
-        _ => {
-            // Unknown mode — silently ignore (matches legacy log-and-skip).
-            return;
-        }
-    };
-    unsafe { set_flag(c"keepaspect", keepaspect) };
-    unsafe { set_double(c"panscan", panscan) };
-}
-
-// =============================================================================
-// Window / display
-// =============================================================================
-
-pub fn jfn_mpv_set_fullscreen(v: bool) {
-    unsafe { set_flag(c"fullscreen", v) };
-}
-pub fn jfn_mpv_toggle_fullscreen() {
-    cmd(&[c"cycle", c"fullscreen"]);
-}
-pub fn jfn_mpv_set_window_minimized(v: bool) {
-    unsafe { set_flag(c"window-minimized", v) };
-}
-pub fn jfn_mpv_set_window_maximized(v: bool) {
-    unsafe { set_flag(c"window-maximized", v) };
-}
-pub fn jfn_mpv_set_force_window_position(v: bool) {
-    unsafe { set_flag(c"force-window-position", v) };
-}
-pub unsafe fn jfn_mpv_set_geometry(g: *const c_char) {
-    let Some(g) = (unsafe { cstr(g) }) else {
-        return;
-    };
-    unsafe { set_str(c"geometry", g) };
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackSelection {
+    pub video: i64,
+    pub audio: AudioSelection,
+    pub subtitle: i64,
+    pub external_audio_url: Option<String>,
+    pub external_sub_url: Option<String>,
 }
 
 /// Reply id carried by the [`crate::Event::GetPropertyReply`] answering
-/// [`jfn_mpv_request_background_color`].
-pub const BACKGROUND_COLOR_REPLY: crate::event::ReplyUserdata = 1;
+/// [`Handle::request_background_color`].
+pub const BACKGROUND_COLOR_REPLY: ReplyUserdata = 1;
 
-/// Enqueues an async read of mpv's `background-color` on the core dispatch
-/// queue; never parks the caller on mpv's core lock.
-///
-/// No-op without a live
-/// handle. The answer arrives as a `GetPropertyReply` tagged
-/// [`BACKGROUND_COLOR_REPLY`]; decode it with
-/// [`background_color_from_reply`].
-pub fn jfn_mpv_request_background_color() {
-    let h = raw();
-    if h.is_null() {
-        return;
-    }
-    unsafe {
-        sys::mpv_get_property_async(
-            h,
-            BACKGROUND_COLOR_REPLY,
-            c"background-color".as_ptr(),
-            sys::mpv_format::MPV_FORMAT_STRING,
-        )
-    };
+#[derive(Debug, thiserror::Error)]
+pub enum BackgroundColorError {
+    #[error("mpv answered the background color read with: {0}")]
+    Mpv(#[from] Error),
+    #[error("mpv answered the background color read with {0:?}, not a string")]
+    NotAString(PropertyValue),
+    #[error(transparent)]
+    Malformed(#[from] MalformedColor),
 }
 
-/// Packed 0x00RRGGBB parsed from a [`BACKGROUND_COLOR_REPLY`] payload.
-/// `None` when the reply carried no string value.
-#[must_use]
-pub fn background_color_from_reply(value: &crate::PropertyValue) -> Option<u32> {
+/// # Errors
+/// [`BackgroundColorError`] when mpv failed the read or sent no color.
+pub fn background_color_from_reply(
+    error: i32,
+    value: &PropertyValue,
+) -> std::result::Result<Rgb, BackgroundColorError> {
+    crate::error::check(error)?;
     match value {
-        crate::PropertyValue::String(s) => Some(crate::color::parse(s)),
-        _ => None,
+        PropertyValue::String(s) => Ok(crate::color::parse(s)?),
+        other => Err(BackgroundColorError::NotAString(other.clone())),
     }
 }
 
 /// Reply id carried by the [`crate::Event::SetPropertyReply`] answering
-/// [`jfn_mpv_set_startup_background_color_hex`].
-pub const STARTUP_BACKGROUND_SET_REPLY: crate::event::ReplyUserdata = 2;
+/// [`Handle::set_startup_background_color`].
+pub const STARTUP_BACKGROUND_SET_REPLY: ReplyUserdata = 2;
 
-/// Async `background-color` write; mpv answers with a `SetPropertyReply`
-/// tagged [`STARTUP_BACKGROUND_SET_REPLY`] once it has been applied. Returns
-/// `false` when nothing was queued, so no reply will follow.
-#[must_use]
-pub unsafe fn jfn_mpv_set_startup_background_color_hex(hex: *const c_char) -> bool {
-    let h = raw();
-    let Some(v) = (unsafe { cstr(hex) }) else {
-        return false;
-    };
-    if h.is_null() {
-        return false;
+impl Handle {
+    fn set_flag(&self, name: &str, value: bool) -> Result<()> {
+        self.set_property_flag_async(FIRE_AND_FORGET_REPLY, name, value)
     }
-    let mut ptr = v.as_ptr();
-    unsafe {
-        sys::mpv_set_property_async(
-            h,
-            STARTUP_BACKGROUND_SET_REPLY,
-            c"background-color".as_ptr(),
+
+    fn set_double(&self, name: &str, value: f64) -> Result<()> {
+        self.set_property_async(FIRE_AND_FORGET_REPLY, name, value)
+    }
+
+    fn set_string(&self, name: &str, value: &str) -> Result<()> {
+        self.set_property_string_async(FIRE_AND_FORGET_REPLY, name, value)
+    }
+
+    fn request(&self, args: &[&str]) -> Result<()> {
+        let command = Command::new(args.iter().copied())
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        self.command_async(FIRE_AND_FORGET_REPLY, &command)
+    }
+
+    /// # Errors
+    /// An event that has no owned
+    /// Rust form.
+    pub fn wait_event_owned(&self, timeout: f64) -> std::result::Result<WaitEvent, ReadError> {
+        Ok(match self.wait_event(timeout)? {
+            crate::Event::None => WaitEvent::None,
+            crate::Event::LogMessage(m) => WaitEvent::LogMessage(m),
+            event => WaitEvent::Event(event),
+        })
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn play(&self) -> Result<()> {
+        self.set_flag("pause", false)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn pause(&self) -> Result<()> {
+        self.set_flag("pause", true)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn toggle_pause(&self) -> Result<()> {
+        self.request(&["cycle", "pause"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn stop(&self) -> Result<()> {
+        self.request(&["stop"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn seek_absolute(&self, secs: f64) -> Result<()> {
+        self.request(&["seek", &secs.to_string(), "absolute"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_volume(&self, v: f64) -> Result<()> {
+        self.set_double("volume", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_muted(&self, v: bool) -> Result<()> {
+        self.set_flag("mute", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_speed(&self, v: f64) -> Result<()> {
+        self.set_double("speed", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_audio_delay(&self, s: f64) -> Result<()> {
+        self.set_double("audio-delay", s)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_subtitle_delay(&self, s: f64) -> Result<()> {
+        self.set_double("sub-delay", s)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_start_position(&self, s: f64) -> Result<()> {
+        self.set_double("start", s)
+    }
+
+    fn set_track(&self, property: &str, id: i64) -> Result<()> {
+        if id == TRACK_DISABLE {
+            self.set_string(property, "no")
+        } else {
+            self.set_string(property, &id.to_string())
+        }
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_audio_track(&self, id: i64) -> Result<()> {
+        self.set_track("aid", id)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_subtitle_track(&self, id: i64) -> Result<()> {
+        self.set_track("sid", id)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn sub_add(&self, url: &str) -> Result<()> {
+        self.request(&["sub-add", url, "select"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn audio_add(&self, url: &str) -> Result<()> {
+        self.request(&["audio-add", url, "select"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn load_file(&self, url: &str, start_secs: f64, audio: AudioSelection) -> Result<()> {
+        // Track selection is owned by Jellyfin. With track-auto-selection=no,
+        // mpv silently drops aid/vid/sid in loadfile options (loadfile.c
+        // skips select_default_track entirely). Load the file *paused* with
+        // no selectors and apply the intended ids via property writes after
+        // FILE_LOADED. The async writes + final pause=false are
+        // FIFO-ordered on mpv's core thread, so playback only begins after
+        // track-switch reinits land.
+        let mut options = format!("start={start_secs},pause=yes");
+        if audio == AudioSelection::Demuxer {
+            options.push_str(",track-auto-selection=yes");
+        }
+        self.request(&["loadfile", url, "replace", "-1", &options])
+    }
+
+    /// # Errors
+    /// The mpv error for the first request mpv did not queue.
+    pub fn apply_track_selection_and_play(&self, tracks: &TrackSelection) -> Result<()> {
+        self.set_track("vid", tracks.video)?;
+        if let AudioSelection::Track(id) = tracks.audio {
+            self.set_audio_track(id)?;
+        }
+        self.set_subtitle_track(tracks.subtitle)?;
+        if let Some(url) = &tracks.external_audio_url {
+            self.audio_add(url)?;
+        }
+        if let Some(url) = &tracks.external_sub_url {
+            self.sub_add(url)?;
+        }
+        self.play()
+    }
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `mode` is not `auto`, `cover` or
+    /// `fill`, or the mpv error for queueing the write.
+    pub fn set_aspect_mode(&self, mode: &str) -> Result<()> {
+        let (keepaspect, panscan) = match mode {
+            "auto" => (true, 0.0),
+            "cover" => (true, 1.0),
+            "fill" => (false, 0.0),
+            _ => {
+                return Err(Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER));
+            }
+        };
+        self.set_flag("keepaspect", keepaspect)?;
+        self.set_double("panscan", panscan)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_fullscreen(&self, v: bool) -> Result<()> {
+        self.set_flag("fullscreen", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn toggle_fullscreen(&self) -> Result<()> {
+        self.request(&["cycle", "fullscreen"])
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_window_minimized(&self, v: bool) -> Result<()> {
+        self.set_flag("window-minimized", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_window_maximized(&self, v: bool) -> Result<()> {
+        self.set_flag("window-maximized", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_force_window_position(&self, v: bool) -> Result<()> {
+        self.set_flag("force-window-position", v)
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the write.
+    pub fn set_geometry(&self, geometry: &str) -> Result<()> {
+        self.set_string("geometry", geometry)
+    }
+
+    /// Enqueues an async read of mpv's `background-color` on the core dispatch
+    /// queue; never parks the caller on mpv's core lock.
+    ///
+    /// The answer arrives as a `GetPropertyReply` tagged
+    /// [`BACKGROUND_COLOR_REPLY`]; decode it with
+    /// [`background_color_from_reply`].
+    ///
+    /// # Errors
+    /// The mpv error for queueing the read; no reply follows.
+    pub fn request_background_color(&self) -> Result<()> {
+        self.request_property(
+            BACKGROUND_COLOR_REPLY,
+            "background-color",
             sys::mpv_format::MPV_FORMAT_STRING,
-            (&raw mut ptr).cast::<c_void>(),
-        ) >= 0
+        )
+    }
+
+    /// Async `background-color` write; mpv answers with a `SetPropertyReply`
+    /// tagged [`STARTUP_BACKGROUND_SET_REPLY`] once it has been applied.
+    ///
+    /// # Errors
+    /// The mpv error for queueing the write; no reply follows.
+    pub fn set_startup_background_color(&self, color: Rgb) -> Result<()> {
+        self.set_property_string_async(
+            STARTUP_BACKGROUND_SET_REPLY,
+            "background-color",
+            &color.to_string(),
+        )
+    }
+
+    /// # Errors
+    /// The mpv error for queueing the command.
+    pub fn quit_on_window_close(&self) -> Result<()> {
+        self.request(&["keybind", "CLOSE_WIN", "quit"])
     }
 }

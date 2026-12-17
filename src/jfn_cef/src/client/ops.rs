@@ -8,15 +8,17 @@ use jfn_input::TouchPhase;
 use std::os::raw::c_int;
 
 use super::Inner;
+use crate::cef_bool::CefBool;
 
 impl Inner {
     pub(crate) fn can_go_back(&self) -> bool {
-        self.browser_clone().is_some_and(|b| b.can_go_back() == 1)
+        self.browser_clone()
+            .is_some_and(|b| CefBool::from(b.can_go_back()) == CefBool::True)
     }
 
     pub(crate) fn can_go_forward(&self) -> bool {
         self.browser_clone()
-            .is_some_and(|b| b.can_go_forward() == 1)
+            .is_some_and(|b| CefBool::from(b.can_go_forward()) == CefBool::True)
     }
 
     pub(crate) fn go_back(&self) {
@@ -33,7 +35,7 @@ impl Inner {
 
     pub(crate) fn set_focus(&self, focus: bool) {
         if let Some(host) = self.host() {
-            host.set_focus(i32::from(focus));
+            host.set_focus(CefBool::from(focus).into());
         }
     }
 
@@ -58,7 +60,7 @@ impl Inner {
             modifiers,
             windows_key_code,
             native_key_code,
-            is_system_key: i32::from(is_system_key),
+            is_system_key: CefBool::from(is_system_key).into(),
             character,
             unmodified_character,
             ..KeyEvent::default()
@@ -84,7 +86,7 @@ impl Inner {
         host.send_mouse_click_event(
             Some(&me),
             MouseButtonType::from(raw_btn),
-            i32::from(mouse_up),
+            CefBool::from(mouse_up).into(),
             click_count,
         );
     }
@@ -94,7 +96,7 @@ impl Inner {
             return;
         };
         let me = MouseEvent { x, y, modifiers };
-        host.send_mouse_move_event(Some(&me), 0);
+        host.send_mouse_move_event(Some(&me), CefBool::False.into());
     }
 
     pub(crate) fn send_mouse_leave(&self, x: c_int, y: c_int, modifiers: u32) {
@@ -102,7 +104,7 @@ impl Inner {
             return;
         };
         let me = MouseEvent { x, y, modifiers };
-        host.send_mouse_move_event(Some(&me), 1);
+        host.send_mouse_move_event(Some(&me), CefBool::True.into());
     }
 
     pub(crate) fn send_capture_lost(&self) {

@@ -1,6 +1,6 @@
 //! Hwdec mode policy: which mpv hardware-decode backends each OS offers.
 
-pub const HWDEC_DEFAULT: &str = "no";
+const HWDEC_DEFAULT: &str = "no";
 
 #[expect(
     dead_code,
@@ -54,9 +54,6 @@ impl serde::Serialize for Hwdec {
 
 impl<'de> serde::Deserialize<'de> for Hwdec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Owned, not borrowed: settings.json is read through `lenient`,
-        // which hands over an owned `serde_json::Value`, and a borrowed
-        // `&str` cannot come out of one, so every saved mode was dropped.
         let value = String::deserialize(deserializer)?;
         value.parse().map_err(serde::de::Error::custom)
     }

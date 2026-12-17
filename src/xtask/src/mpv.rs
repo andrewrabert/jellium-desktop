@@ -71,7 +71,6 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
     if !library.exists() {
         bail!("mpv library not built at {}", library.display());
     }
-    let _ = library;
     Ok(Mpv { build_dir })
 }
 

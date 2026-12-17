@@ -3,7 +3,7 @@
 //! JellyfinApplication NSApplication subclass conforming to CefAppProtocol,
 //! the application menu bar (App + Edit), the CADisplayLink target that
 //! drives external BeginFrame per browser, and the NSWindow.windowShouldClose:
-//! swizzle that routes the WM close button into `jfn_shutdown_initiate`.
+//! swizzle that routes the WM close button into the app's shutdown.
 
 // Platform entry points take raw pointers from the C/Obj-C boundary; the
 // safety contract is the boundary's, matching the wayland/x11 backends.
@@ -11,22 +11,27 @@
 
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use objc2::ffi::{class_addProtocol, imp_implementationWithBlock};
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, Sel};
 use objc2::{ClassType, DefinedClass, class, define_class, extern_class, msg_send, sel};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRect};
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
+    NSEventModifierFlags, NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSString};
 
 // The input NSView is created by the input module; we adopt the
 // +1-retained NSView returned here; ownership moves into INPUT_VIEW.
-use crate::input::jfn_input_macos_create_view;
+use crate::input::{Cursor, jfn_input_macos_create_view};
 
-use jfn_playback::shutdown::{jfn_shutdown_initiate, jfn_shutting_down};
-
-use jfn_mpv::api::jfn_mpv_set_force_window_position;
+use jfn_platform_abi::{DetachError, LogicalSize, PlatformInitError};
+use jfn_playback::lifecycle::LifecycleEvent;
+use jfn_playback::{CoordinatorHandle, Shutdown};
 
 // Foundation log target for parity with C++ LOG_PLATFORM.
 const LOG_TARGET: &str = "Platform";
@@ -75,6 +80,47 @@ static INIT_STATE: Mutex<InitState> = Mutex::new(InitState {
     frame_driver: None,
 });
 
+/// Where AppKit and CEF callbacks, which can return no error, report one. The
+/// first requests the shutdown and is what the cleanup returns.
+#[derive(Clone)]
+pub(crate) struct CallbackFailures {
+    first: Arc<Mutex<Result<(), DetachError>>>,
+    shutdown: Shutdown,
+}
+
+impl CallbackFailures {
+    pub(crate) fn new(shutdown: Shutdown) -> Self {
+        Self {
+            first: Arc::new(Mutex::new(Ok(()))),
+            shutdown,
+        }
+    }
+
+    pub(crate) fn fail(&self, error: DetachError) {
+        {
+            let mut first = self.first.lock();
+            if first.is_ok() {
+                *first = Err(error);
+            }
+        }
+        self.shutdown.request();
+    }
+
+    fn take(&self) -> Result<(), DetachError> {
+        std::mem::replace(&mut *self.first.lock(), Ok(()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum WindowError {
+    #[error("the window does not exist")]
+    NoWindow,
+    #[error("the window has no content view")]
+    NoContentView,
+    #[error("the content view has no layer")]
+    NoLayer,
+}
+
 /// Returns the `NSWindow*` (non-retaining) for use by other modules.
 /// Null before macos_init or after macos_cleanup.
 pub fn jfn_macos_get_window() -> *mut AnyObject {
@@ -89,33 +135,35 @@ pub fn jfn_macos_get_input_view() -> *mut AnyObject {
 
 /// Logical content view size in points. Backs `JfnIngest`'s macOS-only
 /// "use the OS's logical size, not osd-dimensions" branch.
-pub fn jfn_macos_query_logical_content_size(w: *mut c_int, h: *mut c_int) -> bool {
+pub(crate) fn logical_content_size() -> Option<LogicalSize> {
     unsafe {
         let win = INIT_STATE.lock().window;
         if win.is_null() {
-            return false;
+            return None;
         }
         let content_view: *mut AnyObject = msg_send![win, contentView];
         if content_view.is_null() {
-            return false;
+            return None;
         }
         let bounds: NSRect = msg_send![content_view, bounds];
-        *w = bounds.size.width as c_int;
-        *h = bounds.size.height as c_int;
-        *w > 0 && *h > 0
+        let size = LogicalSize {
+            w: bounds.size.width as i32,
+            h: bounds.size.height as i32,
+        };
+        (size.w > 0 && size.h > 0).then_some(size)
     }
 }
 
-pub fn jfn_macos_apply_theme_color_on_main(rgb: u32) {
+pub(crate) fn jfn_macos_apply_theme_color_on_main(rgb: u32) -> Result<(), WindowError> {
     let win = INIT_STATE.lock().window;
-    unsafe { apply_theme_color_to_window(win, rgb) };
+    unsafe { apply_theme_color_to_window(win, rgb) }
 }
 
 /// Lock-free body. Callers that already hold `INIT_STATE` must use this
 /// directly with the window they own — re-entering `INIT_STATE` self-deadlocks.
-unsafe fn apply_theme_color_to_window(win: *mut AnyObject, rgb: u32) {
+unsafe fn apply_theme_color_to_window(win: *mut AnyObject, rgb: u32) -> Result<(), WindowError> {
     if win.is_null() {
-        return;
+        return Err(WindowError::NoWindow);
     }
     unsafe {
         let r = ((rgb >> 16) & 0xff) as f64 / 255.0;
@@ -131,14 +179,17 @@ unsafe fn apply_theme_color_to_window(win: *mut AnyObject, rgb: u32) {
         ];
         let _: () = msg_send![win, setBackgroundColor: ns];
         let cv: *mut AnyObject = msg_send![win, contentView];
-        if !cv.is_null() {
-            let layer: *mut AnyObject = msg_send![cv, layer];
-            if !layer.is_null() {
-                let cg: *mut c_void = msg_send![ns, CGColor];
-                let _: () = msg_send![layer, setBackgroundColor: cg];
-            }
+        if cv.is_null() {
+            return Err(WindowError::NoContentView);
         }
+        let layer: *mut AnyObject = msg_send![cv, layer];
+        if layer.is_null() {
+            return Err(WindowError::NoLayer);
+        }
+        let cg: *mut c_void = msg_send![ns, CGColor];
+        let _: () = msg_send![layer, setBackgroundColor: cg];
     }
+    Ok(())
 }
 
 // =====================================================================
@@ -188,11 +239,6 @@ define_class!(
             self.ivars().handling_send_event.set(false);
         }
 
-        #[unsafe(method(terminate:))]
-        unsafe fn terminate(&self, _sender: *mut AnyObject) {
-            jfn_shutdown_initiate();
-        }
-
         #[unsafe(method(handleReopenEvent:withReplyEvent:))]
         unsafe fn handle_reopen(&self, _event: *mut AnyObject, _reply: *mut AnyObject) {
             // Deminiaturize the first miniaturized window.
@@ -223,12 +269,20 @@ define_class!(
 /// at runtime. The protocol is declared only in CEF's C++ headers; we look
 /// it up by name and add it to the class so
 /// `[NSApp conformsToProtocol:@protocol(CefAppProtocol)]` is true.
-fn attach_cef_app_protocol(cls: &AnyClass) {
+fn attach_cef_app_protocol(cls: &AnyClass) -> Result<(), PlatformInitError> {
     let Some(proto) = AnyProtocol::get(c"CefAppProtocol") else {
-        return;
+        return Ok(());
     };
     // SAFETY: the class is ours and is not yet registered with AppKit.
-    let _ = unsafe { class_addProtocol(std::ptr::from_ref(cls).cast_mut(), proto) };
+    let added = unsafe { class_addProtocol(std::ptr::from_ref(cls).cast_mut(), proto) };
+    if added.as_bool() {
+        Ok(())
+    } else {
+        Err(PlatformInitError::backend(
+            "CefAppProtocol",
+            "the runtime refused the protocol",
+        ))
+    }
 }
 
 // =====================================================================
@@ -239,6 +293,7 @@ fn attach_cef_app_protocol(cls: &AnyClass) {
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "JellyfinAppMenuTarget"]
+    #[ivars = Arc<dyn Fn() + Send + Sync>]
     pub struct JellyfinAppMenuTarget;
 
     impl JellyfinAppMenuTarget {
@@ -246,7 +301,7 @@ define_class!(
         unsafe fn show_about(&self, _sender: *mut AnyObject) {
             // The installed shell handler retargets the persistent overlay to
             // About without replacing its Settings state.
-            jfn_platform_abi::request_about();
+            (self.ivars())();
         }
     }
 
@@ -265,43 +320,66 @@ define_class!(
 // FSM (jfn_playback::lifecycle).
 // =====================================================================
 
+pub struct LifecycleIvars {
+    playback: CoordinatorHandle,
+    router: Arc<jfn_input::Router>,
+    failures: CallbackFailures,
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "JellyfinLifecycleObserver"]
+    #[ivars = LifecycleIvars]
     pub struct JellyfinLifecycleObserver;
 
     impl JellyfinLifecycleObserver {
+        /// The app ends by its own shutdown, not by AppKit exiting the process.
+        #[unsafe(method(applicationShouldTerminate:))]
+        unsafe fn application_should_terminate(
+            &self,
+            _app: *mut AnyObject,
+        ) -> NSApplicationTerminateReply {
+            self.ivars().playback.shutdown().request();
+            NSApplicationTerminateReply::TerminateCancel
+        }
+
         #[unsafe(method(appDidHide:))]
         unsafe fn app_did_hide(&self, _n: *mut AnyObject) {
-            jfn_playback::lifecycle::jfn_lifecycle_set_visible(false);
+            let lifecycle = self.ivars().playback.lifecycle();
+            lifecycle.report(LifecycleEvent::Visible(false));
         }
         #[unsafe(method(appDidUnhide:))]
         unsafe fn app_did_unhide(&self, _n: *mut AnyObject) {
-            jfn_playback::lifecycle::jfn_lifecycle_set_visible(true);
+            let lifecycle = self.ivars().playback.lifecycle();
+            lifecycle.report(LifecycleEvent::Visible(true));
         }
         #[unsafe(method(workspaceWillSleep:))]
         unsafe fn workspace_will_sleep(&self, _n: *mut AnyObject) {
-            jfn_playback::lifecycle::jfn_lifecycle_suspend();
+            let lifecycle = self.ivars().playback.lifecycle();
+            lifecycle.report(LifecycleEvent::Suspend);
         }
         #[unsafe(method(workspaceDidWake:))]
         unsafe fn workspace_did_wake(&self, _n: *mut AnyObject) {
-            jfn_playback::lifecycle::jfn_lifecycle_resume();
+            let lifecycle = self.ivars().playback.lifecycle();
+            lifecycle.report(LifecycleEvent::Resume);
         }
         #[unsafe(method(windowDidBecomeKey:))]
         unsafe fn window_did_become_key(&self, _n: *mut AnyObject) {
-            jfn_input::jfn_input_dispatch_keyboard_focus(1);
+            self.ivars().router.keyboard_focus(1);
         }
         #[unsafe(method(windowDidResignKey:))]
         unsafe fn window_did_resign_key(&self, _n: *mut AnyObject) {
-            jfn_input::jfn_input_dispatch_keyboard_focus(0);
+            self.ivars().router.keyboard_focus(0);
         }
         /// The window moved to a screen with a different backing scale.
         /// Republishes the extent from the OS state current at this moment;
         /// no mpv property is involved.
         #[unsafe(method(windowDidChangeBackingProperties:))]
         unsafe fn window_did_change_backing_properties(&self, _n: *mut AnyObject) {
-            if let Err(e) = jfn_playback::ingest_driver::jfn_playback_rescale_window_extent() {
-                tracing::error!(target: LOG_TARGET, "window extent at the new backing scale: {e}; the stored extent stands");
+            if let Err(e) = self.ivars().playback.rescale_window_extent() {
+                self.ivars()
+                    .failures
+                    .fail(DetachError::new("window extent at the new backing scale", e));
             }
         }
     }
@@ -309,11 +387,24 @@ define_class!(
     unsafe impl NSObjectProtocol for JellyfinLifecycleObserver {}
 );
 
-unsafe fn install_lifecycle_observer() {
+unsafe fn install_lifecycle_observer(
+    app: *mut AnyObject,
+    playback: CoordinatorHandle,
+    router: Arc<jfn_input::Router>,
+    failures: CallbackFailures,
+) {
     unsafe {
-        let observer: Retained<JellyfinLifecycleObserver> =
-            msg_send![JellyfinLifecycleObserver::class(), new];
+        let observer: Allocated<JellyfinLifecycleObserver> =
+            msg_send![JellyfinLifecycleObserver::class(), alloc];
+        let observer = observer.set_ivars(LifecycleIvars {
+            playback,
+            router,
+            failures,
+        });
+        let observer: Retained<JellyfinLifecycleObserver> = msg_send![super(observer), init];
         let observer_obj: *mut AnyObject = Retained::into_raw(observer) as *mut AnyObject;
+
+        let _: () = msg_send![app, setDelegate: observer_obj];
 
         // App-level hide / unhide arrive via the default notification center.
         let nc: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
@@ -373,12 +464,13 @@ unsafe fn install_lifecycle_observer() {
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "JellyfinDisplayLinkTarget"]
+    #[ivars = Shutdown]
     pub struct JellyfinDisplayLinkTarget;
 
     impl JellyfinDisplayLinkTarget {
         #[unsafe(method(tick:))]
         unsafe fn tick(&self, _link: *mut AnyObject) {
-            if jfn_shutting_down() {
+            if self.ivars().is_requested() {
                 return;
             }
             let driver = INIT_STATE.lock().frame_driver.clone();
@@ -395,23 +487,34 @@ define_class!(
 // Display link lifecycle.
 // =====================================================================
 
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum DisplayLinkError {
+    #[error("the window has no screen")]
+    NoScreen,
+    #[error("the screen gave no display link")]
+    Refused,
+}
+
 /// Build a CADisplayLink bound to `window`'s current screen and add it to
-/// the main run loop. Returns `(target, link)` (both +1-retained) on
-/// success, or `None` if the window has no screen / the factory failed.
+/// the main run loop. Returns `(target, link)` (both +1-retained).
 /// Does NOT touch `InitState` — callers decide how to install the result,
 /// which lets `restart_display_link` build the replacement before tearing
 /// down the old one.
-unsafe fn build_display_link(window: *mut AnyObject) -> Option<(*mut AnyObject, *mut AnyObject)> {
+unsafe fn build_display_link(
+    window: *mut AnyObject,
+    shutdown: &Shutdown,
+) -> Result<(*mut AnyObject, *mut AnyObject), DisplayLinkError> {
     unsafe {
-        let target: Retained<JellyfinDisplayLinkTarget> =
-            msg_send![JellyfinDisplayLinkTarget::class(), new];
+        let target: Allocated<JellyfinDisplayLinkTarget> =
+            msg_send![JellyfinDisplayLinkTarget::class(), alloc];
+        let target = target.set_ivars(shutdown.clone());
+        let target: Retained<JellyfinDisplayLinkTarget> = msg_send![super(target), init];
         let target_obj: *mut AnyObject = Retained::into_raw(target) as *mut AnyObject;
 
         let screen: *mut AnyObject = msg_send![window, screen];
         if screen.is_null() {
-            tracing::error!(target: LOG_TARGET, "[CVDL] window has no screen");
             let _: () = msg_send![target_obj, release];
-            return None;
+            return Err(DisplayLinkError::NoScreen);
         }
         let sel_tick = sel!(tick:);
         let link: *mut AnyObject = msg_send![
@@ -420,9 +523,8 @@ unsafe fn build_display_link(window: *mut AnyObject) -> Option<(*mut AnyObject, 
             selector: sel_tick,
         ];
         if link.is_null() {
-            tracing::error!(target: LOG_TARGET, "[CVDL] displayLinkWithTarget failed");
             let _: () = msg_send![target_obj, release];
-            return None;
+            return Err(DisplayLinkError::Refused);
         }
         // Retain — the result of `-displayLinkWithTarget:selector:` is
         // autoreleased.
@@ -450,22 +552,19 @@ unsafe fn build_display_link(window: *mut AnyObject) -> Option<(*mut AnyObject, 
         ];
         let _: () = msg_send![link, addToRunLoop: main_runloop, forMode: default_ns];
 
-        Some((target_obj, link))
+        Ok((target_obj, link))
     }
 }
 
-unsafe fn start_display_link(state: &mut InitState) -> bool {
-    unsafe {
-        match build_display_link(state.window) {
-            Some((target_obj, link)) => {
-                state.display_link_target = target_obj;
-                state.display_link = link;
-                tracing::info!(target: LOG_TARGET, "[CVDL] started");
-                true
-            }
-            None => false,
-        }
-    }
+unsafe fn start_display_link(
+    state: &mut InitState,
+    shutdown: &Shutdown,
+) -> Result<(), DisplayLinkError> {
+    let (target_obj, link) = unsafe { build_display_link(state.window, shutdown) }?;
+    state.display_link_target = target_obj;
+    state.display_link = link;
+    tracing::info!(target: LOG_TARGET, "[CVDL] started");
+    Ok(())
 }
 
 /// Rebuild the display link against the window's current screen. The
@@ -474,17 +573,13 @@ unsafe fn start_display_link(state: &mut InitState) -> bool {
 /// reconfiguration that display goes away under it and the link stops
 /// ticking, so external BeginFrame stalls and CEF paints nothing new — the
 /// UI looks frozen and unresponsive. Build the replacement first, and only
-/// swap + invalidate the old link if the new one came up, so a transiently
-/// screen-less window on wake never leaves us with no link at all.
-unsafe fn restart_display_link(state: &mut InitState) {
+/// swap + invalidate the old link if the new one came up.
+unsafe fn restart_display_link(
+    state: &mut InitState,
+    shutdown: &Shutdown,
+) -> Result<(), DisplayLinkError> {
     unsafe {
-        let Some((target_obj, link)) = build_display_link(state.window) else {
-            tracing::error!(
-                target: LOG_TARGET,
-                "[CVDL] restart failed to build link; keeping existing link"
-            );
-            return;
-        };
+        let (target_obj, link) = build_display_link(state.window, shutdown)?;
         let old_target = state.display_link_target;
         let old_link = state.display_link;
         state.display_link_target = target_obj;
@@ -498,6 +593,7 @@ unsafe fn restart_display_link(state: &mut InitState) {
         }
         tracing::info!(target: LOG_TARGET, "[CVDL] restarted");
     }
+    Ok(())
 }
 
 unsafe fn stop_display_link(state: &mut InitState) {
@@ -527,25 +623,32 @@ pub fn stop_frame_driver() {
 }
 
 /// Store the driver before starting CADisplayLink on the main thread.
-pub fn start_frame_driver(driver: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+pub(crate) fn start_frame_driver(
+    driver: std::sync::Arc<dyn Fn() + Send + Sync>,
+    shutdown: &Shutdown,
+) -> Result<(), DisplayLinkError> {
     let mut state = INIT_STATE.lock();
     state.frame_driver = Some(driver);
     if !state.display_link.is_null() {
-        return true;
+        return Ok(());
     }
-    unsafe { start_display_link(&mut state) }
+    unsafe { start_display_link(&mut state, shutdown) }
 }
 
 /// Rebuild the link unless shutdown has begun or no window exists.
-fn restart_display_link_locked() {
-    if jfn_shutting_down() {
+fn restart_display_link_locked(failures: &CallbackFailures) {
+    if failures.shutdown.is_requested() {
         return;
     }
     let mut state = INIT_STATE.lock();
     if state.window.is_null() {
         return;
     }
-    unsafe { restart_display_link(&mut state) };
+    let restarted = unsafe { restart_display_link(&mut state, &failures.shutdown) };
+    drop(state);
+    if let Err(error) = restarted {
+        failures.fail(DetachError::new("CADisplayLink restart", error));
+    }
 }
 
 // =====================================================================
@@ -559,7 +662,8 @@ fn restart_display_link_locked() {
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "JellyfinWakeTarget"]
-    pub struct JellyfinWakeTarget;
+    #[ivars = CallbackFailures]
+    struct JellyfinWakeTarget;
 
     impl JellyfinWakeTarget {
         #[unsafe(method(displayLinkNeedsRestart:))]
@@ -568,7 +672,7 @@ define_class!(
                 target: LOG_TARGET,
                 "[WAKE] wake/screen-change; restarting display link"
             );
-            restart_display_link_locked();
+            restart_display_link_locked(self.ivars());
         }
     }
 
@@ -578,9 +682,11 @@ define_class!(
 /// Subscribe to the system wake and screen-reconfiguration notifications
 /// that strand the CADisplayLink on a defunct display. Installed once from
 /// `macos_init`; the target is retained for the process lifetime.
-unsafe fn start_wake_observer(state: &mut InitState) {
+unsafe fn start_wake_observer(state: &mut InitState, failures: CallbackFailures) {
     unsafe {
-        let target: Retained<JellyfinWakeTarget> = msg_send![JellyfinWakeTarget::class(), new];
+        let target: Allocated<JellyfinWakeTarget> = msg_send![JellyfinWakeTarget::class(), alloc];
+        let target = target.set_ivars(failures);
+        let target: Retained<JellyfinWakeTarget> = msg_send![super(target), init];
         let target_obj: *mut AnyObject = Retained::into_raw(target) as *mut AnyObject;
         state.wake_target = target_obj;
 
@@ -631,205 +737,186 @@ unsafe fn start_wake_observer(state: &mut InitState) {
 }
 
 // =====================================================================
-// macos_pump — re-exported from lib.rs (we need it here to drive the
-// wait-for-window loop in macos_init).
-// =====================================================================
-
-use crate::macos_pump_block;
-use std::time::Instant;
-
-// =====================================================================
 // macos_init — locates mpv's NSWindow, swizzles windowShouldClose:,
 // installs the input view, sets up titlebar/theme, starts the display
 // link.
 // =====================================================================
 
-pub fn macos_init(_mpv: *mut c_void) -> Result<(), jfn_platform_abi::PlatformInitError> {
+unsafe fn visible_window() -> *mut AnyObject {
+    unsafe {
+        let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![ns_app, windows];
+        if windows.is_null() {
+            return ptr::null_mut();
+        }
+        let count: usize = msg_send![windows, count];
+        for i in 0..count {
+            let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+            if w.is_null() {
+                continue;
+            }
+            let visible: bool = msg_send![w, isVisible];
+            if visible {
+                // Retain — the returned NSArray entry is owned by
+                // the array; we promote to a strong ref.
+                let _: () = msg_send![w, retain];
+                return w;
+            }
+        }
+        ptr::null_mut()
+    }
+}
+
+pub fn macos_init(
+    _mpv: *mut c_void,
+    playback: &CoordinatorHandle,
+    router: Arc<jfn_input::Router>,
+    cursor: Arc<Mutex<Cursor>>,
+    failures: &CallbackFailures,
+) -> Result<(), PlatformInitError> {
     tracing::info!(target: LOG_TARGET, "[INIT] macos_init: waiting for mpv window");
 
-    let mut state = INIT_STATE.lock();
     unsafe {
         // Block the main run loop until mpv creates its NSWindow. mpv's
         // window-creation work runs as a dispatch on the main queue, which
-        // fires a run-loop source — `macos_pump_block` wakes on that source
-        // without polling. The deadline caps total wait at ~5s; each
-        // iteration drains pending events, blocks until *some* source
-        // fires (typically the window dispatch), then re-checks.
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let windows: *mut AnyObject = msg_send![ns_app, windows];
-            if !windows.is_null() {
-                let count: usize = msg_send![windows, count];
-                for i in 0..count {
-                    let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-                    if w.is_null() {
-                        continue;
-                    }
-                    let visible: bool = msg_send![w, isVisible];
-                    if visible {
-                        // Retain — the returned NSArray entry is owned by
-                        // the array; we promote to a strong ref.
-                        let _: () = msg_send![w, retain];
-                        state.window = w;
-                        break;
-                    }
-                }
+        // fires a run-loop source. Each iteration drains pending events,
+        // checks, then blocks until *some* source fires (typically the
+        // window dispatch).
+        let window = loop {
+            crate::backend::macos_pump();
+            let window = visible_window();
+            if !window.is_null() {
+                break window;
             }
-            if !state.window.is_null() {
-                break;
+            if playback.shutdown().is_requested() {
+                return Err(PlatformInitError::backend(
+                    "macOS window acquisition",
+                    "shutdown was requested before mpv created a visible window",
+                ));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            macos_pump_block(remaining.as_secs_f64());
-        }
-        if state.window.is_null() {
-            return Err(jfn_platform_abi::PlatformInitError::backend(
-                "macOS window acquisition",
-                "mpv did not create a visible window before deadline",
-            ));
-        }
+            crate::backend::macos_wait_for_source();
+        };
+        let mut state = INIT_STATE.lock();
+        state.window = window;
         tracing::info!(target: LOG_TARGET, "[INIT] macos_init: got window={:?}", state.window);
 
         // Swizzle windowShouldClose: on the actual window class — mpv's
         // implementation routes through MP_KEY_CLOSE_WIN which we
-        // disable. Replace with a block that initiates shutdown and
-        // returns NO (we tear down via jfn_shutdown_initiate, not by
-        // letting AppKit close the window).
+        // disable. Replace with a block that requests the shutdown and
+        // returns NO (the shutdown closes the window, not AppKit).
         let cls: *const AnyClass = msg_send![state.window, class];
-        if let Some(method) = cls
+        let method = cls
             .as_ref()
             .and_then(|c| c.instance_method(sel!(windowShouldClose:)))
-        {
-            // Build a block that calls jfn_shutdown_initiate and returns NO.
-            // Block layout: { isa, flags, reserved, invoke, descriptor, ... }.
-            // We use std::ops::Fn boxed by `block2` if available; lacking
-            // a dep on block2 here we hand-roll a global block. Since we
-            // only need one process-wide, a static block suffices.
-            // The block signature for the swizzled method is
-            //   BOOL block(id self, NSWindow* win).
-            unsafe extern "C" fn close_block_invoke(
-                _block: *mut c_void,
-                _self_: *mut AnyObject,
-                _win: *mut AnyObject,
-            ) -> Bool {
-                jfn_shutdown_initiate();
+            .ok_or_else(|| {
+                PlatformInitError::backend(
+                    "macOS window close button",
+                    "the window class has no windowShouldClose:",
+                )
+            })?;
+        // The block signature for the swizzled method is
+        //   BOOL block(id self, NSWindow* win).
+        let shutdown = playback.shutdown().clone();
+        let close = block2::RcBlock::new(
+            move |_window: *mut AnyObject, _sender: *mut AnyObject| -> Bool {
+                shutdown.request();
                 Bool::NO
-            }
-            // Hand-rolled "global" block — flags = BLOCK_IS_GLOBAL (1<<28),
-            // a single invoke slot. Layout matches the ABI Apple
-            // documents in <Block.h>.
-            #[repr(C)]
-            struct GlobalBlock {
-                isa: *const c_void,
-                flags: i32,
-                reserved: i32,
-                invoke: unsafe extern "C" fn(*mut c_void, *mut AnyObject, *mut AnyObject) -> Bool,
-                descriptor: *const BlockDescriptor,
-            }
-            #[repr(C)]
-            struct BlockDescriptor {
-                reserved: usize,
-                size: usize,
-            }
-            unsafe impl Sync for GlobalBlock {}
-            unsafe extern "C" {
-                static _NSConcreteGlobalBlock: c_void;
-            }
-            static BLOCK_DESC: BlockDescriptor = BlockDescriptor {
-                reserved: 0,
-                size: std::mem::size_of::<GlobalBlock>(),
-            };
-            static BLOCK: GlobalBlock = GlobalBlock {
-                isa: unsafe { &_NSConcreteGlobalBlock as *const c_void },
-                flags: 1 << 28, // BLOCK_IS_GLOBAL
-                reserved: 0,
-                invoke: close_block_invoke,
-                descriptor: &BLOCK_DESC,
-            };
-            let imp = imp_implementationWithBlock(
-                std::ptr::from_ref(&BLOCK).cast_mut().cast::<AnyObject>(),
-            );
-            let _ = method.set_implementation(imp);
-        }
+            },
+        );
+        // The runtime copies the block, so it outlives `close`.
+        let imp = imp_implementationWithBlock(block2::RcBlock::as_ptr(&close).cast::<AnyObject>());
+        let _ = method.set_implementation(imp);
 
         // Clear --force-window-position so subsequent reconfigs don't
         // re-snap the window back to the saved boot position.
-        jfn_mpv_set_force_window_position(false);
+        playback
+            .player()
+            .mpv()
+            .and_then(|mpv| mpv.set_force_window_position(false))
+            .map_err(|e| PlatformInitError::backend("mpv force-window-position", e))?;
 
         // Dock icon.
+        let no_icon = |reason| PlatformInitError::backend("macOS dock icon", reason);
         let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
-        if !bundle.is_null() {
-            let res_path: *mut AnyObject = msg_send![bundle, resourcePath];
-            if !res_path.is_null() {
-                let icon_name = c"AppIcon.icns";
-                let icon_ns: *mut AnyObject = msg_send![
-                    class!(NSString),
-                    stringWithUTF8String: icon_name.as_ptr()
-                ];
-                let icon_path: *mut AnyObject = msg_send![
-                    res_path,
-                    stringByAppendingPathComponent: icon_ns
-                ];
-                if !icon_path.is_null() {
-                    let icon: *mut AnyObject = msg_send![class!(NSImage), alloc];
-                    let icon: *mut AnyObject = msg_send![
-                        icon,
-                        initWithContentsOfFile: icon_path
-                    ];
-                    if !icon.is_null() {
-                        let ns_app: *mut AnyObject =
-                            msg_send![class!(NSApplication), sharedApplication];
-                        let _: () = msg_send![ns_app, setApplicationIconImage: icon];
-                        let _: () = msg_send![icon, release];
-                    }
-                }
-            }
+        if bundle.is_null() {
+            return Err(no_icon("the app has no bundle"));
         }
+        let res_path: *mut AnyObject = msg_send![bundle, resourcePath];
+        if res_path.is_null() {
+            return Err(no_icon("the bundle has no resource directory"));
+        }
+        let icon_name = NSString::from_str("AppIcon.icns");
+        let icon_path: *mut AnyObject =
+            msg_send![res_path, stringByAppendingPathComponent: &*icon_name];
+        let icon: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let icon: *mut AnyObject = msg_send![icon, initWithContentsOfFile: icon_path];
+        if icon.is_null() {
+            return Err(no_icon("AppIcon.icns is not a readable image"));
+        }
+        let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![ns_app, setApplicationIconImage: icon];
+        let _: () = msg_send![icon, release];
 
         // Transparent titlebar.
         let _: () = msg_send![state.window, setTitlebarAppearsTransparent: true];
-        // NSWindowTitleHidden == 1.
-        let _: () = msg_send![state.window, setTitleVisibility: 1isize];
-        let mask: u64 = msg_send![state.window, styleMask];
-        // NSWindowStyleMaskFullSizeContentView == 1 << 15.
-        let _: () = msg_send![state.window, setStyleMask: (mask | (1u64 << 15))];
+        let _: () = msg_send![state.window, setTitleVisibility: NSWindowTitleVisibility::Hidden];
+        let mask: NSWindowStyleMask = msg_send![state.window, styleMask];
+        let _: () = msg_send![
+            state.window,
+            setStyleMask: mask | NSWindowStyleMask::FullSizeContentView
+        ];
 
         let content_view: *mut AnyObject = msg_send![state.window, contentView];
-        if !content_view.is_null() {
-            let layer: *mut AnyObject = msg_send![content_view, layer];
-            if layer.is_null() {
-                let _: () = msg_send![content_view, setWantsLayer: true];
-            }
+        if content_view.is_null() {
+            return Err(PlatformInitError::backend(
+                "macOS window",
+                WindowError::NoContentView,
+            ));
+        }
+        let layer: *mut AnyObject = msg_send![content_view, layer];
+        if layer.is_null() {
+            let _: () = msg_send![content_view, setWantsLayer: true];
         }
 
         // Cover AppKit fill before CEF delivers its first frame.
         const K_BG_COLOR: u32 = 0x101010;
         // Apply directly — we're on the main thread here. Use the lock-free
         // helper since we already hold INIT_STATE.
-        apply_theme_color_to_window(state.window, K_BG_COLOR);
+        apply_theme_color_to_window(state.window, K_BG_COLOR)
+            .map_err(|error| PlatformInitError::backend("macOS window background", error))?;
 
         // Adopt the +1-retained NSView returned by the input module.
-        state.input_view = jfn_input_macos_create_view() as *mut AnyObject;
-        if !state.input_view.is_null() && !content_view.is_null() {
-            let bounds: NSRect = msg_send![content_view, bounds];
-            let _: () = msg_send![state.input_view, setFrame: bounds];
-            // NSViewWidthSizable | NSViewHeightSizable = (1<<1) | (1<<4).
-            let mask: u64 = (1u64 << 1) | (1u64 << 4);
-            let _: () = msg_send![state.input_view, setAutoresizingMask: mask];
-            let _: () = msg_send![content_view, addSubview: state.input_view];
+        state.input_view =
+            jfn_input_macos_create_view(router, cursor, failures.clone()) as *mut AnyObject;
+        if state.input_view.is_null() {
+            return Err(PlatformInitError::backend(
+                "macOS input view",
+                "AppKit created no view",
+            ));
         }
+        let bounds: NSRect = msg_send![content_view, bounds];
+        let _: () = msg_send![state.input_view, setFrame: bounds];
+        let _: () = msg_send![
+            state.input_view,
+            setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable
+        ];
+        let _: () = msg_send![content_view, addSubview: state.input_view];
 
         let _: () = msg_send![state.window, setAcceptsMouseMovedEvents: true];
-        let _: () = msg_send![state.window, makeFirstResponder: state.input_view];
+        let focused: bool = msg_send![state.window, makeFirstResponder: state.input_view];
+        if !focused {
+            return Err(PlatformInitError::backend(
+                "macOS input view",
+                "the window refused it as first responder",
+            ));
+        }
 
         // Restart the link on wake / screen reconfiguration — otherwise it
         // stays bound to a display that slept and stops ticking. The link
         // itself is added to the run loop by `start_frame_driver`, once there
         // is a driver for its ticks to reach.
-        start_wake_observer(&mut state);
+        start_wake_observer(&mut state, failures.clone());
 
         tracing::info!(
             target: LOG_TARGET,
@@ -847,7 +934,7 @@ pub fn macos_init(_mpv: *mut c_void) -> Result<(), jfn_platform_abi::PlatformIni
 
 use crate::compositor::jfn_macos_compositor_cleanup;
 
-pub fn macos_cleanup() {
+pub fn macos_cleanup(failures: &CallbackFailures) -> Result<(), DetachError> {
     let mut state = INIT_STATE.lock();
     unsafe {
         stop_display_link(&mut state);
@@ -865,6 +952,8 @@ pub fn macos_cleanup() {
             state.window = ptr::null_mut();
         }
     }
+    drop(state);
+    failures.take()
 }
 
 // =====================================================================
@@ -872,11 +961,16 @@ pub fn macos_cleanup() {
 // set the activation policy, build the App + Edit menu bar.
 // =====================================================================
 
-pub fn macos_early_init() {
+pub fn macos_early_init(
+    playback: &CoordinatorHandle,
+    router: &Arc<jfn_input::Router>,
+    open_about: &Arc<dyn Fn() + Send + Sync>,
+    failures: &CallbackFailures,
+) -> Result<(), PlatformInitError> {
     unsafe {
         // Attach CefAppProtocol to our subclass before -sharedApplication
         // is called so CEF's runtime conforms-to check passes.
-        attach_cef_app_protocol(JellyfinApplication::class());
+        attach_cef_app_protocol(JellyfinApplication::class())?;
 
         let app_obj: *mut AnyObject = msg_send![JellyfinApplication::class(), sharedApplication];
 
@@ -898,13 +992,10 @@ pub fn macos_early_init() {
         // Subprocesses (GPU, renderer): hide from Dock and skip menu setup.
         let subproc = std::env::var_os("JELLYFIN_CEF_SUBPROCESS").is_some();
         if subproc {
-            // NSApplicationActivationPolicyProhibited = 2.
-            let _: () = msg_send![app_obj, setActivationPolicy: 2isize];
-            return;
+            return set_activation_policy(app_obj, NSApplicationActivationPolicy::Prohibited);
         }
 
-        // NSApplicationActivationPolicyRegular = 0.
-        let _: () = msg_send![app_obj, setActivationPolicy: 0isize];
+        set_activation_policy(app_obj, NSApplicationActivationPolicy::Regular)?;
 
         // Disable AppKit's automatic Edit-menu inserts (Dictation,
         // Character Palette) so a plain "e" can't trigger them.
@@ -919,13 +1010,20 @@ pub fn macos_early_init() {
 
         // Allocate the App menu target (kept alive for process lifetime
         // via INIT_STATE).
-        let mt: Retained<JellyfinAppMenuTarget> = msg_send![JellyfinAppMenuTarget::class(), new];
+        let mt: Allocated<JellyfinAppMenuTarget> = msg_send![JellyfinAppMenuTarget::class(), alloc];
+        let mt = mt.set_ivars(Arc::clone(open_about));
+        let mt: Retained<JellyfinAppMenuTarget> = msg_send![super(mt), init];
         let mt_obj: *mut AnyObject = Retained::into_raw(mt) as *mut AnyObject;
         INIT_STATE.lock().app_menu_target = mt_obj;
 
         // Subscribe to NSApplication hide/unhide and NSWorkspace sleep/wake
         // so the manager FSM can drive CEF visibility on lifecycle changes.
-        install_lifecycle_observer();
+        install_lifecycle_observer(
+            app_obj,
+            playback.clone(),
+            Arc::clone(router),
+            failures.clone(),
+        );
 
         // Build the menu bar.
         let menubar: *mut AnyObject = msg_send![class!(NSMenu), alloc];
@@ -945,13 +1043,18 @@ pub fn macos_early_init() {
             sel!(showAbout:),
             "",
             Some(mt_obj),
-            0,
+            NSEventModifierFlags::empty(),
         );
         add_separator(app_menu);
-        add_menu_item(app_menu, "Hide Jellium Desktop", sel!(hide:), "h", None, 0);
-        // NSEventModifierFlagOption | NSEventModifierFlagCommand
-        // = (1 << 19) | (1 << 20).
-        let opt_cmd_mask: u64 = (1u64 << 19) | (1u64 << 20);
+        add_menu_item(
+            app_menu,
+            "Hide Jellium Desktop",
+            sel!(hide:),
+            "h",
+            None,
+            NSEventModifierFlags::empty(),
+        );
+        let opt_cmd_mask = NSEventModifierFlags::Option | NSEventModifierFlags::Command;
         add_menu_item(
             app_menu,
             "Hide Others",
@@ -966,10 +1069,17 @@ pub fn macos_early_init() {
             sel!(unhideAllApplications:),
             "",
             None,
-            0,
+            NSEventModifierFlags::empty(),
         );
         add_separator(app_menu);
-        add_menu_item(app_menu, "Quit", sel!(terminate:), "q", None, 0);
+        add_menu_item(
+            app_menu,
+            "Quit",
+            sel!(terminate:),
+            "q",
+            None,
+            NSEventModifierFlags::empty(),
+        );
 
         let _: () = msg_send![app_item, setSubmenu: app_menu];
         let _: () = msg_send![app_menu, release];
@@ -985,14 +1095,56 @@ pub fn macos_early_init() {
             msg_send![class!(NSString), stringWithUTF8String: c"Edit".as_ptr()];
         let edit_menu: *mut AnyObject = msg_send![edit_menu, initWithTitle: title_ns];
 
-        add_menu_item(edit_menu, "Undo", sel!(undo:), "z", None, 0);
-        add_menu_item(edit_menu, "Redo", sel!(redo:), "Z", None, 0);
+        add_menu_item(
+            edit_menu,
+            "Undo",
+            sel!(undo:),
+            "z",
+            None,
+            NSEventModifierFlags::empty(),
+        );
+        add_menu_item(
+            edit_menu,
+            "Redo",
+            sel!(redo:),
+            "Z",
+            None,
+            NSEventModifierFlags::empty(),
+        );
         add_separator(edit_menu);
-        add_menu_item(edit_menu, "Cut", sel!(cut:), "x", None, 0);
-        add_menu_item(edit_menu, "Copy", sel!(copy:), "c", None, 0);
-        add_menu_item(edit_menu, "Paste", sel!(paste:), "v", None, 0);
+        add_menu_item(
+            edit_menu,
+            "Cut",
+            sel!(cut:),
+            "x",
+            None,
+            NSEventModifierFlags::empty(),
+        );
+        add_menu_item(
+            edit_menu,
+            "Copy",
+            sel!(copy:),
+            "c",
+            None,
+            NSEventModifierFlags::empty(),
+        );
+        add_menu_item(
+            edit_menu,
+            "Paste",
+            sel!(paste:),
+            "v",
+            None,
+            NSEventModifierFlags::empty(),
+        );
         add_separator(edit_menu);
-        add_menu_item(edit_menu, "Select All", sel!(selectAll:), "a", None, 0);
+        add_menu_item(
+            edit_menu,
+            "Select All",
+            sel!(selectAll:),
+            "a",
+            None,
+            NSEventModifierFlags::empty(),
+        );
 
         let _: () = msg_send![edit_item, setSubmenu: edit_menu];
         let _: () = msg_send![edit_menu, release];
@@ -1002,6 +1154,22 @@ pub fn macos_early_init() {
         let _: () = msg_send![menubar, release];
 
         let _: () = msg_send![app_obj, activateIgnoringOtherApps: true];
+    }
+    Ok(())
+}
+
+unsafe fn set_activation_policy(
+    app: *mut AnyObject,
+    policy: NSApplicationActivationPolicy,
+) -> Result<(), PlatformInitError> {
+    let accepted: bool = unsafe { msg_send![app, setActivationPolicy: policy] };
+    if accepted {
+        Ok(())
+    } else {
+        Err(PlatformInitError::backend(
+            "macOS activation policy",
+            "AppKit refused it",
+        ))
     }
 }
 
@@ -1018,30 +1186,22 @@ unsafe fn add_menu_item(
     action: Sel,
     key_equiv: &str,
     target: Option<*mut AnyObject>,
-    modifier_mask: u64,
+    modifier_mask: NSEventModifierFlags,
 ) {
     unsafe {
-        let title_c = std::ffi::CString::new(title).unwrap_or_default();
-        let title_ns: *mut AnyObject = msg_send![
-            class!(NSString),
-            stringWithUTF8String: title_c.as_ptr()
-        ];
-        let ke_c = std::ffi::CString::new(key_equiv).unwrap_or_default();
-        let ke_ns: *mut AnyObject = msg_send![
-            class!(NSString),
-            stringWithUTF8String: ke_c.as_ptr()
-        ];
+        let title_ns = NSString::from_str(title);
+        let ke_ns = NSString::from_str(key_equiv);
         let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
         let item: *mut AnyObject = msg_send![
             item,
-            initWithTitle: title_ns,
+            initWithTitle: &*title_ns,
             action: action,
-            keyEquivalent: ke_ns,
+            keyEquivalent: &*ke_ns,
         ];
         if let Some(t) = target {
             let _: () = msg_send![item, setTarget: t];
         }
-        if modifier_mask != 0 {
+        if !modifier_mask.is_empty() {
             let _: () = msg_send![item, setKeyEquivalentModifierMask: modifier_mask];
         }
         let _: () = msg_send![menu, addItem: item];

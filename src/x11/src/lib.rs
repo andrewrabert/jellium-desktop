@@ -5,7 +5,6 @@
 pub(crate) mod conn_source;
 pub mod geometry;
 pub(crate) mod input;
-pub(crate) mod input_lifecycle;
 pub mod lifecycle;
 pub mod make_platform;
 pub(crate) mod menu;
@@ -23,4 +22,4 @@ pub mod surface;
 pub(crate) mod window_source;
 pub(crate) mod x11_state;
 
-pub use paint_override::{X11PaintOverride, paint_override, set_paint_override};
+pub use paint_override::X11PaintOverride;

@@ -1,8 +1,10 @@
 //! Pure deterministic state machine. No threads, globals, or I/O.
 
+use jfn_mpv::api::TrackSelection;
+
 use crate::types::{
-    EndReason, MediaType, PlaybackAction, PlaybackActionKind, PlaybackBufferedRange, PlaybackEvent,
-    PlaybackEventKind, PlaybackPhase, PlaybackSnapshot, PlayerPresence, ScreenMode,
+    EndReason, MediaType, PlaybackAction, PlaybackBufferedRange, PlaybackEvent, PlaybackEventKind,
+    PlaybackPhase, PlaybackSnapshot, PlayerPresence, ScreenMode, WebTransport,
 };
 
 pub struct PlaybackStateMachine {
@@ -12,6 +14,7 @@ pub struct PlaybackStateMachine {
     stall: Stall,
     frame_available: bool,
     last_known_item_id: String,
+    requested_tracks: Option<TrackSelection>,
     pending_actions: Vec<PlaybackAction>,
 }
 
@@ -38,6 +41,7 @@ impl PlaybackStateMachine {
             stall: Stall::default(),
             frame_available: false,
             last_known_item_id: String::new(),
+            requested_tracks: None,
             pending_actions: Vec::new(),
         }
     }
@@ -62,14 +66,20 @@ impl PlaybackStateMachine {
         self.pending_load = false;
         self.pause_requested = false;
         self.frame_available = false;
-        self.pending_actions.push(PlaybackAction {
-            kind: PlaybackActionKind::ApplyPendingTrackSelectionAndPlay,
-        });
+        if let Some(tracks) = self.requested_tracks.take() {
+            self.pending_actions
+                .push(PlaybackAction::ApplyTrackSelectionAndPlay(tracks));
+        }
         vec![PlaybackEvent::new(PlaybackEventKind::TrackLoaded)]
     }
 
-    pub fn on_load_starting(&mut self, item_id: String) -> Vec<PlaybackEvent> {
+    pub fn on_load_starting(
+        &mut self,
+        item_id: String,
+        tracks: TrackSelection,
+    ) -> Vec<PlaybackEvent> {
         self.pending_load = true;
+        self.requested_tracks = Some(tracks);
         self.s.presence = PlayerPresence::Present;
         self.s.phase = PlaybackPhase::Starting;
         self.s.seeking = false;
@@ -296,6 +306,11 @@ impl PlaybackStateMachine {
         vec![PlaybackEvent::new(PlaybackEventKind::BufferedRangesChanged)]
     }
 
+    pub fn on_web_transport(&mut self, transport: WebTransport) {
+        self.pending_actions
+            .push(PlaybackAction::WebTransport(transport));
+    }
+
     pub fn on_display_hz(&mut self, hz: f64) -> Vec<PlaybackEvent> {
         if self.s.display_hz.total_cmp(&hz).is_eq() {
             return vec![];
@@ -342,6 +357,17 @@ fn apply_buffering_change(sm: &mut PlaybackStateMachine) -> Vec<PlaybackEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jfn_mpv::api::AudioSelection;
+
+    fn tracks(audio: i64) -> TrackSelection {
+        TrackSelection {
+            video: 1,
+            audio: AudioSelection::Track(audio),
+            subtitle: 0,
+            external_audio_url: None,
+            external_sub_url: None,
+        }
+    }
 
     fn has(events: &[PlaybackEvent], kind: PlaybackEventKind) -> bool {
         events.iter().any(|e| e.kind == kind)
@@ -373,7 +399,7 @@ mod tests {
     #[test]
     fn load_starting_emits_track_loaded() {
         let mut sm = PlaybackStateMachine::new();
-        let out = sm.on_load_starting(String::new());
+        let out = sm.on_load_starting(String::new(), tracks(2));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].kind, PlaybackEventKind::TrackLoaded);
         let s = sm.snapshot();
@@ -382,9 +408,24 @@ mod tests {
     }
 
     #[test]
+    fn file_loaded_applies_the_tracks_of_the_latest_load_once() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.on_load_starting("item-A".into(), tracks(2));
+        sm.on_load_starting("item-B".into(), tracks(3));
+        sm.on_end_file(EndReason::Canceled, String::new());
+        sm.on_file_loaded();
+        assert_eq!(
+            sm.consume_actions(),
+            [PlaybackAction::ApplyTrackSelectionAndPlay(tracks(3))]
+        );
+        sm.on_file_loaded();
+        assert!(sm.consume_actions().is_empty());
+    }
+
+    #[test]
     fn position_seed_survives_file_loaded() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         sm.on_position(5_000_000);
         assert_eq!(sm.snapshot().position_us, 5_000_000);
         sm.on_file_loaded();
@@ -398,7 +439,7 @@ mod tests {
         sm.on_pause_changed(false);
         sm.on_position(1_000_000);
 
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         sm.on_position(8_000_000);
         let out = sm.on_end_file(EndReason::Eof, String::new());
         assert!(!has(&out, PlaybackEventKind::Finished));
@@ -410,14 +451,14 @@ mod tests {
     #[test]
     fn variant_switch_first_load_then_same_id_reload() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         assert!(!sm.snapshot().variant_switch_pending);
         sm.on_file_loaded();
         assert!(!sm.snapshot().variant_switch_pending);
         sm.on_pause_changed(false);
         assert_eq!(sm.snapshot().phase, PlaybackPhase::Playing);
 
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         assert!(sm.snapshot().variant_switch_pending);
         sm.on_file_loaded();
         assert!(sm.snapshot().variant_switch_pending);
@@ -429,11 +470,11 @@ mod tests {
     #[test]
     fn variant_switch_cleared_by_started_from_buffering_clear() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         sm.on_file_loaded();
         sm.on_pause_changed(false);
 
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         sm.on_file_loaded();
         assert!(sm.snapshot().variant_switch_pending);
         sm.on_paused_for_cache(true);
@@ -447,10 +488,10 @@ mod tests {
     #[test]
     fn variant_switch_cleared_by_terminal() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         sm.on_file_loaded();
         sm.on_pause_changed(false);
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         assert!(sm.snapshot().variant_switch_pending);
         sm.on_end_file(EndReason::Error, "boom".into());
         assert!(!sm.snapshot().variant_switch_pending);
@@ -459,29 +500,29 @@ mod tests {
     #[test]
     fn variant_switch_false_on_different_id() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         sm.on_file_loaded();
-        sm.on_load_starting("item-B".into());
+        sm.on_load_starting("item-B".into(), tracks(2));
         assert!(!sm.snapshot().variant_switch_pending);
     }
 
     #[test]
     fn variant_switch_empty_id_never_marks() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         sm.on_file_loaded();
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         assert!(!sm.snapshot().variant_switch_pending);
     }
 
     #[test]
     fn variant_switch_terminal_clears_identity() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         sm.on_file_loaded();
         sm.on_pause_changed(false);
         sm.on_end_file(EndReason::Eof, String::new());
-        sm.on_load_starting("item-A".into());
+        sm.on_load_starting("item-A".into(), tracks(2));
         assert!(!sm.snapshot().variant_switch_pending);
     }
 
@@ -492,7 +533,7 @@ mod tests {
         sm.on_pause_changed(false);
         assert_eq!(sm.snapshot().phase, PlaybackPhase::Playing);
 
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         let out = sm.on_end_file(EndReason::Eof, String::new());
         assert!(!has(&out, PlaybackEventKind::Finished));
         assert!(!has(&out, PlaybackEventKind::Canceled));
@@ -511,7 +552,7 @@ mod tests {
         let mut sm = PlaybackStateMachine::new();
         sm.on_file_loaded();
         sm.on_pause_changed(false);
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         let out = sm.on_end_file(EndReason::Canceled, String::new());
         assert!(!has(&out, PlaybackEventKind::Canceled));
         assert_eq!(sm.snapshot().phase, PlaybackPhase::Starting);
@@ -522,7 +563,7 @@ mod tests {
         let mut sm = PlaybackStateMachine::new();
         sm.on_file_loaded();
         sm.on_pause_changed(false);
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         let out = sm.on_end_file(EndReason::Error, "boom".into());
         assert!(has(&out, PlaybackEventKind::Error));
         assert_eq!(sm.snapshot().phase, PlaybackPhase::Stopped);
@@ -532,7 +573,7 @@ mod tests {
     #[test]
     fn file_loaded_clears_stale_pending_load() {
         let mut sm = PlaybackStateMachine::new();
-        sm.on_load_starting(String::new());
+        sm.on_load_starting(String::new(), tracks(2));
         sm.on_file_loaded();
         let out = sm.on_end_file(EndReason::Eof, String::new());
         assert!(has(&out, PlaybackEventKind::Finished));

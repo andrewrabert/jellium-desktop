@@ -1,6 +1,9 @@
 //! Wayland [`MpvHost`]: starts the proxy mpv connects to in place of the
 //! compositor, and drives the app-owned root window.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
 use crate::mpv_proxy::start;
 use crate::runtime::WlRuntime;
 use jfn_platform_abi::{LocalBoxFuture, MpvHost, PlatformInitError, WindowDecorations};
@@ -34,8 +37,12 @@ impl MpvHost for WaylandMpvHost {
         None
     }
 
-    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
-        Box::pin(crate::root_window::ensure_started(self.rt))
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, Result<(), PlatformInitError>> {
+        Box::pin(async {
+            crate::root_window::ensure_started(self.rt)
+                .await
+                .map_err(|e| PlatformInitError::backend("Wayland root window", e))
+        })
     }
 
     fn detach(&self) {}
@@ -51,9 +58,9 @@ async fn start_proxy(
         .await
         .and_then(|proxy| rt.proxy().set_proxy(proxy))
         .map_err(|e| PlatformInitError::backend("Wayland mpv proxy start", e))?;
-    let disp = proxy.display_name().to_string_lossy().into_owned();
-    tracing::info!(target: "Main", "proxy listening on {disp}");
+    let socket_name = OsStr::from_bytes(proxy.display_name().to_bytes());
+    tracing::info!(target: "Main", "proxy listening on {}", socket_name.display());
     rt.root().set_decorations(configured);
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &disp) };
+    unsafe { std::env::set_var("WAYLAND_DISPLAY", socket_name) };
     Ok(())
 }

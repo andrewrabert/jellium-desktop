@@ -26,10 +26,13 @@ pub mod color;
 pub mod probe;
 
 pub use command::Command;
-pub use error::{Error, Result};
-pub use event::{EndFileReason, Event, LogMessage, ObserveId, PropertyValue, ReplyUserdata};
-pub use event_loop::EventLoop;
-pub use handle::{Handle, WakeupCallback};
+pub use error::{Error, Result, check};
+pub use event::{
+    EndFileReason, Event, FIRE_AND_FORGET_REPLY, LogMessage, ObserveId, PropertyValue,
+    ReplyUserdata,
+};
+pub use event_loop::{EventLoop, EventLoopError};
+pub use handle::{Handle, ReadError, WakeupCallback};
 pub use log::{LogLevel, forward_to_tracing as forward_log_to_tracing};
-pub use node::{Node, NodeArray, NodeMap};
+pub use node::{DecodeError, Node, NodeArray, NodeMap};
 pub use property::Format;

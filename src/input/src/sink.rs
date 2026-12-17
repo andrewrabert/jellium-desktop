@@ -4,10 +4,10 @@
 //! slot, the shell overlay fills the shell slot — and an unfilled slot drops
 //! everything routed to it.
 
+use crate::Router;
+use crate::route::ShellState;
 use jfn_platform_abi::{WebPoint, WindowPoint};
-use parking_lot::Mutex;
 use std::os::raw::c_int;
-use std::sync::OnceLock;
 
 pub trait WebInput: Send + Sync {
     #[allow(clippy::too_many_arguments)] // mirrors CEF's KeyEvent layout 1:1
@@ -107,18 +107,6 @@ pub enum FieldText {
     Selected,
 }
 
-static FIELD_EDIT: Mutex<Option<FieldEdit>> = Mutex::new(None);
-
-/// Published by the shell overlay after every pass; `None` when no shell field
-/// is focused, which is also the state in which jellyfin-web owns input.
-pub fn publish_field_edit(state: Option<FieldEdit>) {
-    *FIELD_EDIT.lock() = state;
-}
-
-pub fn field_edit() -> Option<FieldEdit> {
-    *FIELD_EDIT.lock()
-}
-
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum EditCommand {
     Undo,
@@ -129,106 +117,137 @@ pub enum EditCommand {
     SelectAll,
 }
 
-static WEB: OnceLock<Box<dyn WebInput>> = OnceLock::new();
-static SHELL: OnceLock<Box<dyn ShellInput>> = OnceLock::new();
-
-pub fn install_web(w: Box<dyn WebInput>) {
-    let _ = WEB.set(w);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumerInstalled {
+    Web,
+    Shell,
 }
 
-pub fn install_shell(s: Box<dyn ShellInput>) {
-    let _ = SHELL.set(s);
+impl std::fmt::Display for ConsumerInstalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Web => "the router already feeds a web overlay",
+            Self::Shell => "the router already feeds a shell overlay",
+        })
+    }
 }
 
-static STATE: Mutex<Option<crate::route::ShellState>> = Mutex::new(None);
+impl std::error::Error for ConsumerInstalled {}
 
 /// The two reports the web overlay's keyboard focus is computed from, and the
 /// belief it was last handed.
-struct WebFocus {
+pub(crate) struct WebFocus {
     /// The window's keyboard focus as the last backend report named it.
     window: bool,
     /// Whether a modal owns input, as the shell overlay last published it.
     modal_open: bool,
-    /// What a live web sink took; `None` until the browser now behind the sink
-    /// has taken anything.
-    published: Option<bool>,
+    published: Published,
 }
 
-/// Seeded focused with no modal: the window is activated when it is mapped,
-/// every backend reports each later change, and the shell overlay publishes a
-/// state before it opens a modal.
-static WEB_FOCUS: Mutex<WebFocus> = Mutex::new(WebFocus {
-    window: true,
-    modal_open: false,
-    published: None,
-});
+/// The focus the live browser was last told.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Published {
+    Untold,
+    Told { focused: bool },
+}
 
-/// Applies `report` and hands the web overlay the focus the two reports imply,
-/// when that is not what a live sink already took.
-///
-/// The lock is held across the hand-off, so a window-focus report and a modal
-/// flip cannot interleave and the report that lands last is the belief the web
-/// overlay is left holding. It is the outermost lock on every path that reaches
-/// here — the CEF client invokes its created callback holding none of its own —
-/// and the web sink's browser lock is the only one taken under it.
-fn report_web_focus(report: impl FnOnce(&mut WebFocus)) {
-    let mut focus = WEB_FOCUS.lock();
-    report(&mut focus);
-    let belief = crate::route::web_focus(focus.window, focus.modal_open);
-    if focus.published == Some(belief) {
-        return;
-    }
-    let Some(web) = web_sink() else {
-        return;
+impl WebFocus {
+    /// Seeded focused with no modal: the window is activated when it is mapped,
+    /// every backend reports each later change, and the shell overlay publishes a
+    /// state before it opens a modal.
+    pub(crate) const ACTIVATED: Self = Self {
+        window: true,
+        modal_open: false,
+        published: Published::Untold,
     };
-    web.set_focus(belief);
-    focus.published = Some(belief);
 }
 
-/// The browser behind the web sink became live.
-///
-/// A browser holds no focus of
-/// the router's until it is told one, so the belief the two reports imply is
-/// handed to it here — including one published while no live sink existed,
-/// which reached nothing.
-pub fn web_became_live() {
-    report_web_focus(|focus| focus.published = None);
-}
-
-/// The window's keyboard focus, as a backend reports it.
-pub(crate) fn set_window_focused(focused: bool) {
-    report_web_focus(|focus| focus.window = focused);
-}
-
-/// Publish the shell overlay's routing state. The shell overlay is the only
-/// publisher; a change of `modal_open` moves keyboard focus off or back onto
-/// the web overlay.
-pub fn publish_shell_state(state: crate::route::ShellState) {
-    *STATE.lock() = Some(state);
-    report_web_focus(|focus| focus.modal_open = state.modal_open);
-}
-
-/// The shell overlay's routing state, `None` until it has published one.
-pub fn shell_state() -> Option<crate::route::ShellState> {
-    *STATE.lock()
-}
-
-/// The installed web sink while the browser behind it is live; `None` before
-/// one is installed and whenever its browser does not exist.
-fn web_sink() -> Option<&'static dyn WebInput> {
-    let web = WEB.get()?;
-    web.is_alive().then_some(&**web)
-}
-
-pub(crate) fn with_web<F: FnOnce(&dyn WebInput)>(f: F) {
-    if let Some(w) = web_sink() {
-        f(w);
+impl Router {
+    /// # Errors
+    /// Fails when a web overlay is already installed.
+    pub fn install_web(&self, web: Box<dyn WebInput>) -> Result<(), ConsumerInstalled> {
+        self.web.set(web).map_err(|_web| ConsumerInstalled::Web)
     }
-}
 
-pub(crate) fn with_shell<F: FnOnce(&dyn ShellInput)>(f: F) {
-    if let Some(s) = SHELL.get() {
-        f(&**s);
+    /// # Errors
+    /// Fails when a shell overlay is already installed.
+    pub fn install_shell(&self, shell: Box<dyn ShellInput>) -> Result<(), ConsumerInstalled> {
+        self.shell
+            .set(shell)
+            .map_err(|_shell| ConsumerInstalled::Shell)
+    }
+
+    /// Published by the shell overlay after every pass; `None` when no shell field
+    /// is focused, which is also the state in which jellyfin-web owns input.
+    pub fn publish_field_edit(&self, state: Option<FieldEdit>) {
+        *self.field_edit.lock() = state;
+    }
+
+    pub fn field_edit(&self) -> Option<FieldEdit> {
+        *self.field_edit.lock()
+    }
+
+    /// Applies `report`, then tells the live browser its focus if that changed.
+    ///
+    /// The lock is held while the browser is told, so the last report wins. The
+    /// web sink takes its browser lock under this one. No caller may hold a lock
+    /// when it calls this.
+    fn report_web_focus(&self, report: impl FnOnce(&mut WebFocus)) {
+        let mut focus = self.web_focus.lock();
+        report(&mut focus);
+        let belief = crate::route::web_focus(focus.window, focus.modal_open);
+        let told = Published::Told { focused: belief };
+        if focus.published == told {
+            return;
+        }
+        let Some(web) = self.web_sink() else {
+            return;
+        };
+        web.set_focus(belief);
+        focus.published = told;
+    }
+
+    /// The browser behind the web sink became live. A new browser does not know
+    /// its focus, so it is told here.
+    pub fn web_became_live(&self) {
+        self.report_web_focus(|focus| focus.published = Published::Untold);
+    }
+
+    /// The window's keyboard focus, as a backend reports it.
+    pub(crate) fn set_window_focused(&self, focused: bool) {
+        self.report_web_focus(|focus| focus.window = focused);
+    }
+
+    /// Publish the shell overlay's routing state. The shell overlay is the only
+    /// publisher; a change of `modal_open` moves keyboard focus off or back onto
+    /// the web overlay.
+    pub fn publish_shell_state(&self, state: ShellState) {
+        *self.shell_state.lock() = Some(state);
+        self.report_web_focus(|focus| focus.modal_open = state.modal_open);
+    }
+
+    /// The shell overlay's routing state, `None` until it has published one.
+    pub fn shell_state(&self) -> Option<ShellState> {
+        *self.shell_state.lock()
+    }
+
+    /// The installed web sink while the browser behind it is live; `None` before
+    /// one is installed and whenever its browser does not exist.
+    fn web_sink(&self) -> Option<&dyn WebInput> {
+        let web = self.web.get()?;
+        web.is_alive().then_some(&**web)
+    }
+
+    pub(crate) fn with_web<F: FnOnce(&dyn WebInput)>(&self, f: F) {
+        if let Some(w) = self.web_sink() {
+            f(w);
+        }
+    }
+
+    pub(crate) fn with_shell<F: FnOnce(&dyn ShellInput)>(&self, f: F) {
+        if let Some(s) = self.shell.get() {
+            f(&**s);
+        }
     }
 }
 
@@ -340,7 +359,7 @@ mod tests {
         *WEB_FOCUS.lock() = WebFocus {
             window: true,
             modal_open: false,
-            published: None,
+            published: Published::Untold,
         };
         owned
     }

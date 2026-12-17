@@ -94,7 +94,7 @@ fn main() -> Result<()> {
             cef::ensure(&paths::cef_cache_dir()).map(|dir| println!("CEF ready: {}", dir.display()))
         }
         Cmd::Version => {
-            println!("{}", version::read().full);
+            println!("{}", version::read()?.full);
             Ok(())
         }
     }

@@ -13,12 +13,14 @@ mod load;
 mod os_ffi;
 mod process_message;
 mod render;
+mod request;
 use context_menu::JfnContextMenuHandlerBuilder;
 use display::JfnDisplayHandlerBuilder;
 use keyboard::JfnKeyboardHandlerBuilder;
 use lifespan::JfnLifeSpanHandlerBuilder;
 use load::JfnLoadHandlerBuilder;
 use render::JfnRenderHandlerBuilder;
+use request::JfnRequestHandlerBuilder;
 
 pub fn make_client(inner: Arc<Inner>) -> Client {
     cef::Client::new(JfnClientBuilder {
@@ -72,11 +74,18 @@ impl cef::ImplClient for JfnClientBuilder {
     }
     fn display_handler(&self) -> Option<DisplayHandler> {
         Some(cef::DisplayHandler::new(JfnDisplayHandlerBuilder {
+            inner: self.inner.clone(),
             cef: CefObject::default(),
         }))
     }
     fn keyboard_handler(&self) -> Option<KeyboardHandler> {
         Some(cef::KeyboardHandler::new(JfnKeyboardHandlerBuilder {
+            inner: self.inner.clone(),
+            cef: CefObject::default(),
+        }))
+    }
+    fn request_handler(&self) -> Option<RequestHandler> {
+        Some(cef::RequestHandler::new(JfnRequestHandlerBuilder {
             inner: self.inner.clone(),
             cef: CefObject::default(),
         }))

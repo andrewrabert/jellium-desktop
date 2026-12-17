@@ -2,22 +2,19 @@
 //! geometry comes from the geometry thread's state, not mpv ingest.
 
 use jfn_platform_abi::{
-    AppCreatedWindow, BootGeometry, PhysicalSize, WindowPos, WindowSource, WindowState,
+    AppCreatedWindow, BootGeometry, PhysicalSize, ResizeGate, WindowPos, WindowSource, WindowState,
     WindowStateError,
 };
 
-pub struct X11WindowSource;
+use crate::mpv_host::X11MpvHost;
 
-pub static X11_WINDOW_SOURCE: X11WindowSource = X11WindowSource;
-
-impl WindowSource for X11WindowSource {
+impl WindowSource for X11MpvHost {
     fn window_state(&self) -> Result<WindowState, WindowStateError> {
-        if crate::x11_state::host().is_none() {
-            return Err(WindowStateError::NoWindow);
-        }
-        let Some(parent) = crate::x11_state::published_parent() else {
-            return Err(WindowStateError::NoWindow);
-        };
+        let parent = self
+            .services()
+            .ok_or(WindowStateError::NoWindow)?
+            .parent
+            .load();
         let extent = crate::scale::extent(
             PhysicalSize {
                 w: parent.width,
@@ -39,10 +36,39 @@ impl WindowSource for X11WindowSource {
     }
 }
 
-impl AppCreatedWindow for X11WindowSource {
-    /// `ensure_host_window` creates the WM toplevel at this geometry, so the
-    /// seed must land before it runs.
+impl AppCreatedWindow for X11MpvHost {
+    /// The window is created at this geometry, so the seed must land before
+    /// [`jfn_platform_abi::MpvHost::ensure_host_window`] runs.
     fn seed_boot_geometry(&self, g: &BootGeometry) {
-        crate::lifecycle::set_boot_geometry(g.clone());
+        *self.boot.lock() = Some(g.clone());
+    }
+}
+
+/// Captures the published parent size when a transition begins, so a
+/// stale-size frame is dropped until the window settles.
+impl ResizeGate for X11MpvHost {
+    fn begin(&self) {
+        let Some(host) = self.services() else {
+            tracing::warn!(target: "Platform", "no published geometry; nothing to gate");
+            return;
+        };
+        let parent = host.parent.load();
+        self.resize
+            .lock()
+            .begin_capturing((parent.width, parent.height));
+    }
+
+    /// Ends the gate only; the geometry thread is the sole owner of overlay
+    /// structure, so nothing is re-applied here.
+    fn end(&self) {
+        self.resize.lock().end();
+    }
+
+    fn in_transition(&self) -> bool {
+        self.resize.lock().in_transition()
+    }
+
+    fn set_expected(&self, size: PhysicalSize) {
+        self.resize.lock().set_expected((size.w, size.h));
     }
 }

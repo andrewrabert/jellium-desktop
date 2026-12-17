@@ -1,11 +1,11 @@
 //! Parses any color string mpv emits or accepts (see
-//! `third_party/mpv/options/m_option.c:2079-2147`). Returns 0 (black) on
-//! malformed input.
+//! `third_party/mpv/options/m_option.c:2079-2147`).
 
-/// Parse an mpv-form color into a 24-bit RGB integer (`0x00RRGGBB`).
-/// Delegates to `jfn_color::parse_mpv`.
-#[must_use]
-pub fn parse(s: &str) -> u32 {
+use jfn_color::{MalformedColor, Rgb};
+
+/// # Errors
+/// [`MalformedColor`] when `s` is no form mpv emits.
+pub fn parse(s: &str) -> Result<Rgb, MalformedColor> {
     jfn_color::parse_mpv(s.as_bytes())
 }
 
@@ -14,8 +14,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_returns_zero() {
-        assert_eq!(parse(""), 0);
+    fn malformed_is_an_error() {
+        assert!(parse("").is_err());
     }
 
     #[test]

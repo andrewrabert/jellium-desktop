@@ -7,7 +7,6 @@
 //! Output selection and scale calculation are pure ([`select_scale`]) over
 //! [`OutputCandidate`]s; only [`probe_scale`] talks to the live display.
 
-use std::env;
 use std::num::NonZeroU32;
 
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -21,21 +20,16 @@ use jfn_platform_abi::WindowPos;
 
 use crate::scale::Scale120;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ScaleProbeError {
-    /// No `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` in the environment.
-    #[error("no Wayland session")]
-    NoWaylandSession,
     /// Connecting or round-tripping on the probe connection failed.
-    #[error("probe connection failed")]
-    Connection,
+    #[error("probe connection: {0}")]
+    Connection(String),
+    #[error("probe thread: {0}")]
+    Thread(String),
     /// No output offered complete, positive geometry to derive a scale from.
     #[error("no usable output")]
     NoUsableOutput,
-    /// The probe thread outlived its deadline (the compositor stalled the
-    /// probe connection's round trips).
-    #[error("probe timed out")]
-    Timeout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,13 +155,10 @@ const fn transform_swaps_axes(t: wl_output::Transform) -> bool {
 }
 
 fn collect_candidates() -> Result<Vec<OutputCandidate>, ScaleProbeError> {
-    if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("WAYLAND_SOCKET").is_none() {
-        return Err(ScaleProbeError::NoWaylandSession);
-    }
-
-    let conn = Connection::connect_to_env().map_err(|_| ScaleProbeError::Connection)?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&conn).map_err(|_| ScaleProbeError::Connection)?;
+    let conn =
+        Connection::connect_to_env().map_err(|e| ScaleProbeError::Connection(e.to_string()))?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)
+        .map_err(|e| ScaleProbeError::Connection(e.to_string()))?;
     let qh = queue.handle();
 
     let mut state = State {
@@ -177,10 +168,10 @@ fn collect_candidates() -> Result<Vec<OutputCandidate>, ScaleProbeError> {
 
     queue
         .roundtrip(&mut state)
-        .map_err(|_| ScaleProbeError::Connection)?;
+        .map_err(|e| ScaleProbeError::Connection(e.to_string()))?;
     queue
         .roundtrip(&mut state)
-        .map_err(|_| ScaleProbeError::Connection)?;
+        .map_err(|e| ScaleProbeError::Connection(e.to_string()))?;
 
     let mut candidates = Vec::new();
     for output in state.output_state.outputs() {
@@ -191,12 +182,7 @@ fn collect_candidates() -> Result<Vec<OutputCandidate>, ScaleProbeError> {
         let (Some(pos), Some(size)) = (info.logical_position, info.logical_size) else {
             continue;
         };
-        let Some(mode) = info
-            .modes
-            .iter()
-            .find(|m| m.current)
-            .or_else(|| info.modes.first())
-        else {
+        let Some(mode) = info.modes.iter().find(|m| m.current) else {
             continue;
         };
         candidates.push(OutputCandidate::new(
@@ -214,23 +200,14 @@ pub fn probe_scale(target: ProbeTarget) -> Result<Scale120, ScaleProbeError> {
     select_scale(&collect_candidates()?, target)
 }
 
-/// [`probe_scale`] on a throwaway thread, waiting at most `timeout`. On
-/// timeout the thread is abandoned.
-pub async fn probe_scale_bounded(
-    target: ProbeTarget,
-    timeout: std::time::Duration,
-) -> Result<Scale120, ScaleProbeError> {
+pub async fn scale_probed(target: ProbeTarget) -> Result<Scale120, ScaleProbeError> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Scale120, ScaleProbeError>>();
     std::thread::Builder::new()
         .name("wl-scale-probe".into())
-        .spawn(move || {
-            let _ = tx.send(probe_scale(target));
-        })
-        .map_err(|_| ScaleProbeError::Connection)?;
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(probed)) => probed,
-        Ok(Err(_)) | Err(_) => Err(ScaleProbeError::Timeout),
-    }
+        .spawn(move || tx.send(probe_scale(target)))
+        .map_err(|e| ScaleProbeError::Thread(e.to_string()))?;
+    rx.await
+        .map_err(|e| ScaleProbeError::Thread(e.to_string()))?
 }
 
 #[cfg(test)]

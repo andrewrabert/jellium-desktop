@@ -1,14 +1,16 @@
 use cef::{Browser, CefString, ImplBrowser, ImplBrowserHost, ImplFrame};
 use std::sync::Arc;
 
-use super::{BLANK, Inner, Painting, PendingNavigation};
-use crate::platform_ops;
+use super::{BLANK, BrowserRefused, Inner, Painting, PendingNavigation};
+use crate::cef_bool::CefBool;
+use jfn_platform_abi::PlatformError;
+use url::Url;
 
 impl Inner {
-    pub(crate) fn create(self: &Arc<Self>, url: &str) -> bool {
+    pub(crate) fn create(self: &Arc<Self>, url: &str) -> Result<(), BrowserRefused> {
         self.session
             .dispatch(|| self.cef_create_browser(url))
-            .unwrap_or(false)
+            .unwrap_or(Ok(()))
     }
 
     /// Loads the deferred navigation into the main frame, once the browser has
@@ -52,7 +54,7 @@ impl Inner {
         self.browser.lock().browser = Some(browser.clone());
         if !self.session.is_active() {
             if let Some(host) = browser.host() {
-                host.close_browser(1);
+                host.close_browser(CefBool::True.into());
             }
             return;
         }
@@ -62,11 +64,9 @@ impl Inner {
                 host.was_resized();
             }
         }) {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("first resize: {e}"),
-            );
+            self.surface()
+                .platform()
+                .failed(PlatformError::new("first browser resize", e));
         }
 
         // Cloned out so the callback runs under no lock of this client.
@@ -95,20 +95,19 @@ impl Inner {
 
         // A successful request hands CEF a new client holding this same Arc
         // before the old one is released.
-        if self.session.is_active() {
-            let _ = self.create("");
+        if self.session.is_active()
+            && let Err(e) = self.create("")
+        {
+            self.surface()
+                .platform()
+                .failed(PlatformError::new("browser recreation", e));
         }
     }
 
-    pub(crate) fn on_before_popup(url: &str) -> bool {
-        // Leading '-' guard blocks argv-style option smuggling into xdg-open.
-        if url.is_empty() || url.starts_with('-') {
-            return true;
+    pub(crate) fn open_outside(&self, url: &Url) {
+        if let Err(error) = self.surface().platform().open_external_url(url) {
+            self.surface().platform().failed(error);
         }
-        if let Some(platform) = platform_ops::ops() {
-            platform.open_external_url(url);
-        }
-        true
     }
 }
 

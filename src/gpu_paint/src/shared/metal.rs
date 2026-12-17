@@ -88,7 +88,7 @@ impl super::Import for Importer {
             });
         }
 
-        let (mtl_format, format) = formats(io_surface.pixel_format());
+        let (mtl_format, format) = formats(io_surface.pixel_format())?;
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 mtl_format,
@@ -155,17 +155,25 @@ impl super::Import for Importer {
     }
 }
 
-/// `'RGBA'`; anything else takes the BGRA path this platform has always
-/// assumed, rather than dropping a frame over an unrecognised tag.
 const IO_SURFACE_RGBA: u32 = u32::from_be_bytes(*b"RGBA");
+const IO_SURFACE_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
-fn formats(pixel_format: u32) -> (MTLPixelFormat, wgpu::TextureFormat) {
-    if pixel_format == IO_SURFACE_RGBA {
-        (MTLPixelFormat::RGBA8Unorm, wgpu::TextureFormat::Rgba8Unorm)
-    } else {
-        (MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)
+fn formats(pixel_format: u32) -> Result<(MTLPixelFormat, wgpu::TextureFormat), ImportFailed> {
+    match pixel_format {
+        IO_SURFACE_RGBA => Ok((MTLPixelFormat::RGBA8Unorm, wgpu::TextureFormat::Rgba8Unorm)),
+        IO_SURFACE_BGRA => Ok((MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)),
+        _ => {
+            tracing::warn!("gpu_paint: IOSurface pixel format {pixel_format:#010x}");
+            Err(ImportFailed("unsupported IOSurface pixel format"))
+        }
     }
 }
 
 /// Metal has no queue-family ownership to transfer.
-pub fn acquire_barrier(_device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder, _image: u64) {}
+pub fn acquire_barrier(
+    _device: &wgpu::Device,
+    _encoder: &mut wgpu::CommandEncoder,
+    _image: u64,
+) -> Result<(), ImportFailed> {
+    Ok(())
+}

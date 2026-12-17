@@ -1,15 +1,19 @@
 use crate::cef_object::CefObject;
-use cef::rc::Rc;
 use cef::*;
-use jfn_platform_abi::{MenuOpenError, WindowStateError};
-use std::os::raw::{c_int, c_void};
+use jfn_platform_abi::{
+    MenuDelivery, MenuItem, MenuItemId, MenuKind, MenuOpenError, MenuRequest, PlatformError,
+    WindowStateError,
+};
+use std::os::raw::c_int;
 use std::sync::Arc;
 
+use crate::MenuModelRefused;
+use crate::cef_bool::{CefBool, Handling};
 use crate::cef_string::userfree_to_string;
 use crate::client::Inner;
-use crate::platform_ops::{MENU_DISMISSED, MenuDelivery, MenuItem, MenuKind, MenuRequest};
 
-const STRIP_ACCEL_KEEP: u8 = b'&';
+/// What `MenuModel::index_of` answers for a command the menu does not have.
+const NOT_IN_MENU: c_int = -1;
 
 #[derive(Clone)]
 pub struct JfnContextMenuHandlerBuilder {
@@ -32,6 +36,27 @@ impl cef::rc::Rc for JfnContextMenuHandlerBuilder {
     }
 }
 
+fn offer_commands(inner: &Inner, menu: &MenuModel) -> Result<(), MenuModelRefused> {
+    menu.remove(sys::cef_menu_id_t::MENU_ID_PRINT as c_int);
+    menu.remove(sys::cef_menu_id_t::MENU_ID_VIEW_SOURCE as c_int);
+    let reload_id = sys::cef_menu_id_t::MENU_ID_RELOAD as c_int;
+    if menu.index_of(reload_id) == NOT_IN_MENU {
+        CefBool::from(menu.add_item(reload_id, Some(&CefString::from("Reload")))).accepted()?;
+    }
+    while let Some(last) = menu.count().checked_sub(1) {
+        let t: sys::cef_menu_item_type_t = menu.type_at(last).into();
+        if t != sys::cef_menu_item_type_t::MENUITEMTYPE_SEPARATOR {
+            break;
+        }
+        CefBool::from(menu.remove_at(last)).accepted()?;
+    }
+    if inner.has_context_menu_builder() {
+        CefBool::from(menu.add_separator()).accepted()?;
+        inner.invoke_context_menu_builder(menu)?;
+    }
+    Ok(())
+}
+
 impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
     fn on_before_context_menu(
         &self,
@@ -40,31 +65,12 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
         _params: Option<&mut ContextMenuParams>,
         model: Option<&mut MenuModel>,
     ) {
-        let Some(m) = model else { return };
-        m.remove(sys::cef_menu_id_t::MENU_ID_PRINT as c_int);
-        m.remove(sys::cef_menu_id_t::MENU_ID_VIEW_SOURCE as c_int);
-        let reload_id = sys::cef_menu_id_t::MENU_ID_RELOAD as c_int;
-        if m.index_of(reload_id) < 0 {
-            m.add_item(reload_id, Some(&CefString::from("Reload")));
-        }
-        loop {
-            let n = m.count();
-            if n == 0 {
-                break;
-            }
-            let t: sys::cef_menu_item_type_t = m.type_at(n - 1).into();
-            if t == sys::cef_menu_item_type_t::MENUITEMTYPE_SEPARATOR {
-                m.remove_at(n - 1);
-            } else {
-                break;
-            }
-        }
-        if self.inner.has_context_menu_builder() {
-            m.add_separator();
-            // C++ thunk uses CefMenuModelCToCpp::Wrap which adopts one ref.
-            unsafe { Rc::add_ref(m) };
-            let raw = ImplMenuModel::get_raw(m).cast::<c_void>();
-            self.inner.invoke_context_menu_builder(raw);
+        let Some(menu) = model else { return };
+        if let Err(e) = offer_commands(&self.inner, menu) {
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("context menu", e));
         }
     }
     fn run_context_menu(
@@ -78,11 +84,11 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
         let (Some(_browser), Some(params), Some(model), Some(callback)) =
             (browser, params, model, callback)
         else {
-            return 0;
+            return Handling::Default.into();
         };
         if model.count() == 0 {
             callback.cancel();
-            return 1;
+            return Handling::Handled.into();
         }
         let MenuDelivery::Host(host) = self
             .inner
@@ -91,13 +97,16 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
             .menu_delivery(MenuKind::ContextMenu)
         else {
             callback.cancel();
-            return 1;
+            return Handling::Handled.into();
         };
         let reported = jfn_platform_abi::WebPoint::from_view(
             f64::from(params.xcoord()),
             f64::from(params.ycoord()),
         );
-        let (anchor, basis) = match jfn_input::web_to_window_point(reported) {
+        let (anchor, basis) = match jfn_input::web_to_window_point(
+            self.inner.surface().platform().platform(),
+            reported,
+        ) {
             Ok(at) => at,
             Err(e) => {
                 if !matches!(
@@ -106,19 +115,18 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
                         | WindowStateError::WebOffsetUnstated
                         | WindowStateError::NoPlatform
                 ) {
-                    jfn_logging::log(
-                        jfn_logging::Category::Cef,
-                        jfn_logging::Level::Error,
-                        &format!("context menu anchor: window state: {e}"),
-                    );
+                    self.inner
+                        .surface()
+                        .platform()
+                        .failed(PlatformError::new("context menu anchor", e));
                 }
                 callback.cancel();
-                return 1;
+                return Handling::Handled.into();
             }
         };
         let Some(session) = self.inner.menu_open() else {
             callback.cancel();
-            return 1;
+            return Handling::Handled.into();
         };
         self.inner.store_pending_menu_callback(callback.clone());
 
@@ -126,28 +134,22 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
         for i in 0..model.count() {
             let t: sys::cef_menu_item_type_t = model.type_at(i).into();
             if t == sys::cef_menu_item_type_t::MENUITEMTYPE_SEPARATOR {
-                items.push(MenuItem {
-                    id: 0,
-                    label: String::new(),
-                    enabled: false,
-                    separator: true,
-                });
+                items.push(MenuItem::Separator);
             } else {
-                let raw_label = userfree_to_string(&model.label_at(i));
-                let mut label = String::with_capacity(raw_label.len());
-                for b in raw_label.bytes() {
-                    if b != STRIP_ACCEL_KEEP {
-                        label.push(b as char);
+                let raw_label = match userfree_to_string(&model.label_at(i)) {
+                    Ok(label) => label,
+                    Err(e) => {
+                        self.inner
+                            .surface()
+                            .platform()
+                            .failed(PlatformError::new("context menu label", e));
+                        return Handling::Handled.into();
                     }
-                }
-                if !raw_label.is_ascii() {
-                    label = raw_label.chars().filter(|c| *c != '&').collect();
-                }
-                items.push(MenuItem {
-                    id: model.command_id_at(i),
-                    label,
-                    enabled: model.is_enabled_at(i) != 0,
-                    separator: false,
+                };
+                items.push(MenuItem::Command {
+                    id: MenuItemId::new(model.command_id_at(i)),
+                    label: raw_label.chars().filter(|c| *c != '&').collect(),
+                    enabled: CefBool::from(model.is_enabled_at(i)) == CefBool::True,
                 });
             }
         }
@@ -157,18 +159,18 @@ impl cef::ImplContextMenuHandler for JfnContextMenuHandlerBuilder {
             anchor,
             basis,
             width: 0,
-            initial: MENU_DISMISSED,
+            initial: None,
             on_selected: self.inner.menu_selection_callback(session),
         });
         match opened {
             Ok(_) | Err(MenuOpenError::NothingSelectable) => {}
-            Err(e) => jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &format!("context menu: {e}"),
-            ),
+            Err(e) => self
+                .inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("context menu", e)),
         }
-        1
+        Handling::Handled.into()
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_context_menu_handler_t {
