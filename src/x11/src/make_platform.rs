@@ -469,11 +469,12 @@ impl Platform for X11Platform {
     }
 }
 
-/// `rt` is the process's shared tokio runtime, and `paint_override` the paint
-/// tier the user asked for.
+/// `rt` is the process's shared tokio runtime, `directories` where the process
+/// keeps its files, and `paint_override` the paint tier the user asked for.
 #[must_use]
 pub fn make_x11_platform(
     rt: &tokio::runtime::Handle,
+    directories: jfn_paths::Directories,
     paint_override: Option<X11PaintOverride>,
     playback: jfn_playback::CoordinatorHandle,
     router: Arc<jfn_input::Router>,
@@ -485,6 +486,7 @@ pub fn make_x11_platform(
         router,
         mpv_host: crate::mpv_host::X11MpvHost::new(
             rt,
+            directories,
             playback.clone(),
             Arc::clone(&overlays),
             display.clone(),

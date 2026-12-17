@@ -60,10 +60,11 @@ impl SettingsOverlay {
         active: Tab,
         metadata: crate::shell::metadata::ApplicationMetadata,
         platform: PlatformLease,
-        save: jfn_config::SaveRequests,
+        current: jfn_config::CurrentSettings,
+        directories: jfn_paths::Directories,
     ) -> Result<Self, jfn_config::DeviceNameError> {
         Ok(Self {
-            settings: Settings::new(platform.clone(), save)?,
+            settings: Settings::new(platform.clone(), current, directories)?,
             about: About::new(metadata, platform),
             active,
             settings_focus: None,

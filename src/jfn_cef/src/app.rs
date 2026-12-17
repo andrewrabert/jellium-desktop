@@ -5,6 +5,8 @@
 
 use crate::cef_object::CefObject;
 use cef::*;
+use jfn_config::{CurrentSettings, Settings, SettingsError};
+use jfn_paths::Directories;
 use jfn_platform_abi::{LivePlatform, PlatformError};
 use jfn_playback::Shutdown;
 use parking_lot::Mutex;
@@ -67,10 +69,21 @@ fn split_features(value: &str) -> impl Iterator<Item = String> + '_ {
 
 /// What the render process keeps for its whole life. CEF may ask the app for a
 /// render-process handler more than once, and every handler shares this state.
-#[derive(Default)]
 struct RendererState {
     profiles: Mutex<HashMap<BrowserId, Arc<Result<ExtraInfo, ExtraInfoError>>>>,
-    settings: OnceLock<Result<(), jfn_config::SettingsError>>,
+    settings: PageSettings,
+}
+
+/// The settings a page's scripts are given.
+enum PageSettings {
+    /// The page runs in the browser process.
+    Current(CurrentSettings),
+    /// The page runs in a subprocess, which loads the settings when its first
+    /// page needs them.
+    Saved {
+        directories: Directories,
+        loaded: Box<OnceLock<Result<Settings, SettingsError>>>,
+    },
 }
 
 /// CEF's identifier of one browser in this process.
@@ -90,10 +103,11 @@ pub enum HostProcess {
         platform: LivePlatform,
         shutdown: Shutdown,
         switches: Vec<PendingSwitch>,
+        settings: CurrentSettings,
     },
     /// Chromium started it and runs it to its end. Nothing in it can reach the
     /// browser process's shutdown.
-    Subprocess,
+    Subprocess { directories: Directories },
 }
 
 #[derive(Clone)]
@@ -104,9 +118,19 @@ pub struct JfnApp {
 
 impl JfnApp {
     pub fn new(process: HostProcess) -> Self {
+        let settings = match &process {
+            HostProcess::Browser { settings, .. } => PageSettings::Current(settings.clone()),
+            HostProcess::Subprocess { directories } => PageSettings::Saved {
+                directories: directories.clone(),
+                loaded: Box::default(),
+            },
+        };
         Self {
             process,
-            renderer: Arc::new(RendererState::default()),
+            renderer: Arc::new(RendererState {
+                profiles: Mutex::default(),
+                settings,
+            }),
         }
     }
 
@@ -115,7 +139,7 @@ impl JfnApp {
             HostProcess::Browser { shutdown, .. } => shutdown.fail(error),
             // CEF's callback returns nothing, and Chromium may end the process
             // without returning from `CefExecuteProcess`.
-            HostProcess::Subprocess => {
+            HostProcess::Subprocess { .. } => {
                 eprintln!("{error}");
                 std::process::exit(libc::EXIT_FAILURE);
             }
@@ -626,18 +650,16 @@ pub fn report_failure(frame: &Frame, failure: &str) {
 
 #[derive(Debug, thiserror::Error)]
 enum UserScriptsError<'a> {
-    #[error("config directory: {0}")]
-    ConfigDir(#[from] std::io::Error),
     #[error("{0}")]
-    Settings(&'a jfn_config::SettingsError),
+    Settings(&'a SettingsError),
     #[error(transparent)]
-    SettingsJson(#[from] jfn_config::SettingsError),
+    SettingsJson(#[from] SettingsError),
     #[error("the page scripts have no place for {0}")]
     NoPlaceholder(&'static str),
 }
 
 fn run_user_scripts<'a>(
-    settings: &'a OnceLock<Result<(), jfn_config::SettingsError>>,
+    settings: &'a PageSettings,
     profile: &ExtraInfo,
     frame: &Frame,
 ) -> Result<(), UserScriptsError<'a>> {
@@ -646,16 +668,23 @@ fn run_user_scripts<'a>(
         return Ok(());
     }
 
-    // Renderer is a separate process; load settings here for placeholder
-    // substitution.
-    let path = jfn_paths::config_dir()?.join("settings.json");
-    let loaded = settings.get_or_init(|| {
-        jfn_config::settings_init(&path);
-        jfn_config::settings_load()
-    });
-    if let Err(error) = loaded {
-        return Err(UserScriptsError::Settings(error));
-    }
+    let (server_url, settings_json) = match settings {
+        PageSettings::Current(current) => {
+            let (server_url, settings_json) =
+                current.read(|settings| (settings.server_url().to_owned(), settings.cli_json()));
+            (server_url, settings_json?)
+        }
+        PageSettings::Saved {
+            directories,
+            loaded,
+        } => {
+            let settings = loaded
+                .get_or_init(|| Settings::load(directories))
+                .as_ref()
+                .map_err(UserScriptsError::Settings)?;
+            (settings.server_url().to_owned(), settings.cli_json()?)
+        }
+    };
 
     let mut code = String::new();
     for (i, script) in scripts.iter().enumerate() {
@@ -670,8 +699,8 @@ fn run_user_scripts<'a>(
         code.replace_range(pos..pos + ph.len(), value);
         Ok::<_, UserScriptsError<'_>>(())
     };
-    replace_first(&mut code, "__SERVER_URL__", &jfn_config::server_url())?;
-    replace_first(&mut code, "__SETTINGS_JSON__", &jfn_config::cli_json()?)?;
+    replace_first(&mut code, "__SERVER_URL__", &server_url)?;
+    replace_first(&mut code, "__SETTINGS_JSON__", &settings_json)?;
     replace_first(&mut code, "__APP_VERSION__", crate::APP_VERSION)?;
     let decoration_options = profile
         .window_decoration_options()

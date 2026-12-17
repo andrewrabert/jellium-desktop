@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use jfn_compositor_core::transition::TransitionGate;
+use jfn_paths::Directories;
 use jfn_platform_abi::{
     BootGeometry, LocalBoxFuture, MpvHost, PlatformInitError, WindowDecorations,
 };
@@ -19,6 +20,7 @@ use crate::x11_state::{AlreadyInitialized, HostServices, RealDisplay};
 pub struct X11MpvHost {
     /// The shared runtime: the proxy's accept loop is a task on it.
     rt: tokio::runtime::Handle,
+    directories: Directories,
     playback: CoordinatorHandle,
     overlays: Arc<Overlays>,
     display: RealDisplay,
@@ -36,6 +38,7 @@ pub struct X11MpvHost {
 impl X11MpvHost {
     pub(crate) fn new(
         rt: &tokio::runtime::Handle,
+        directories: Directories,
         playback: CoordinatorHandle,
         overlays: Arc<Overlays>,
         display: RealDisplay,
@@ -43,6 +46,7 @@ impl X11MpvHost {
     ) -> Self {
         Self {
             rt: rt.clone(),
+            directories,
             playback,
             overlays,
             display,
@@ -112,6 +116,7 @@ impl MpvHost for X11MpvHost {
                 .map_err(|_| PlatformInitError::backend("X11 paint tier", AlreadyInitialized))?;
             let started = MpvProxy::start(
                 &self.rt,
+                &self.directories,
                 Arc::clone(&self.embed),
                 self.playback.shutdown().clone(),
             )

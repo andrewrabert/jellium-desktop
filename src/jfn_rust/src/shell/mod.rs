@@ -64,7 +64,8 @@ pub struct Application {
     pub chrome: watch::Receiver<state::ChromeInputs>,
     pub router: Arc<jfn_input::Router>,
     pub window_changes: jfn_platform_abi::WindowChanges,
-    pub save_settings: jfn_config::SaveRequests,
+    pub settings: jfn_config::CurrentSettings,
+    pub directories: jfn_paths::Directories,
     pub fonts: Fonts,
 }
 

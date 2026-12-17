@@ -10,6 +10,8 @@ use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use jfn_config::CurrentSettings;
+use jfn_paths::Directories;
 use jfn_platform_abi::DisplayBackend;
 use jfn_playback::Shutdown;
 
@@ -44,7 +46,10 @@ pub fn jfn_cef_start(loaded: LoadedCef) -> Result<ProcessDispatch, LoadError> {
     }
     let args = args::Args::new();
     let mut app = cef::App::new(JfnAppBuilder {
-        inner: JfnApp::new(HostProcess::Subprocess),
+        inner: JfnApp::new(HostProcess::Subprocess {
+            // Chromium authored the command line, and it names no directories.
+            directories: Directories::new(None, None),
+        }),
         cef: CefObject::default(),
     });
     let executed = execute_process(
@@ -83,6 +88,7 @@ pub fn jfn_cef_initialize(
     gpu: &jfn_gpu_paint::Surfaces,
     session: &Arc<Session>,
     shutdown: Shutdown,
+    settings: CurrentSettings,
     options: &crate::InitOptions,
 ) -> Result<(), crate::InitError> {
     let platform = runtime.platform();
@@ -103,17 +109,12 @@ pub fn jfn_cef_initialize(
         pending_switches.push(PendingSwitch::flag("disable-gpu-compositing"));
     }
 
-    // Settings.json singleton must be initialized before the renderer
-    // process reads it during OnContextCreated.
-    let settings_path = jfn_paths::config_dir()?.join("settings.json");
-    jfn_config::settings_init(&settings_path);
-
     let cef_path = |path: PathBuf| {
         path.to_str()
             .map(CefString::from)
             .ok_or_else(|| crate::InitError::PathNotUnicode(path.clone()))
     };
-    let mut settings = Settings {
+    let mut cef_settings = Settings {
         no_sandbox: CefBool::True.into(),
         windowless_rendering_enabled: CefBool::True.into(),
         disable_signal_handlers: CefBool::True.into(),
@@ -124,24 +125,24 @@ pub fn jfn_cef_initialize(
             "Mozilla/5.0 jellium-desktop/",
             env!("JFN_APP_VERSION")
         )),
-        root_cache_path: cef_path(jfn_paths::cache_dir()?)?,
+        root_cache_path: cef_path(options.root_cache_path.clone())?,
         ..Settings::default()
     };
     let cef_host = platform.cef_host();
-    settings.external_message_pump = CefBool::from(cef_host.is_some()).into();
-    settings.multi_threaded_message_loop = CefBool::from(cef_host.is_none()).into();
+    cef_settings.external_message_pump = CefBool::from(cef_host.is_some()).into();
+    cef_settings.multi_threaded_message_loop = CefBool::from(cef_host.is_none()).into();
 
     if let Some(path) = paths.browser_subprocess_path {
-        settings.browser_subprocess_path = cef_path(path)?;
+        cef_settings.browser_subprocess_path = cef_path(path)?;
     }
     if let Some(path) = paths.framework_dir_path {
-        settings.framework_dir_path = cef_path(path)?;
+        cef_settings.framework_dir_path = cef_path(path)?;
     }
     if let Some(path) = paths.resources_dir_path {
-        settings.resources_dir_path = cef_path(path)?;
+        cef_settings.resources_dir_path = cef_path(path)?;
     }
     if let Some(path) = paths.locales_dir_path {
-        settings.locales_dir_path = cef_path(path)?;
+        cef_settings.locales_dir_path = cef_path(path)?;
     }
 
     let full_argv = platform.display().cef_full_browser_argv();
@@ -179,12 +180,13 @@ pub fn jfn_cef_initialize(
             platform: runtime.live().clone(),
             shutdown,
             switches: pending_switches,
+            settings,
         }),
         cef: CefObject::default(),
     });
     let initialized = CefBool::from(initialize(
         Some(&main_args),
-        Some(&settings),
+        Some(&cef_settings),
         Some(&mut app),
         std::ptr::null_mut(),
     ));

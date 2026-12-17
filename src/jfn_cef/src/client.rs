@@ -187,6 +187,7 @@ pub(crate) struct BrowserConfig {
     pub(crate) input: Arc<jfn_input::Router>,
     pub(crate) deferred_navigation: Arc<DeferredNavigation>,
     pub(crate) device_profile_json: Arc<str>,
+    pub(crate) settings: jfn_config::CurrentSettings,
     pub(crate) paint_mode: PaintMode,
     pub(crate) frame_rate: Option<FrameRate>,
     pub(crate) display: DisplayRefresh,
@@ -222,6 +223,7 @@ pub(crate) struct Inner {
     scale: Mutex<Option<jfn_platform_abi::Scale>>,
 
     device_profile_json: Arc<str>,
+    settings: jfn_config::CurrentSettings,
 
     /// How the browser's pixels reach the surface; fixed for the process.
     pub(super) paint_mode: PaintMode,
@@ -323,6 +325,7 @@ impl Inner {
             input,
             deferred_navigation,
             device_profile_json,
+            settings,
             paint_mode,
             frame_rate,
             display,
@@ -344,6 +347,7 @@ impl Inner {
             height: AtomicI32::new(0),
             scale: Mutex::new(None),
             device_profile_json,
+            settings,
             paint_mode,
             paint_scheduler,
             frame_rate: Mutex::new(frame_rate),

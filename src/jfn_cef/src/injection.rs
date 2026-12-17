@@ -392,13 +392,14 @@ pub(crate) fn build_web(
     platform: &dyn jfn_platform_abi::Platform,
     device_profile_json: &str,
     shared_textures_enabled: bool,
+    window_decorations: Option<WindowDecorations>,
 ) -> ExtraInfo {
     let mut extra_info = ExtraInfo {
         functions: WEB_FUNCTIONS.to_vec(),
         scripts: WEB_SCRIPTS.to_vec(),
         device_profile_json: device_profile_json.to_owned(),
         shared_textures_enabled,
-        window_decorations: jfn_config::configured_window_decorations(),
+        window_decorations,
         window_decoration_options: Vec::new(),
     };
     if platform.window_decorations_supported() {

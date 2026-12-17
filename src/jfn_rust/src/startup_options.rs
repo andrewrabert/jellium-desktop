@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+use jfn_config::Settings;
+use jfn_paths::Directories;
+
 use crate::audio_passthrough::AudioPassthrough;
 use crate::cli::Cli;
 
@@ -24,15 +27,19 @@ pub enum StartupOptionsError {
 }
 
 impl StartupOptions {
-    pub fn resolve(cli: &Cli) -> Result<Self, StartupOptionsError> {
-        let saved_pass = jfn_config::audio_passthrough();
-        let saved_chans = jfn_config::audio_channels();
-        let saved_log_level = jfn_config::log_level();
-        let saved_audio_exclusive = jfn_config::audio_exclusive();
+    pub fn resolve(
+        cli: &Cli,
+        settings: &Settings,
+        directories: &Directories,
+    ) -> Result<Self, StartupOptionsError> {
+        let saved_pass = settings.audio_passthrough().to_owned();
+        let saved_chans = settings.audio_channels().to_owned();
+        let saved_log_level = settings.log_level().to_owned();
+        let saved_audio_exclusive = settings.audio_exclusive();
 
         let hwdec = match cli.hwdec.as_deref() {
             Some(value) => value.parse::<jfn_config::Hwdec>()?,
-            None => jfn_config::hwdec(),
+            None => settings.hwdec(),
         };
         let mut audio_passthrough = saved_pass;
         let mut audio_exclusive = saved_audio_exclusive;
@@ -42,7 +49,9 @@ impl StartupOptions {
         let log_file = match cli.log_file.as_deref() {
             Some("") => None,
             Some(path) => Some(PathBuf::from(path)),
-            None => jfn_paths::default_log_file().map_err(StartupOptionsError::LogFile)?,
+            None => directories
+                .default_log_file()
+                .map_err(StartupOptionsError::LogFile)?,
         };
         let mut disable_gpu_compositing = false;
         let remote_debugging_port = cli.remote_debug_port.unwrap_or_default();

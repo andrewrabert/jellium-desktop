@@ -2,11 +2,10 @@
 
 mod redact;
 
-use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use time::OffsetDateTime;
 use time::format_description::FormatItem;
@@ -87,6 +86,7 @@ pub enum LogFailure {
 }
 
 /// The stderr the process started with, which logging does not capture.
+#[derive(Clone)]
 pub struct Console(imp::StderrWriter);
 
 impl Write for Console {
@@ -219,6 +219,7 @@ mod imp {
     use nix::unistd::{dup, dup2_stderr, isatty, pipe, read, write};
     use std::io::{self, Write};
     use std::os::fd::OwnedFd;
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
     use tokio::io::Interest;
@@ -228,8 +229,9 @@ mod imp {
     // Holds a dup of the original stderr taken before StderrCapture's
     // dup2 redirect; writing via io::stderr() here would feed each log
     // line back into the capture pipe.
+    #[derive(Clone)]
     pub struct StderrWriter {
-        fd: OwnedFd,
+        fd: Arc<OwnedFd>,
     }
 
     impl Write for StderrWriter {
@@ -244,13 +246,13 @@ mod imp {
     pub fn make_console_writer() -> io::Result<(StderrWriter, bool)> {
         let fd = dup(io::stderr())?;
         let is_tty = isatty(&fd)?;
-        Ok((StderrWriter { fd }, is_tty))
+        Ok((StderrWriter { fd: Arc::new(fd) }, is_tty))
     }
 
     pub struct StderrCapture {
-        original_fd: Option<OwnedFd>,
-        stop: Option<oneshot::Sender<()>>,
-        join: Option<JoinHandle<()>>,
+        original_fd: OwnedFd,
+        stop: oneshot::Sender<()>,
+        join: JoinHandle<()>,
     }
 
     impl StderrCapture {
@@ -287,22 +289,19 @@ mod imp {
             });
 
             Ok(Some(Self {
-                original_fd: Some(original),
-                stop: Some(stop),
-                join: Some(join),
+                original_fd: original,
+                stop,
+                join,
             }))
         }
 
-        pub(super) fn stop(&mut self) -> Result<(), LogFailure> {
+        pub(super) fn stop(self) -> Result<(), LogFailure> {
             // Order: restore STDERR FIRST (so any concurrent writer drains to
             // the real fd from now on), THEN wake the capture thread, THEN
             // join.
-            let restored = self
-                .original_fd
-                .take()
-                .map_or(Ok(()), |original| dup2_stderr(&original));
-            drop(self.stop.take());
-            let captured = self.join.take().map_or(Ok(()), JoinHandle::join);
+            let restored = dup2_stderr(&self.original_fd);
+            drop(self.stop);
+            let captured = self.join.join();
             match (restored, captured) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(e), Ok(())) => Err(LogFailure::StderrCapture(e.into())),
@@ -385,6 +384,7 @@ mod imp {
         Ok(())
     }
 
+    #[derive(Clone)]
     pub(super) struct StderrWriter;
 
     impl Write for StderrWriter {
@@ -411,26 +411,23 @@ mod imp {
         pub(super) fn start(_on_failure: super::OnFailure) -> io::Result<Option<Self>> {
             Ok(None)
         }
-        pub(super) fn stop(&mut self) -> Result<(), LogFailure> {
+        pub(super) fn stop(self) -> Result<(), LogFailure> {
             Ok(())
         }
     }
 }
 
 // =====================================================================
-// State
+// Running log
 // =====================================================================
 
-struct State {
-    _console_guard: WorkerGuard,
-    file_guard: Option<WorkerGuard>,
+/// The log from its start to its end.
+#[must_use = "the log runs until it is ended"]
+pub struct RunningLog {
+    console: Console,
+    console_records: WorkerGuard,
+    file_records: Option<WorkerGuard>,
     stderr_capture: Option<imp::StderrCapture>,
-}
-
-static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
-
-fn state() -> &'static Mutex<Option<State>> {
-    STATE.get_or_init(|| Mutex::new(None))
 }
 
 const ISO_FILE_FMT: &[FormatItem<'static>] =
@@ -492,129 +489,130 @@ fn emit(category: Category, level: Level, msg: &str) {
     with_category_target!(category, emit_at, level, msg);
 }
 
-/// `on_failure` takes every later logging failure, on the thread it happens on.
-/// It must not log; the returned console is where it can be printed.
-///
-/// # Errors
-/// Fails when logging has already started, the filter is malformed, or the
-/// console or the file cannot be written to.
-pub fn jfn_log_init(
-    path: Option<&Path>,
-    filter: &str,
-    on_failure: impl Fn(LogFailure) + Send + Sync + 'static,
-) -> Result<Console, LogInitError> {
-    let filter = if filter.trim().is_empty() {
-        "info"
-    } else {
-        filter
-    };
-    if state().lock().is_some() {
-        return Err(LogInitError::AlreadyStarted);
-    }
-    let env_filter = EnvFilter::try_new(filter).map_err(|source| LogInitError::Filter {
-        filter: filter.to_owned(),
-        source,
-    })?;
-    let on_failure: OnFailure = Arc::new(on_failure);
+impl RunningLog {
+    /// `on_failure` takes every later logging failure, on the thread it happens on.
+    /// It must not log; [`Self::console`] is where it can be printed.
+    ///
+    /// # Errors
+    /// Fails when logging has already started, the filter is malformed, or the
+    /// console or the file cannot be written to.
+    pub fn start(
+        path: Option<&Path>,
+        filter: &str,
+        on_failure: impl Fn(LogFailure) + Send + Sync + 'static,
+    ) -> Result<Self, LogInitError> {
+        let filter = if filter.trim().is_empty() {
+            "info"
+        } else {
+            filter
+        };
+        if tracing::dispatcher::has_been_set() {
+            return Err(LogInitError::AlreadyStarted);
+        }
+        let env_filter = EnvFilter::try_new(filter).map_err(|source| LogInitError::Filter {
+            filter: filter.to_owned(),
+            source,
+        })?;
+        let on_failure: OnFailure = Arc::new(on_failure);
 
-    // Capture a dup of stderr now so console writes survive the later
-    // dup2() redirect installed by StderrCapture, and aren't fed back into
-    // the capture pipe.
-    let (console_writer, is_tty) = imp::make_console_writer().map_err(LogInitError::Console)?;
-    let (console, _) = imp::make_console_writer().map_err(LogInitError::Console)?;
-    let color = is_tty && std::env::var_os("NO_COLOR").is_none();
-    let (console_nb, console_guard) =
-        NonBlockingBuilder::default()
-            .lossy(true)
-            .finish(LogDestination {
-                writer: console_writer,
+        // Capture a dup of stderr now so console writes survive the later
+        // dup2() redirect installed by StderrCapture, and aren't fed back into
+        // the capture pipe.
+        let (console_writer, is_tty) = imp::make_console_writer().map_err(LogInitError::Console)?;
+        let console = Console(console_writer.clone());
+        let color = is_tty && std::env::var_os("NO_COLOR").is_none();
+        let (console_nb, console_guard) =
+            NonBlockingBuilder::default()
+                .lossy(true)
+                .finish(LogDestination {
+                    writer: console_writer,
+                    failure: LogFailure::Console,
+                    on_failure: Arc::clone(&on_failure),
+                });
+
+        let (file_nb, file_guard) = match path {
+            None => (None, None),
+            Some(path) => {
+                let file = RotatingFile::open(path.to_owned(), MAX_FILE_BYTES, MAX_BACKUPS)
+                    .map_err(|source| LogInitError::File {
+                        path: path.to_owned(),
+                        source,
+                    })?;
+                let (nb, g) = NonBlockingBuilder::default()
+                    .lossy(true)
+                    .finish(LogDestination {
+                        writer: file,
+                        failure: LogFailure::File,
+                        on_failure: Arc::clone(&on_failure),
+                    });
+                (Some(nb), Some(g))
+            }
+        };
+
+        let trace_mode = env_filter.max_level_hint() == Some(LevelFilter::TRACE);
+
+        let console_layer = fmt::layer()
+            .event_format(ConsoleFormat {
+                trace_mode,
+                color,
+                on_failure: Arc::clone(&on_failure),
+            })
+            .with_writer(RedactMake {
+                writer: LogQueue(console_nb),
                 failure: LogFailure::Console,
                 on_failure: Arc::clone(&on_failure),
             });
 
-    let (file_nb, file_guard) = match path {
-        None => (None, None),
-        Some(path) => {
-            let file = RotatingFile::open(path.to_owned(), MAX_FILE_BYTES, MAX_BACKUPS).map_err(
-                |source| LogInitError::File {
-                    path: path.to_owned(),
-                    source,
-                },
-            )?;
-            let (nb, g) = NonBlockingBuilder::default()
-                .lossy(true)
-                .finish(LogDestination {
-                    writer: file,
+        let subscriber = Registry::default().with(env_filter).with(console_layer);
+
+        // Add file layer conditionally without changing the subscriber type
+        // for the install call. SubscriberExt::with returns a new type each
+        // time, so we use boxed dispatch.
+        let dispatch: tracing::Dispatch = if let Some(file_nb) = file_nb {
+            let file_layer = fmt::layer()
+                .event_format(FileFormat {
+                    on_failure: Arc::clone(&on_failure),
+                })
+                .with_writer(RedactMake {
+                    writer: LogQueue(file_nb),
                     failure: LogFailure::File,
                     on_failure: Arc::clone(&on_failure),
                 });
-            (Some(nb), Some(g))
-        }
-    };
+            subscriber.with(file_layer).into()
+        } else {
+            subscriber.into()
+        };
 
-    let trace_mode = env_filter.max_level_hint() == Some(LevelFilter::TRACE);
+        tracing::dispatcher::set_global_default(dispatch)?;
 
-    let console_layer = fmt::layer()
-        .event_format(ConsoleFormat {
-            trace_mode,
-            color,
-            on_failure: Arc::clone(&on_failure),
+        let stderr_capture =
+            imp::StderrCapture::start(on_failure).map_err(LogInitError::StderrCapture)?;
+
+        Ok(Self {
+            console,
+            console_records: console_guard,
+            file_records: file_guard,
+            stderr_capture,
         })
-        .with_writer(RedactMake {
-            writer: LogQueue(console_nb),
-            failure: LogFailure::Console,
-            on_failure: Arc::clone(&on_failure),
-        });
+    }
 
-    let subscriber = Registry::default().with(env_filter).with(console_layer);
+    /// Where a failure the log cannot carry is printed. It outlives the log.
+    #[must_use]
+    pub fn console(&self) -> Console {
+        self.console.clone()
+    }
 
-    // Add file layer conditionally without changing the subscriber type
-    // for the install call. SubscriberExt::with returns a new type each
-    // time, so we use boxed dispatch.
-    let dispatch: tracing::Dispatch = if let Some(file_nb) = file_nb {
-        let file_layer = fmt::layer()
-            .event_format(FileFormat {
-                on_failure: Arc::clone(&on_failure),
-            })
-            .with_writer(RedactMake {
-                writer: LogQueue(file_nb),
-                failure: LogFailure::File,
-                on_failure: Arc::clone(&on_failure),
-            });
-        subscriber.with(file_layer).into()
-    } else {
-        subscriber.into()
-    };
-
-    tracing::dispatcher::set_global_default(dispatch)?;
-
-    let stderr_capture =
-        imp::StderrCapture::start(on_failure).map_err(LogInitError::StderrCapture)?;
-
-    *state().lock() = Some(State {
-        _console_guard: console_guard,
-        file_guard,
-        stderr_capture,
-    });
-    Ok(Console(console))
-}
-
-/// # Errors
-/// Fails when stderr could not be captured to the end or restored.
-pub fn jfn_log_shutdown() -> Result<(), LogFailure> {
-    let mut stopped = Ok(());
-    let started = state().lock().take();
-    if let Some(mut s) = started {
-        if let Some(mut cap) = s.stderr_capture.take() {
-            stopped = cap.stop();
-        }
+    /// # Errors
+    /// Fails when stderr could not be captured to the end or restored.
+    pub fn end(self) -> Result<(), LogFailure> {
+        let stopped = self.stderr_capture.map_or(Ok(()), imp::StderrCapture::stop);
         // Drop file guard first so the file worker flushes before the
         // console worker; final console line therefore appears after
         // file flush completes on exit.
-        drop(s.file_guard.take());
-        drop(s);
+        drop(self.file_records);
+        drop(self.console_records);
+        stopped
     }
-    stopped
 }
 
 pub fn log_enabled(category: Category, level: Level) -> bool {

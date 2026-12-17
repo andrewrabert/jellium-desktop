@@ -5,8 +5,9 @@ use std::time::Instant;
 use iced_core::widget::Id;
 use iced_core::{Color, Element};
 use iced_widget::Widget as _;
-use jfn_config::SaveRequests;
+use jfn_config::CurrentSettings;
 use jfn_gpu_paint::DisplayRefresh;
+use jfn_paths::Directories;
 use jfn_platform_abi::{PlatformError, PlatformLease};
 
 use crate::connection::{Connection, Screen};
@@ -23,7 +24,8 @@ pub struct Stack {
     metadata: crate::shell::metadata::ApplicationMetadata,
     strings: Strings,
     display: DisplayRefresh,
-    save_settings: SaveRequests,
+    settings: CurrentSettings,
+    directories: Directories,
     views: Vec<View>,
 }
 
@@ -70,14 +72,16 @@ impl Stack {
         platform: PlatformLease,
         strings: Strings,
         display: DisplayRefresh,
-        save_settings: SaveRequests,
+        settings: CurrentSettings,
+        directories: Directories,
     ) -> Self {
         Self {
             platform,
             metadata,
             strings,
             display,
-            save_settings,
+            settings,
+            directories,
             views: Vec::new(),
         }
     }
@@ -89,11 +93,17 @@ impl Stack {
 
     #[cfg(test)]
     pub(crate) fn testing_settings(platform: PlatformLease) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         Self {
             platform: platform.clone(),
             strings: crate::shell::lang::strings_for("en"),
             display: DisplayRefresh::default(),
-            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
@@ -162,7 +172,8 @@ impl Stack {
                 tab,
                 self.metadata.clone(),
                 self.platform.clone(),
-                self.save_settings.clone(),
+                self.settings.clone(),
+                self.directories.clone(),
             );
             match opened {
                 Ok(overlay) => self.views.push(View::SettingsOverlay(Box::new(overlay))),
@@ -286,25 +297,27 @@ mod tests {
     use super::{Identity, Message, Stack, Transition, View};
     impl Stack {
         fn transition(&mut self, transition: Transition) {
-            self.update(
-                transition,
-                &mut crate::connection::Connection::new(
-                    String::new(),
-                    jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
-                ),
-            );
+            let mut connection =
+                crate::connection::Connection::new(String::new(), self.settings.clone());
+            self.update(transition, &mut connection);
         }
     }
     use crate::shell::settings_overlay::{Message as OverlayMessage, SettingsOverlay, Tab};
 
     #[test]
     fn each_opener_selects_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut stack = Stack::empty(
             crate::shell::metadata::ApplicationMetadata::testing(),
             crate::fake_platform::lease(crate::fake_platform::gpu()),
             crate::shell::lang::strings_for("en"),
             DisplayRefresh::default(),
-            jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            writer.current(),
+            directories.clone(),
         );
         stack.transition(Transition::OpenClientSettings);
         assert_eq!(stack.active_settings_tab(), Some(Tab::Settings));
@@ -315,7 +328,8 @@ mod tests {
             crate::fake_platform::lease(crate::fake_platform::gpu()),
             crate::shell::lang::strings_for("en"),
             DisplayRefresh::default(),
-            jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            writer.current(),
+            directories,
         );
         stack.transition(Transition::OpenAbout);
         assert_eq!(stack.active_settings_tab(), Some(Tab::About));
@@ -324,12 +338,18 @@ mod tests {
 
     #[test]
     fn retargeting_keeps_the_owned_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
             platform: platform.clone(),
             strings: crate::shell::lang::strings_for("en"),
             display: DisplayRefresh::default(),
-            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
@@ -352,12 +372,18 @@ mod tests {
 
     #[test]
     fn escape_closes_the_single_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
             platform: platform.clone(),
             strings: crate::shell::lang::strings_for("en"),
             display: DisplayRefresh::default(),
-            save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::About,
@@ -371,12 +397,18 @@ mod tests {
     #[test]
     fn backdrop_and_x_dismiss_messages_close_the_single_overlay() {
         for tab in [Tab::Settings, Tab::About] {
+            let dir = tempfile::tempdir().unwrap();
+            let directories =
+                jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+            let settings = jfn_config::Settings::load(&directories).unwrap();
+            let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
             let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
             let mut stack = Stack {
                 platform: platform.clone(),
                 strings: crate::shell::lang::strings_for("en"),
                 display: DisplayRefresh::default(),
-                save_settings: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
+                settings: writer.current(),
+                directories,
                 metadata: crate::shell::metadata::ApplicationMetadata::testing(),
                 views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                     tab, platform,
