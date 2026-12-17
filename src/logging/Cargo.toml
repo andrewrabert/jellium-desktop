@@ -21,6 +21,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
 ] }
 tracing-appender = "0.2"
+tokio = { workspace = true, features = ["sync"] }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 
 [dev-dependencies]
