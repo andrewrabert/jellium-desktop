@@ -83,7 +83,7 @@ impl TransitionGate {
 
     /// macOS present path: when a presented frame matches the expected
     /// post-transition size, clear the gate. Returns `true` if it just
-    /// cleared. Mirrors `macos_surface_present`'s clear-on-match: only fires
+    /// cleared. Backs the macOS `Compositor`'s clear-on-match: only fires
     /// when an expected size with a positive width has been armed.
     pub fn note_present_size(&mut self, size: (i32, i32)) -> bool {
         if let Some(exp) = self.expected

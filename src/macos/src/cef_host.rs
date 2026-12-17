@@ -1,13 +1,17 @@
 //! macOS [`CefHost`]: external message pump on the
 //! main CFRunLoop + CADisplayLink-driven BeginFrame.
 
+use std::sync::Arc;
+
 use jfn_platform_abi::{CefHost, PlatformError};
 use jfn_playback::Shutdown;
 
 use crate::cef_pump::MessagePump;
+use crate::init::PlayerWindow;
 
 pub(crate) struct MacosCefHost {
     pub(crate) pump: MessagePump,
+    pub(crate) window: Arc<PlayerWindow>,
     pub(crate) shutdown: Shutdown,
 }
 
@@ -29,14 +33,12 @@ impl CefHost for MacosCefHost {
     }
 
     fn stop_frame_driver(&self) {
-        crate::init::stop_frame_driver();
+        self.window.stop_frame_driver();
     }
 
-    fn start_frame_driver(
-        &self,
-        driver: std::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<(), PlatformError> {
-        crate::init::start_frame_driver(driver, &self.shutdown)
+    fn start_frame_driver(&self, driver: Arc<dyn Fn() + Send + Sync>) -> Result<(), PlatformError> {
+        self.window
+            .start_frame_driver(driver, &self.shutdown)
             .map_err(|error| PlatformError::new("CADisplayLink", error))
     }
 }

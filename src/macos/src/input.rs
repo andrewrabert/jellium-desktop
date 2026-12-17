@@ -1,7 +1,7 @@
 //! macOS input — NSEvent translation + JellyfinInputView NSView subclass.
 //!
-//! The NSView is created by `macos_init` via the
-//! `jfn_input_macos_create_view` extern "C" thunk;
+//! The NSView is created by `PlayerWindow::attach` through
+//! `jfn_input_macos_create_view`;
 //! `jfn_input_macos_set_cursor` is wired into the Platform vtable.
 //!
 //! Event dispatch goes through the [`Router`] implemented in
@@ -9,7 +9,6 @@
 //! CEF forwarding).
 
 use parking_lot::Mutex;
-use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -719,17 +718,17 @@ fn key_event_fields(event: &AnyObject) -> (i32, u32, u16, u16, u16, Option<char>
 }
 
 // =====================================================================
-// Public entry — create the input NSView. Called from C++ macos_init
-// after locating mpv's NSWindow.
+// Public entry — create the input NSView. Called from
+// PlayerWindow::attach after locating mpv's NSWindow.
 // =====================================================================
 
-/// Returns a +1-retained NSView pointer (transfers ownership to the
-/// caller). The caller adds it to the window's content view subtree.
+/// `None` when AppKit creates no view. The caller adds it to the window's
+/// content view subtree.
 pub(crate) fn jfn_input_macos_create_view(
     router: Arc<Router>,
     cursor: Arc<Mutex<Cursor>>,
     failures: CallbackFailures,
-) -> *mut c_void {
+) -> Option<Retained<AnyObject>> {
     let zero_rect = NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
         size: NSSize {
@@ -746,7 +745,7 @@ pub(crate) fn jfn_input_macos_create_view(
         scroll: Arc::new(Mutex::new(ScrollAccum::new())),
         failures,
     });
-    let view: Retained<InputView> = unsafe { msg_send![super(view), initWithFrame: zero_rect] };
-    // Retain across the FFI boundary; caller owns the +1.
-    Retained::into_raw(view) as *mut c_void
+    let view: Option<Retained<InputView>> =
+        unsafe { msg_send![super(view), initWithFrame: zero_rect] };
+    view.map(Retained::<AnyObject>::from)
 }
