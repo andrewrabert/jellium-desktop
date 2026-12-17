@@ -34,19 +34,6 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
         new_id.as_ref(),
         bin.as_os_str(),
     ])?;
-    // libEGL / libGLESv2 symlinks (CEF expects them next to the binary on macOS).
-    for lib in ["libEGL.dylib", "libGLESv2.dylib"] {
-        let dst = out.join(lib);
-        match std::fs::remove_file(&dst) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("remove_file {}", dst.display()));
-            }
-            _ => {}
-        }
-        let target = format!("Frameworks/{FRAMEWORK_NAME}.framework/Libraries/{lib}");
-        std::os::unix::fs::symlink(&target, &dst)
-            .with_context(|| format!("symlink {} -> {}", dst.display(), target))?;
-    }
     Ok(())
 }
 
@@ -107,20 +94,6 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
         std::fs::remove_dir_all(&fw_dst)?;
     }
     xfs::copy_dir_recursive(&fw_src, &fw_dst)?;
-
-    // libEGL / libGLESv2 symlinks (bundle layout: MacOS/ → ../Frameworks/...).
-    for lib in ["libEGL.dylib", "libGLESv2.dylib"] {
-        let dst = macos_dir.join(lib);
-        match std::fs::remove_file(&dst) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("remove_file {}", dst.display()));
-            }
-            _ => {}
-        }
-        let target = format!("../Frameworks/{FRAMEWORK_NAME}.framework/Libraries/{lib}");
-        std::os::unix::fs::symlink(&target, &dst)
-            .with_context(|| format!("symlink {} -> {}", dst.display(), target))?;
-    }
 
     // Info.plist
     let ver = version::read()?;
