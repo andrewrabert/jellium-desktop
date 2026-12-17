@@ -45,10 +45,4 @@ mod tests {
         assert_eq!(scale_from_backing(-2.0), None);
         assert_eq!(scale_from_backing(f64::NAN), None);
     }
-
-    #[test]
-    fn a_silent_source_reports_one() {
-        assert_eq!(report_backing("test", None), Scale::ONE);
-        assert_eq!(report_backing("test", Some(0.0)), Scale::ONE);
-    }
 }

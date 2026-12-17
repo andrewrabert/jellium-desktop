@@ -419,7 +419,7 @@ mod tests {
             [PlaybackAction::ApplyTrackSelectionAndPlay(tracks(3))]
         );
         sm.on_file_loaded();
-        assert!(sm.consume_actions().is_empty());
+        assert_eq!(sm.consume_actions(), []);
     }
 
     #[test]

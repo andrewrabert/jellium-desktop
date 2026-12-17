@@ -928,10 +928,12 @@ mod tests {
 
     fn capture_console(color: bool) -> String {
         let sink = VecSink(Arc::new(StdMutex::new(Vec::new())));
+        let (failures, _reported) = unbounded_channel();
         let layer = fmt::layer()
             .event_format(ConsoleFormat {
                 trace_mode: false,
                 color,
+                failures,
             })
             .with_writer({
                 let sink = sink.clone();

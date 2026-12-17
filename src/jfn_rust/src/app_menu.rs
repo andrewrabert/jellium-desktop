@@ -123,13 +123,29 @@ mod tests {
     #[test]
     fn restricted_menu_keeps_fullscreen_and_exit_but_omits_settings() {
         assert_eq!(
-            items(false).iter().map(|item| item.id).collect::<Vec<_>>(),
+            items(false)
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Command { id, .. } => Some(*id),
+                    MenuItem::Separator => None,
+                })
+                .collect::<Vec<_>>(),
             [TOGGLE_FULLSCREEN, CLIENT_SETTINGS, EXIT]
         );
         assert_eq!(
-            items(true).iter().map(|item| item.id).collect::<Vec<_>>(),
+            items(true)
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Command { id, .. } => Some(*id),
+                    MenuItem::Separator => None,
+                })
+                .collect::<Vec<_>>(),
             [TOGGLE_FULLSCREEN, EXIT]
         );
-        assert!(!dispatch(jfn_platform_abi::MENU_DISMISSED));
+        let platform = LivePlatform::preparing();
+        let shutdown = Shutdown::default();
+        let channel = crate::shell::actor::Channel::new(platform.clone(), shutdown.clone());
+        AppMenu::new(platform, channel.handle(), shutdown.clone()).dispatch(MenuItemId::new(-1));
+        assert!(!shutdown.is_requested());
     }
 }

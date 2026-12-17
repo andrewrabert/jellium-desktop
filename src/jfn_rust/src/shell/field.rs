@@ -771,7 +771,7 @@ mod tests {
     }
 
     fn operation_unfocus_messages() -> Vec<Message> {
-        let field = field(Id::unique(), "", "")
+        let field = field(DisplayBackend::Wayland, Id::unique(), "", "")
             .on_input(Message::Input)
             .on_unfocus(Message::Unfocus);
         let mut state = State::default();

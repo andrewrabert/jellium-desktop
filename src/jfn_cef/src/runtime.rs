@@ -488,7 +488,9 @@ impl Drop for InitializedCef {
 #[allow(clippy::unwrap_used)] // Test assertions and bounded synchronization.
 mod tests {
     use super::Session;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
     use tokio::sync::oneshot::channel;
 
     /// Multi-thread, as the process's shared runtime is.
@@ -530,27 +532,6 @@ mod tests {
     }
 
     #[test]
-    fn native_initialization_unwind_pins_its_dependency() {
-        let dependency = Arc::new(());
-        let retained = Arc::clone(&dependency);
-        let result = std::panic::catch_unwind(move || {
-            let _guard = super::InitializationPin(Some(retained));
-            std::panic::resume_unwind(Box::new("injected native initialization panic"));
-        });
-        assert!(result.is_err());
-        assert_eq!(Arc::strong_count(&dependency), 2);
-    }
-
-    #[test]
-    fn reported_initialization_failure_releases_the_pin() {
-        let dependency = Arc::new(());
-        let mut guard = super::InitializationPin(Some(Arc::clone(&dependency)));
-        drop(guard.0.take());
-        drop(guard);
-        assert_eq!(Arc::strong_count(&dependency), 1);
-    }
-
-    #[test]
     fn native_dispatch_allows_reentry_and_other_threads_without_holding_a_lock() {
         let rt = runtime();
         let session = Arc::new(Session::new(rt.handle()));
@@ -576,29 +557,25 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(session.dispatch_state.lock().in_flight, 0);
-        assert!(
-            rt.block_on(session.revoke_until(std::time::Instant::now()))
-                .is_ok()
+        let stopped = pin!(session.stop_dispatch());
+        assert_eq!(
+            stopped.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(())
         );
     }
 
     #[test]
-    fn blocked_native_dispatch_has_a_bounded_revocation_wait() {
+    fn blocked_native_dispatch_holds_the_revocation_wait_until_it_returns() {
         let rt = runtime();
         let session = Arc::new(Session::new(rt.handle()));
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
-        let result = rt.block_on(session.revoke_until(std::time::Instant::now()));
-        assert_eq!(
-            result,
-            Err(crate::CloseDeliveryError::Timeout("producer dispatch"))
-        );
+        let mut stopped = pin!(session.stop_dispatch());
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(stopped.as_mut().poll(&mut context), Poll::Pending);
         assert!(!session.is_active());
         drop(gate);
-        assert!(
-            rt.block_on(session.revoke_until(std::time::Instant::now()))
-                .is_ok()
-        );
+        assert_eq!(stopped.poll(&mut context), Poll::Ready(()));
     }
 
     #[test]
@@ -609,15 +586,11 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel::<std::convert::Infallible>();
         session.track_producer(disconnected);
         session.revoke();
-        assert_eq!(
-            rt.block_on(session.wait_for_producers(std::time::Instant::now())),
-            Err(crate::CloseDeliveryError::Timeout("probe owner release"))
-        );
+        let mut released = pin!(session.wait_for_producers());
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(released.as_mut().poll(&mut context), Poll::Pending);
         drop(owner);
-        assert!(
-            rt.block_on(session.wait_for_producers(std::time::Instant::now()))
-                .is_ok()
-        );
+        assert_eq!(released.poll(&mut context), Poll::Ready(()));
     }
 
     #[test]
@@ -657,10 +630,7 @@ mod tests {
         let (done_tx, mut done_rx) = channel();
         let worker = rt.spawn(async move {
             started_tx.send(()).unwrap();
-            worker_session
-                .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(1))
-                .await
-                .unwrap();
+            worker_session.stop_dispatch().await;
             done_tx.send(()).unwrap();
         });
         rt.block_on(started_rx).unwrap();

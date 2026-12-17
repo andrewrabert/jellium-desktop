@@ -97,36 +97,26 @@ fn choose(items: &[MenuItem], row: usize) -> Vec<MenuEffect> {
 mod tests {
     use super::*;
     use crate::menu::render::Row;
+    use jfn_platform_abi::MenuItemId;
 
     fn item(id: i32) -> MenuItem {
-        MenuItem {
-            id,
+        MenuItem::Command {
+            id: MenuItemId::new(id),
             label: String::new(),
             enabled: true,
-            separator: false,
-        }
-    }
-
-    fn sep() -> MenuItem {
-        MenuItem {
-            id: 0,
-            label: String::new(),
-            enabled: false,
-            separator: true,
         }
     }
 
     fn disabled(id: i32) -> MenuItem {
-        MenuItem {
-            id,
+        MenuItem::Command {
+            id: MenuItemId::new(id),
             label: String::new(),
             enabled: false,
-            separator: false,
         }
     }
 
     fn fixture() -> (Vec<MenuItem>, Layout) {
-        let items = vec![item(10), sep(), item(20)];
+        let items = vec![item(10), MenuItem::Separator, item(20)];
         let rows = vec![
             Row {
                 item: 0,
@@ -154,7 +144,7 @@ mod tests {
         (items, layout)
     }
 
-    fn run(active: i32, ev: MenuEvent) -> (i32, Vec<MenuEffect>) {
+    fn run(active: Option<usize>, ev: MenuEvent) -> (Option<usize>, Vec<MenuEffect>) {
         let (items, layout) = fixture();
         let mut s = MenuState { active };
         let e = step(&mut s, &ev, Some(&layout), &items);
@@ -163,53 +153,56 @@ mod tests {
 
     #[test]
     fn motion_into_row_sets_active() {
-        let (active, e) = run(-1, MenuEvent::Motion { x: 50, y: 5 });
-        assert_eq!(active, 0);
+        let (active, e) = run(None, MenuEvent::Motion { x: 50, y: 5 });
+        assert_eq!(active, Some(0));
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
     #[test]
     fn motion_same_row_noop() {
-        let (active, e) = run(0, MenuEvent::Motion { x: 50, y: 5 });
-        assert_eq!(active, 0);
+        let (active, e) = run(Some(0), MenuEvent::Motion { x: 50, y: 5 });
+        assert_eq!(active, Some(0));
         assert_eq!(e, vec![]);
     }
 
     #[test]
     fn motion_onto_separator_clears() {
-        let (active, e) = run(0, MenuEvent::Motion { x: 50, y: 15 });
-        assert_eq!(active, -1);
+        let (active, e) = run(Some(0), MenuEvent::Motion { x: 50, y: 15 });
+        assert_eq!(active, None);
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
     #[test]
     fn motion_outside_clears() {
-        let (active, e) = run(0, MenuEvent::Motion { x: -5, y: -5 });
-        assert_eq!(active, -1);
+        let (active, e) = run(Some(0), MenuEvent::Motion { x: -5, y: -5 });
+        assert_eq!(active, None);
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
     #[test]
     fn press_outside_dismisses() {
-        let (_, e) = run(0, MenuEvent::Press { x: 9999, y: 0 });
-        assert_eq!(e, vec![MenuEffect::Close(-1)]);
+        let (_, e) = run(Some(0), MenuEvent::Press { x: 9999, y: 0 });
+        assert_eq!(e, vec![MenuEffect::Close(MenuOutcome::Dismissed)]);
     }
 
     #[test]
     fn press_on_row_closes_with_id() {
-        let (_, e) = run(-1, MenuEvent::Press { x: 50, y: 25 });
-        assert_eq!(e, vec![MenuEffect::Close(20)]);
+        let (_, e) = run(None, MenuEvent::Press { x: 50, y: 25 });
+        assert_eq!(
+            e,
+            vec![MenuEffect::Close(MenuOutcome::Chosen(MenuItemId::new(20)))]
+        );
     }
 
     #[test]
     fn press_on_separator_ignored() {
-        let (_, e) = run(0, MenuEvent::Press { x: 50, y: 15 });
+        let (_, e) = run(Some(0), MenuEvent::Press { x: 50, y: 15 });
         assert_eq!(e, vec![]);
     }
 
     #[test]
     fn press_in_top_padding_ignored() {
-        let (_, e) = run(0, MenuEvent::Press { x: 50, y: 1 });
+        let (_, e) = run(Some(0), MenuEvent::Press { x: 50, y: 1 });
         assert_eq!(e, vec![]);
     }
 
@@ -224,7 +217,7 @@ mod tests {
             enabled: false,
         }];
         let layout = Layout::for_test(100, 18, rows, vec![]);
-        let mut s = MenuState { active: -1 };
+        let mut s = MenuState { active: None };
         let e = step(
             &mut s,
             &MenuEvent::Press { x: 50, y: 5 },
@@ -237,45 +230,48 @@ mod tests {
     #[test]
     fn key_escape_and_tab_dismiss() {
         assert_eq!(
-            run(2, MenuEvent::Key(XK_ESCAPE)).1,
-            vec![MenuEffect::Close(-1)]
+            run(Some(2), MenuEvent::Key(XK_ESCAPE)).1,
+            vec![MenuEffect::Close(MenuOutcome::Dismissed)]
         );
         assert_eq!(
-            run(2, MenuEvent::Key(XK_TAB)).1,
-            vec![MenuEffect::Close(-1)]
+            run(Some(2), MenuEvent::Key(XK_TAB)).1,
+            vec![MenuEffect::Close(MenuOutcome::Dismissed)]
         );
     }
 
     #[test]
     fn key_select_with_active() {
         for k in [XK_RETURN, XK_KP_ENTER, XK_SPACE] {
-            assert_eq!(run(2, MenuEvent::Key(k)).1, vec![MenuEffect::Close(20)]);
+            assert_eq!(
+                run(Some(2), MenuEvent::Key(k)).1,
+                vec![MenuEffect::Close(MenuOutcome::Chosen(MenuItemId::new(20)))]
+            );
         }
     }
 
     #[test]
     fn key_select_no_active_noop() {
-        assert_eq!(run(-1, MenuEvent::Key(XK_RETURN)).1, vec![]);
+        assert_eq!(run(None, MenuEvent::Key(XK_RETURN)).1, vec![]);
     }
 
     #[test]
     fn key_down_from_none_first() {
-        let (active, e) = run(-1, MenuEvent::Key(XK_DOWN));
-        assert_eq!(active, 0);
+        let (active, e) = run(None, MenuEvent::Key(XK_DOWN));
+        assert_eq!(active, Some(0));
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
     #[test]
     fn key_up_from_none_last() {
-        let (active, e) = run(-1, MenuEvent::Key(XK_UP));
-        assert_eq!(active, 2);
+        let (active, e) = run(None, MenuEvent::Key(XK_UP));
+        assert_eq!(active, Some(2));
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
     #[test]
     fn key_down_wraps() {
-        let (active, e) = run(2, MenuEvent::Key(XK_DOWN));
-        assert_eq!(active, 0);
+        let (active, e) = run(Some(2), MenuEvent::Key(XK_DOWN));
+        assert_eq!(active, Some(0));
         assert_eq!(e, vec![MenuEffect::Redraw]);
     }
 
@@ -290,18 +286,18 @@ mod tests {
             enabled: true,
         }];
         let layout = Layout::for_test(100, 18, rows, vec![0]);
-        let mut s = MenuState { active: 0 };
+        let mut s = MenuState { active: Some(0) };
         let e = step(&mut s, &MenuEvent::Key(XK_DOWN), Some(&layout), &items);
-        assert_eq!(s.active, 0);
+        assert_eq!(s.active, Some(0));
         assert_eq!(e, vec![]);
     }
 
     #[test]
     fn key_unknown_noop() {
-        assert_eq!(run(1, MenuEvent::Key(0xffff)).1, vec![]);
+        assert_eq!(run(Some(1), MenuEvent::Key(0xffff)).1, vec![]);
     }
 
-    fn bare(active: i32, ev: MenuEvent) -> (i32, Vec<MenuEffect>) {
+    fn bare(active: Option<usize>, ev: MenuEvent) -> (Option<usize>, Vec<MenuEffect>) {
         let (items, _) = fixture();
         let mut s = MenuState { active };
         let e = step(&mut s, &ev, None, &items);
@@ -311,12 +307,12 @@ mod tests {
     #[test]
     fn escape_closes_without_a_layout() {
         assert_eq!(
-            bare(0, MenuEvent::Key(XK_ESCAPE)).1,
-            vec![MenuEffect::Close(-1)]
+            bare(Some(0), MenuEvent::Key(XK_ESCAPE)).1,
+            vec![MenuEffect::Close(MenuOutcome::Dismissed)]
         );
         assert_eq!(
-            bare(0, MenuEvent::Key(XK_TAB)).1,
-            vec![MenuEffect::Close(-1)]
+            bare(Some(0), MenuEvent::Key(XK_TAB)).1,
+            vec![MenuEffect::Close(MenuOutcome::Dismissed)]
         );
     }
 
@@ -328,23 +324,23 @@ mod tests {
             MenuEvent::Key(XK_DOWN),
             MenuEvent::Key(XK_UP),
         ] {
-            let (active, e) = bare(0, ev);
-            assert_eq!(active, 0);
+            let (active, e) = bare(Some(0), ev);
+            assert_eq!(active, Some(0));
             assert_eq!(e, vec![]);
         }
     }
 
     #[test]
     fn enter_on_a_row_past_the_item_list_is_ignored() {
-        assert_eq!(run(9, MenuEvent::Key(XK_RETURN)).1, vec![]);
-        assert_eq!(bare(9, MenuEvent::Key(XK_RETURN)).1, vec![]);
+        assert_eq!(run(Some(9), MenuEvent::Key(XK_RETURN)).1, vec![]);
+        assert_eq!(bare(Some(9), MenuEvent::Key(XK_RETURN)).1, vec![]);
     }
 
     #[test]
     fn enter_on_a_disabled_row_is_ignored() {
-        let items = vec![disabled(10), sep()];
+        let items = vec![disabled(10), MenuItem::Separator];
         let layout = Layout::for_test(100, 18, vec![], vec![]);
-        for active in [0, 1] {
+        for active in [Some(0), Some(1)] {
             let mut s = MenuState { active };
             let e = step(&mut s, &MenuEvent::Key(XK_RETURN), Some(&layout), &items);
             assert_eq!(e, vec![]);

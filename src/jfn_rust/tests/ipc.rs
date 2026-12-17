@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use jfn_platform_abi::Instance;
+use jfn_playback::Shutdown;
 use jfn_rust::instance_ipc::{Listener, Start, Stream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ where
     Req: DeserializeOwned + Debug + Send + 'static,
     Resp: Serialize + Send + Sync + 'static,
 {
-    match rt.block_on(Listener::try_start(instance, handle)) {
+    match rt.block_on(Listener::try_start(instance, handle, Shutdown::default())) {
         Start::Started(listener) => listener,
         Start::AlreadyRunning => panic!("unexpected AlreadyRunning"),
         Start::Failed(e) => panic!("start failed: {e}"),
@@ -105,7 +106,11 @@ fn second_bind_reports_already_running() {
     let rt = rt();
     let (_dir, instance) = scratch_instance();
     let _first = serving(&rt, &instance, echo_len);
-    match rt.block_on(Listener::try_start(&instance, echo_len)) {
+    match rt.block_on(Listener::try_start(
+        &instance,
+        echo_len,
+        Shutdown::default(),
+    )) {
         Start::AlreadyRunning => {}
         Start::Started(_) => panic!("expected AlreadyRunning, got Started"),
         Start::Failed(e) => panic!("expected AlreadyRunning, got Failed: {e}"),
@@ -153,7 +158,7 @@ fn clean_drop_frees_name() {
 
     let listener = serving(&rt, &instance, echo_len);
     assert!(path.exists());
-    rt.block_on(listener.shutdown());
+    rt.block_on(listener.shutdown()).unwrap();
     assert!(!path.exists());
 
     let _again = serving(&rt, &instance, echo_len);

@@ -142,9 +142,8 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_dpi_reports_one() {
+    fn a_zero_dpi_names_no_scale() {
         assert_eq!(scale_from_dpi(0), None);
-        assert_eq!(report_dpi("test", 0), Scale::ONE);
         assert_eq!(extent(CLIENT, 0), Err(ClientExtentError::ZeroDpi));
         let physical = PhysicalSize { w: 0, h: 720 };
         assert_eq!(

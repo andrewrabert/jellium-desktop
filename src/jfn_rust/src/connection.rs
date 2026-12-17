@@ -349,7 +349,8 @@ mod tests {
     use super::*;
 
     fn probing() -> (Connection, u64, Instant) {
-        let connection = Connection::new("https://server/jellyfin".into());
+        let writer = jfn_config::SettingsWriter::start(|| {}).unwrap();
+        let connection = Connection::new("https://server/jellyfin".into(), writer.requests());
         let Phase::Probing { cycle, since, .. } = connection.phase else {
             unreachable!()
         };
@@ -357,9 +358,10 @@ mod tests {
     }
 
     fn loading(navigation: Navigation) -> Connection {
-        let mut connection = Connection::new(String::new());
+        let writer = jfn_config::SettingsWriter::start(|| {}).unwrap();
+        let mut connection = Connection::new(String::new(), writer.requests());
         connection.phase = Phase::Loading {
-            base: "https://server/jellyfin".into(),
+            base: Url::parse("https://server/jellyfin").unwrap(),
             navigation,
             since: Instant::now(),
         };
@@ -369,7 +371,7 @@ mod tests {
     #[test]
     fn startup_retains_work_until_an_overlay_is_available() {
         let (mut connection, cycle, _) = probing();
-        connection.flush_requests();
+        connection.flush_requests().unwrap();
         assert!(
             matches!(connection.requests.as_slice(), [Request::Probe { cycle: id, .. }] if *id == cycle)
         );
@@ -379,7 +381,9 @@ mod tests {
             connection.requests.as_slice(),
             [Request::Probe { .. }, Request::CancelProbe]
         ));
-        connection.probe_resolved(cycle, "https://stale".into());
+        connection
+            .probe_resolved(cycle, Url::parse("https://stale").unwrap())
+            .unwrap();
         connection.probe_failed(cycle);
         assert!(matches!(connection.screen(), Screen::Form { .. }));
     }
@@ -393,7 +397,9 @@ mod tests {
             unreachable!()
         };
         assert_ne!(old, cycle);
-        connection.probe_resolved(old, "https://stale".into());
+        connection
+            .probe_resolved(old, Url::parse("https://stale").unwrap())
+            .unwrap();
         connection.probe_failed(old);
         assert!(matches!(
             connection.phase,
@@ -415,7 +421,7 @@ mod tests {
         assert!(matches!(connection.screen(), Screen::Failed));
         connection.dismiss_failure();
         assert!(
-            matches!(connection.screen(), Screen::Form { url } if url == "https://server/jellyfin")
+            matches!(connection.screen(), Screen::Form { address } if address == "https://server/jellyfin")
         );
     }
 

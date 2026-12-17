@@ -114,17 +114,23 @@ mod tests {
         );
     }
 
-    /// settings.json is read through `lenient` (an owned `serde_json::Value`),
-    /// so a saved mode must survive that path and garbage must still be ignored.
     #[test]
     fn saved_mode_survives_settings_load() {
-        let load = |json: &str| {
-            serde_json::from_str::<crate::SettingsFile>(json)
-                .expect("valid json")
-                .hwdec
-                .map(Hwdec::as_str)
-        };
-        assert_eq!(load(r#"{"hwdec":"auto"}"#), Some("auto"));
-        assert_eq!(load(r#"{"hwdec":"garbage"}"#), None);
+        let settings =
+            serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"auto"}"#).expect("valid json");
+        assert_eq!(settings.hwdec.map(Hwdec::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn an_unknown_saved_mode_fails_the_settings_load() {
+        let error = serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"garbage"}"#)
+            .map(|settings| settings.hwdec)
+            .expect_err("an unknown mode fails the load");
+        assert!(
+            error
+                .to_string()
+                .starts_with("'garbage' is not a hardware-decode mode this OS offers"),
+            "{error}"
+        );
     }
 }

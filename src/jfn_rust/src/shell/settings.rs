@@ -343,8 +343,13 @@ impl Settings {
     }
 
     #[cfg(test)]
-    pub(crate) fn testing() -> Self {
+    pub(crate) fn testing(platform: PlatformLease) -> Self {
+        jfn_config::settings_init(
+            &std::env::temp_dir().join(format!("jfn-rust-tests-{}.json", std::process::id())),
+        );
         Self {
+            platform,
+            save: jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             audio_passthrough: String::new(),
             device_name: String::new(),
             device_name_default: "host".to_owned(),
@@ -487,10 +492,7 @@ mod tests {
 
     #[test]
     fn unset_hwdec_shows_the_mode_mpv_is_given() {
-        assert_eq!(
-            jfn_config::Hwdec::default().as_str(),
-            jfn_config::HWDEC_DEFAULT
-        );
+        assert_eq!(jfn_config::Hwdec::default().as_str(), "no");
     }
 
     #[test]
@@ -555,7 +557,7 @@ mod tests {
         assert_eq!(audio_channel_label(""), "Auto");
         assert_eq!(audio_channel_label("5.1"), "5.1 Surround");
         assert_eq!(log_level_label(""), "Default (Info)");
-        let settings = Settings::testing();
+        let settings = Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()));
         assert_eq!(settings.audio_passthrough, "");
         assert_eq!(settings.focus_target(), Some(AUDIO_PASSTHROUGH_FIELD));
     }
@@ -611,10 +613,11 @@ mod tests {
 
     #[test]
     fn committing_device_name_preserves_the_whitespace_padded_draft() {
-        let mut settings = Settings::testing();
+        let mut settings =
+            Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()));
         settings.device_name = "  living   room  ".to_owned();
 
-        settings.commit_text(&Message::CommitDeviceName);
+        settings.commit_text(&Message::CommitDeviceName).unwrap();
 
         assert_eq!(settings.device_name, "  living   room  ");
     }
@@ -623,6 +626,10 @@ mod tests {
     fn display_copy_and_explicit_dismissal_are_stable() {
         assert_eq!(TITLE, "Settings");
         assert_eq!(CLOSE_LABEL, "Close Settings");
-        assert_eq!(Settings::testing().dismiss(), Outcome::Dismiss);
+        assert!(
+            Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()))
+                .dismiss()
+                .is_ok()
+        );
     }
 }

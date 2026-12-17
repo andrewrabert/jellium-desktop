@@ -116,6 +116,7 @@ mod tests {
     use std::sync::{Arc, Weak};
 
     use crate::client::{BLANK, Painting, PendingNavigation};
+    use url::Url;
 
     struct LifecycleModel {
         browser: Option<Arc<()>>,
@@ -197,7 +198,7 @@ mod tests {
     #[derive(Debug, Eq, PartialEq)]
     enum DeferredValue {
         Absent,
-        Page(crate::Navigation, String),
+        Page(crate::Navigation, Url),
         Blank,
     }
 
@@ -229,64 +230,80 @@ mod tests {
     }
 
     #[test]
-    fn absence_is_distinct_from_empty_and_about_blank_page_urls() {
-        let deferred = crate::client::DeferredNavigation::new();
+    fn absence_is_distinct_from_an_about_blank_page_url() {
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
         assert_eq!(deferred_value(&deferred), DeferredValue::Absent);
-        deferred.navigate(crate::Navigation::new(1), "");
+        deferred.navigate(crate::Navigation::new(1), Url::parse(BLANK).unwrap());
         assert_eq!(
             deferred_value(&deferred),
-            DeferredValue::Page(crate::Navigation::new(1), String::new())
-        );
-        deferred.navigate(crate::Navigation::new(2), BLANK);
-        assert_eq!(
-            deferred_value(&deferred),
-            DeferredValue::Page(crate::Navigation::new(2), BLANK.to_owned())
+            DeferredValue::Page(crate::Navigation::new(1), Url::parse(BLANK).unwrap())
         );
     }
 
     #[test]
     fn newest_deferred_page_replaces_the_older_page() {
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(crate::Navigation::new(1), "old");
-        deferred.navigate(crate::Navigation::new(2), "new");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(
+            crate::Navigation::new(1),
+            Url::parse("https://host/old").unwrap(),
+        );
+        deferred.navigate(
+            crate::Navigation::new(2),
+            Url::parse("https://host/new").unwrap(),
+        );
         assert_eq!(
             deferred_value(&deferred),
-            DeferredValue::Page(crate::Navigation::new(2), "new".to_owned())
+            DeferredValue::Page(
+                crate::Navigation::new(2),
+                Url::parse("https://host/new").unwrap()
+            )
         );
     }
 
     #[test]
     fn matching_abandon_replaces_a_deferred_page_with_blank() {
-        let deferred = crate::client::DeferredNavigation::new();
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
         let navigation = crate::Navigation::new(1);
-        deferred.navigate(navigation, "page");
+        deferred.navigate(navigation, Url::parse("https://host/page").unwrap());
         deferred.abandon(navigation);
         assert_eq!(deferred_value(&deferred), DeferredValue::Blank);
     }
 
     #[test]
     fn nonmatching_abandon_preserves_the_effective_deferred_page() {
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(crate::Navigation::new(1), "page");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(
+            crate::Navigation::new(1),
+            Url::parse("https://host/page").unwrap(),
+        );
         deferred.abandon(crate::Navigation::new(2));
         assert_eq!(
             deferred_value(&deferred),
-            DeferredValue::Page(crate::Navigation::new(1), "page".to_owned())
+            DeferredValue::Page(
+                crate::Navigation::new(1),
+                Url::parse("https://host/page").unwrap()
+            )
         );
     }
 
     #[test]
     fn browser_without_a_main_frame_retains_the_deferred_load() {
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(crate::Navigation::new(1), "page");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(
+            crate::Navigation::new(1),
+            Url::parse("https://host/page").unwrap(),
+        );
         deliver_model(&deferred, true, false, &mut Vec::new());
         assert_ne!(deferred_value(&deferred), DeferredValue::Absent);
     }
 
     #[test]
     fn real_frame_delivery_consumes_the_deferred_load_once() {
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(crate::Navigation::new(1), "page");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(
+            crate::Navigation::new(1),
+            Url::parse("https://host/page").unwrap(),
+        );
         let mut delivered = Vec::new();
         deliver_model(&deferred, true, true, &mut delivered);
         deliver_model(&deferred, true, true, &mut delivered);
@@ -299,23 +316,29 @@ mod tests {
         let navigation = crate::Navigation::new(1);
         let mut painting = Painting::Awaiting {
             navigation,
-            base: "page".to_owned(),
+            base: Url::parse("https://host/page").unwrap(),
         };
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(navigation, "page");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(navigation, Url::parse("https://host/page").unwrap());
         deferred.abandon(navigation);
         if painting.names(navigation) {
             painting = Painting::None;
         }
         assert_eq!(painting.witness(), None);
-        assert_eq!(painting.navigation_of("page"), None);
+        assert_eq!(
+            painting.navigation_of(&Url::parse("https://host/page").unwrap()),
+            None
+        );
         assert_eq!(deferred_value(&deferred), DeferredValue::Blank);
     }
 
     #[test]
     fn navigation_deferred_before_client_creation_reaches_the_created_browser() {
-        let deferred = crate::client::DeferredNavigation::new();
-        deferred.navigate(crate::Navigation::new(1), "page");
+        let deferred = crate::client::DeferredNavigation::new(Arc::new(|_| {}));
+        deferred.navigate(
+            crate::Navigation::new(1),
+            Url::parse("https://host/page").unwrap(),
+        );
         let client_slot = Arc::clone(&deferred);
         let mut delivered = Vec::new();
         deliver_model(&client_slot, true, true, &mut delivered);
@@ -323,7 +346,7 @@ mod tests {
             delivered,
             vec![DeferredValue::Page(
                 crate::Navigation::new(1),
-                "page".to_owned()
+                Url::parse("https://host/page").unwrap()
             )]
         );
     }

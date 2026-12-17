@@ -73,12 +73,18 @@ impl SettingsOverlay {
     }
 
     #[cfg(test)]
-    pub(crate) fn testing(active: Tab) -> Self {
-        Self::with_settings(
+    pub(crate) fn testing(active: Tab, platform: PlatformLease) -> Self {
+        Self {
+            settings: Settings::testing(platform.clone()),
+            about: About::new(
+                crate::shell::metadata::ApplicationMetadata::testing(),
+                platform,
+            ),
             active,
-            crate::shell::metadata::ApplicationMetadata::testing(),
-            Settings::testing(),
-        )
+            settings_focus: None,
+            settings_scroll: AbsoluteOffset::default(),
+            restore_settings: false,
+        }
     }
 
     #[must_use]
@@ -276,7 +282,10 @@ mod tests {
 
     #[test]
     fn tab_switches_keep_the_owned_settings_and_request_exact_restoration() {
-        let mut overlay = SettingsOverlay::testing(Tab::Settings);
+        let mut overlay = SettingsOverlay::testing(
+            Tab::Settings,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        );
         overlay.settings_mut().device_name = "  living   room  ".to_owned();
         overlay.settings_mut().audio_passthrough = " ac3,eac3 ".to_owned();
         let focus = Id::new("setting-focus");
@@ -303,11 +312,19 @@ mod tests {
     #[test]
     fn each_initial_tab_has_its_named_focus_target() {
         assert_eq!(
-            SettingsOverlay::testing(Tab::Settings).focus_target(),
+            SettingsOverlay::testing(
+                Tab::Settings,
+                crate::fake_platform::lease(crate::fake_platform::gpu())
+            )
+            .focus_target(),
             Some(settings::AUDIO_PASSTHROUGH_FIELD)
         );
         assert_eq!(
-            SettingsOverlay::testing(Tab::About).focus_target(),
+            SettingsOverlay::testing(
+                Tab::About,
+                crate::fake_platform::lease(crate::fake_platform::gpu())
+            )
+            .focus_target(),
             Some(ABOUT_TAB_CONTROL)
         );
     }
@@ -322,9 +339,12 @@ mod tests {
 
     #[test]
     fn backdrop_x_and_swallowed_card_have_the_required_outcomes() {
-        let mut overlay = SettingsOverlay::testing(Tab::Settings);
+        let mut overlay = SettingsOverlay::testing(
+            Tab::Settings,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        );
         assert_eq!(overlay.backdrop().a, 0.5);
-        assert_eq!(overlay.update(Message::Swallow), Outcome::None);
-        assert_eq!(overlay.update(Message::Dismiss), Outcome::Dismiss);
+        assert_eq!(overlay.update(Message::Swallow).unwrap(), Outcome::None);
+        assert_eq!(overlay.update(Message::Dismiss).unwrap(), Outcome::Dismiss);
     }
 }

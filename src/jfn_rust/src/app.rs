@@ -2016,14 +2016,25 @@ mod lifecycle_tests {
     #[test]
     fn fatal_boot_event_is_failure_and_only_requested_cancellation_succeeds() -> std::io::Result<()>
     {
-        let mut boot = BackgroundCapture::Pending;
+        let (lifecycle, _events) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = Shutdown::default();
+        let playback = PlaybackCoordinator::new(
+            LivePlatform::preparing(),
+            Lifecycle::new(lifecycle, shutdown.clone()),
+            shutdown,
+            WindowChanges::default(),
+        );
+        let mut pump = BootPump {
+            mpv: Arc::new(jfn_mpv::Handle::create().unwrap()),
+            backend: Box::leak(Box::new(crate::fake_platform::FakePlatform::default())),
+            boot: BackgroundCapture::Pending,
+            playback: playback.handle(),
+            outcome: Err(BootError::Canceled),
+        };
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
         assert!(matches!(
-            rt.block_on(consume_boot_event(
-                &mut boot,
-                jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::Shutdown)
-            )),
-            BootEvent::Fatal
+            rt.block_on(pump.consume(jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::Shutdown))),
+            Err(BootError::MpvTerminated)
         ));
         assert_eq!(BootError::MpvTerminated.exit_code(), EXIT_FAILURE);
         assert_eq!(BootError::Canceled.exit_code(), EXIT_SUCCESS);
@@ -2072,8 +2083,8 @@ mod lifecycle_tests {
                         native: NativeOwner(Some(Fake(captured))),
                     };
                     let outcome = caught(injected()).await;
-                    owner.leave(outcome).await;
-                });
+                    owner.leave(outcome).await
+                })
             }))
             .is_err()
         );

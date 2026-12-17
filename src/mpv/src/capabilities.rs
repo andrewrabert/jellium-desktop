@@ -104,28 +104,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_string_list_skips_non_strings() {
-        let arr = Node::Array(vec![
-            Node::String("mp4".into()),
-            Node::Int(7),
-            Node::String("mkv".into()),
-            Node::None,
-            Node::String(String::new()),
-        ]);
-        assert_eq!(parse_string_list(&arr), vec!["mp4", "mkv"]);
-    }
-
-    #[test]
-    fn parse_string_list_rejects_non_array() {
-        assert_eq!(parse_string_list(&Node::None), Vec::<String>::new());
-        assert_eq!(parse_string_list(&Node::Int(0)), Vec::<String>::new());
-    }
-
-    #[test]
     fn enumerate_decoders_includes_h264_and_aac() {
         // Linked libavcodec must expose at least these two well-known
         // decoder ids under their generic names.
-        let codecs = enumerate_decoders();
+        let codecs = enumerate_decoders().expect("codec names are UTF-8");
         assert!(!codecs.is_empty(), "expected non-empty decoder list");
         let names: HashSet<&str> = codecs.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains("h264"), "missing h264 decoder");

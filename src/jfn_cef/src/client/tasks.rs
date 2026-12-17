@@ -288,7 +288,8 @@ pub fn post_set_hidden(inner: Arc<Inner>, hidden: bool) -> Result<(), UiTaskReje
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     /// Multi-thread, as the process's shared runtime is.
     fn runtime() -> tokio::runtime::Runtime {
@@ -296,10 +297,6 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
-    }
-
-    fn session(rt: &tokio::runtime::Runtime) -> crate::runtime::Session {
-        crate::runtime::Session::new(rt.handle())
     }
 
     fn owner() -> (
@@ -310,18 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn accepted_close_reports_delivery_timeout() {
+    fn accepted_close_waits_for_its_delivery() {
         let (_sender, delivery) = oneshot::channel();
         let (disconnected, _owner) = owner();
-        let rt = runtime();
+        let close = pin!(wait_for_close(delivery, disconnected));
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
-            Err(CloseDeliveryError::Timeout("close delivery"))
+            close.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
         );
     }
 
@@ -332,30 +324,20 @@ mod tests {
         let (disconnected, _owner) = owner();
         let rt = runtime();
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
+            rt.block_on(wait_for_close(delivery, disconnected)),
             Err(CloseDeliveryError::TaskCanceled)
         );
     }
 
     #[test]
-    fn delivered_close_reports_owner_timeout() {
+    fn delivered_close_waits_for_the_owner_release() {
         let (sender, delivery) = oneshot::channel();
         assert!(sender.send(()).is_ok());
         let (disconnected, _owner) = owner();
-        let rt = runtime();
+        let close = pin!(wait_for_close(delivery, disconnected));
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
-            Err(CloseDeliveryError::Timeout("browser owner release"))
+            close.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
         );
     }
 
@@ -366,14 +348,6 @@ mod tests {
         let (disconnected, owner) = owner();
         drop(owner);
         let rt = runtime();
-        assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now() + Duration::from_secs(1)
-            )),
-            Ok(())
-        );
+        assert_eq!(rt.block_on(wait_for_close(delivery, disconnected)), Ok(()));
     }
 }
