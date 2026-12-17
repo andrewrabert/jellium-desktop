@@ -361,7 +361,6 @@ mod imp {
 mod imp {
     use std::io::{self, Write};
 
-    use tokio::sync::mpsc::UnboundedSender;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
