@@ -10,7 +10,7 @@ use objc2_foundation::{NSObject, NSPoint, NSString};
 use jfn_platform_abi::{MenuItemId, MenuOutcome, MenuSelection};
 
 use crate::dispatch::post_to_main;
-use crate::init::{jfn_macos_get_input_view, jfn_macos_get_window};
+use crate::init::PlayerWindow;
 
 pub(crate) enum MenuEntry {
     Separator,
@@ -64,20 +64,20 @@ define_class!(
     }
 );
 
-/// Owns the spec so it outlives the caller across the async hop to the main queue.
+/// Owns what the menu needs so it outlives the caller across the async hop to
+/// the main queue.
 struct MenuRun {
+    window: Arc<PlayerWindow>,
     cb: Arc<SelectionCb>,
     spec: MenuSpec,
 }
 
 unsafe fn show_menu_on_main(run: MenuRun) {
-    let window = jfn_macos_get_window();
-    let input_view = jfn_macos_get_input_view();
-    if window.is_null() || input_view.is_null() {
+    let (Some(_), Some(input_view)) = (run.window.ns_window(), run.window.input_view()) else {
         // Report cancel so callers don't hang waiting on a selection.
         run.cb.fire(MenuOutcome::Dismissed);
         return;
-    }
+    };
 
     let menu_cls = objc2::class!(NSMenu);
     let menu: *mut AnyObject = unsafe { msg_send![menu_cls, alloc] };
@@ -142,7 +142,7 @@ unsafe fn show_menu_on_main(run: MenuRun) {
             menu,
             popUpMenuPositioningItem: positioning_item,
             atLocation: location,
-            inView: input_view,
+            inView: &*input_view,
         ]
     };
 
@@ -152,9 +152,13 @@ unsafe fn show_menu_on_main(run: MenuRun) {
     drop(target);
 }
 
-pub(crate) fn present_on_main(spec: MenuSpec, on_selected: Option<MenuSelection>) {
+pub(crate) fn present_on_main(
+    window: Arc<PlayerWindow>,
+    spec: MenuSpec,
+    on_selected: Option<MenuSelection>,
+) {
     let cb = Arc::new(SelectionCb {
         fired: Mutex::new(on_selected),
     });
-    post_to_main(move || unsafe { show_menu_on_main(MenuRun { cb, spec }) });
+    post_to_main(move || unsafe { show_menu_on_main(MenuRun { window, cb, spec }) });
 }

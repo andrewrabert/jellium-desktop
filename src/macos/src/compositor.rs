@@ -10,10 +10,10 @@
 //! construction and in `Surface::resize`, never in a present.
 //!
 //! Per-surface state is a `Box<Surface>` whose raw pointer
-//! `macos_alloc_surface` returns and `macos_free_surface` frees. Every entry
-//! point resolves its pointer through the registry's live set before
-//! dereferencing it, because work deferred through `run_on_main_async` may run
-//! after a free.
+//! `Compositor::alloc_surface` returns and `Compositor::free_surface` frees.
+//! Every entry point resolves its pointer through the registry's live set
+//! before dereferencing it, because work deferred through `run_on_main_async`
+//! may run after a free.
 
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -39,11 +39,11 @@ use jfn_platform_abi::{
 };
 
 use crate::dispatch::{is_main_thread, run_on_main_async, run_on_main_sync};
-use crate::init::{CallbackFailures, WindowError, jfn_macos_get_input_view, jfn_macos_get_window};
+use crate::init::{CallbackFailures, PlayerWindow, WindowError};
 
 // =====================================================================
-// Per-surface state. One per CefLayer (allocated by macos_alloc_surface,
-// destroyed by macos_free_surface).
+// Per-surface state. One per CefLayer (allocated by
+// Compositor::alloc_surface, destroyed by Compositor::free_surface).
 // =====================================================================
 
 struct Surface {
@@ -57,7 +57,7 @@ struct Surface {
     /// `None` until the first present builds it, and again once it is torn
     /// down. Never built for an external surface.
     painter: Mutex<Option<Painter>>,
-    /// Set by [`macos_surface_window_target`]: the caller presents to this
+    /// Set by [`Compositor::window_target`]: the caller presents to this
     /// surface's layer itself, so no painter is ever built for it and every
     /// frame handed here is dropped.
     external: AtomicBool,
@@ -80,46 +80,19 @@ impl Surface {
     }
 }
 
-// =====================================================================
-// Surface registry — current stack order bottom-to-top, as last applied
-// via macos_apply_stack, plus the live set every entry point resolves its
-// pointer through. stack[0] is the cef-main surface for transition gating
-// in macos_surface_present.
-//
-// Stored as raw *mut Surface (not Box) because the same pointer is
-// handed to / from C/Rust callers across the vtable. We Box::from_raw
-// only when macos_free_surface is called.
-// =====================================================================
-
 #[derive(Clone, Copy, PartialEq)]
 struct SurfacePtr(*mut Surface);
 unsafe impl Send for SurfacePtr {}
 
-static G_SURFACE_STACK: Mutex<SurfaceStack<SurfacePtr>> = Mutex::new(SurfaceStack::new());
-
-/// Whether this pointer is still one of ours. Resolved before every
-/// dereference: a `run_on_main_async` closure may not run until after a free.
-fn is_live(p: *mut Surface) -> bool {
-    G_SURFACE_STACK.lock().live().contains(&SurfacePtr(p))
-}
-
-// Fullscreen/resize transition gate. `MacosResizeGate::set_expected` arms the
-// expected post-transition size; the present path clears the gate when an incoming
-// frame matches it. macOS never captures a pre-resize size (it gates on
-// the expected-size match, not a Windows-style begin/end size compare).
-static G_GATE: Mutex<TransitionGate> = Mutex::new(TransitionGate::new());
-
 /// macOS's resize-transition gate: it arms an expected post-transition size
 /// and never captures a pre-resize one, because the present path clears the
 /// gate on the expected-size match.
-pub(crate) struct MacosResizeGate;
-
-pub(crate) static MACOS_RESIZE_GATE: MacosResizeGate = MacosResizeGate;
+pub(crate) struct MacosResizeGate(Mutex<TransitionGate>);
 
 impl jfn_platform_abi::ResizeGate for MacosResizeGate {
     /// Enters the transition without capturing a size.
     fn begin(&self) {
-        G_GATE.lock().begin();
+        self.0.lock().begin();
     }
 
     /// The present path clears the gate on a frame matching the expected
@@ -127,17 +100,32 @@ impl jfn_platform_abi::ResizeGate for MacosResizeGate {
     fn end(&self) {}
 
     fn in_transition(&self) -> bool {
-        G_GATE.lock().in_transition()
+        self.0.lock().in_transition()
     }
 
     fn set_expected(&self, size: jfn_platform_abi::PhysicalSize) {
-        G_GATE.lock().set_expected((size.w, size.h));
+        self.0.lock().set_expected((size.w, size.h));
     }
+}
+
+/// The overlay surfaces over mpv's window.
+pub(crate) struct Compositor {
+    window: Arc<PlayerWindow>,
+    /// Current stack order bottom-to-top, plus the live set every entry point
+    /// resolves its pointer through. The bottom of the stack is the cef-main
+    /// surface the resize gate holds back.
+    ///
+    /// Holds raw `*mut Surface` (not `Box`) because the same pointer is the
+    /// caller's surface handle; only [`Compositor::free_surface`] reclaims it.
+    surfaces: Mutex<SurfaceStack<SurfacePtr>>,
+    pub(crate) resize_gate: MacosResizeGate,
+    /// Whether a present off the main thread was already logged.
+    off_main_present_logged: AtomicBool,
 }
 
 // =====================================================================
 // CAMetalLayer + NSView creation. Called from main-thread context only
-// (run_on_main_sync inside macos_alloc_surface).
+// (run_on_main_sync inside Compositor::alloc_surface).
 // =====================================================================
 
 unsafe fn create_content_layer(
@@ -199,385 +187,405 @@ unsafe fn create_content_layer(
     }
 }
 
-fn attach_content_layer() -> Result<(*mut AnyObject, *mut AnyObject), AllocError> {
-    let win = jfn_macos_get_window();
-    if win.is_null() {
-        return Err(AllocError::Uninitialized);
-    }
-    let scale = crate::backend::macos_scale().map_err(AllocError::backend)?;
-    unsafe {
-        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-        if content_view.is_null() {
-            return Err(AllocError::backend(WindowError::NoContentView));
+impl Compositor {
+    pub(crate) fn new(window: Arc<PlayerWindow>) -> Self {
+        Self {
+            window,
+            surfaces: Mutex::new(SurfaceStack::new()),
+            resize_gate: MacosResizeGate(Mutex::new(TransitionGate::new())),
+            off_main_present_logged: AtomicBool::new(false),
         }
-        let frame: NSRect = objc2::msg_send![content_view, bounds];
-        Ok(create_content_layer(
-            content_view,
-            frame,
-            scale,
-            Visibility::Hidden,
-        ))
-    }
-}
-
-// =====================================================================
-// Vtable-exposed compositor functions
-// =====================================================================
-
-/// `gpu` is the process's GPU device; the surface's painter is built on it.
-pub fn macos_alloc_surface(
-    overlay: jfn_platform_abi::Overlay,
-    gpu: Arc<Surfaces>,
-) -> Result<*mut c_void, AllocError> {
-    let mut surface = Surface::new(gpu);
-    let mut attached = Err(AllocError::Uninitialized);
-    run_on_main_sync(|| {
-        attached = attach_content_layer().map(|(view, layer)| {
-            surface.view = view;
-            surface.layer = layer;
-        });
-    });
-    attached?;
-    let surf_ptr = Box::into_raw(Box::new(surface));
-    {
-        let mut stack = G_SURFACE_STACK.lock();
-        stack.register(SurfacePtr(surf_ptr));
-        let order = match overlay {
-            jfn_platform_abi::Overlay::Web => [&[SurfacePtr(surf_ptr)], stack.stack()].concat(),
-            jfn_platform_abi::Overlay::Shell => [stack.stack(), &[SurfacePtr(surf_ptr)]].concat(),
-        };
-        stack.replace_stack(&order);
     }
 
-    let apply = || unsafe {
-        let order: Vec<usize> = G_SURFACE_STACK
-            .lock()
-            .stack()
-            .iter()
-            .map(|p| p.0 as usize)
-            .collect();
-        let win = jfn_macos_get_window();
-        if win.is_null() {
-            return Err(WindowError::NoWindow);
-        }
-        let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-        if content_view.is_null() {
-            return Err(WindowError::NoContentView);
-        }
-        let mut prev: *mut AnyObject = ptr::null_mut();
-        for raw in &order {
-            let s_ptr = *raw as *mut Surface;
-            let view = (*s_ptr).view;
-            if view.is_null() {
-                continue;
+    /// Whether this pointer is still one of ours. Resolved before every
+    /// dereference: a `run_on_main_async` closure may not run until after a free.
+    fn is_live(&self, p: *mut Surface) -> bool {
+        self.surfaces.lock().live().contains(&SurfacePtr(p))
+    }
+
+    fn attach_content_layer(&self) -> Result<(*mut AnyObject, *mut AnyObject), AllocError> {
+        let window = self.window.ns_window().ok_or(AllocError::Uninitialized)?;
+        let scale = crate::backend::macos_scale(&self.window).map_err(AllocError::backend)?;
+        unsafe {
+            let content_view: *mut AnyObject = objc2::msg_send![&*window, contentView];
+            if content_view.is_null() {
+                return Err(AllocError::backend(WindowError::NoContentView));
             }
-            let _: () = objc2::msg_send![
+            let frame: NSRect = objc2::msg_send![content_view, bounds];
+            Ok(create_content_layer(
                 content_view,
-                addSubview: view,
-                positioned: 1u64,
-                relativeTo: prev,
-            ];
-            prev = view;
+                frame,
+                scale,
+                Visibility::Hidden,
+            ))
         }
-        let input_view = jfn_macos_get_input_view();
-        if !input_view.is_null() {
-            let _: () = objc2::msg_send![
-                content_view,
-                addSubview: input_view,
-                positioned: 1u64,
-                relativeTo: prev,
-            ];
-        }
-        Ok(())
-    };
-    let mut applied = Ok(());
-    run_on_main_sync(|| applied = apply());
-    applied.map_err(AllocError::backend)?;
-    Ok(surf_ptr as *mut c_void)
-}
-
-pub fn macos_free_surface(s: *mut c_void) {
-    if s.is_null() {
-        return;
-    }
-    let s_ptr = s as *mut Surface;
-
-    // Leave the registry first, on the calling thread: the pointer stops
-    // being resolvable before the bounce, so no entry point will reach it
-    // again and there is nothing left to race the `Box::from_raw`.
-    // `deregister`, not `remove`: `remove`'s live fallback would name a main
-    // surface that is not `stack.first()`.
-    G_SURFACE_STACK.lock().deregister(SurfacePtr(s_ptr));
-
-    let s_addr = s_ptr as usize;
-    run_on_main_sync(move || unsafe {
-        let surf = &mut *(s_addr as *mut Surface);
-        // First, so wgpu releases its CAMetalLayer retain on the main thread.
-        drop(surf.painter.lock().take());
-        if !surf.view.is_null() {
-            let _: () = objc2::msg_send![surf.view, removeFromSuperview];
-            let _: () = objc2::msg_send![surf.view, release];
-            surf.view = ptr::null_mut();
-        }
-        // layer is owned by the view; do not release.
-        surf.layer = ptr::null_mut();
-    });
-
-    // Reclaim the heap allocation.
-    unsafe { drop(Box::from_raw(s_ptr)) };
-}
-
-pub(crate) fn macos_surface_present(
-    s: *mut c_void,
-    tex: &SharedTexture,
-    failures: &CallbackFailures,
-) -> Option<Presented> {
-    present_frame(s, failures, tex.coded(), |painter| {
-        painter.present_shared(tex, || {})
-    })
-}
-
-pub(crate) fn macos_surface_present_software(
-    s: *mut c_void,
-    pixels: &[u8],
-    size: PhysicalSize,
-    dirty: &[JfnRect],
-    failures: &CallbackFailures,
-) -> Option<Presented> {
-    if pixels.is_empty() || size.w <= 0 || size.h <= 0 {
-        failures.fail(DetachError::new(
-            "overlay rendering",
-            "the frame carries no picture",
-        ));
-        return None;
-    }
-    present_frame(
-        s,
-        failures,
-        FrameSize {
-            w: size.w,
-            h: size.h,
-        },
-        |painter| {
-            // CEF's OnPaint buffer is tightly packed.
-            painter.present_pixels(
-                &Pixels {
-                    size: FrameSize {
-                        w: size.w,
-                        h: size.h,
-                    },
-                    stride: size.w as u32 * 4,
-                    bgra: pixels,
-                    dirty,
-                },
-                || {},
-            )
-        },
-    )
-}
-
-/// Presents inline on the calling thread, which is the main thread: CEF's UI
-/// thread runs there on this platform.
-///
-/// Configures nothing: the extent is whatever `macos_surface_resize` last set.
-/// The painter lock is released before the registry locks are taken again.
-fn present_frame(
-    s: *mut c_void,
-    failures: &CallbackFailures,
-    size: FrameSize,
-    present: impl FnOnce(&mut Painter) -> Result<Presented, PresentFailed>,
-) -> Option<Presented> {
-    if s.is_null() {
-        return None;
-    }
-    warn_once_if_off_main();
-    let s_ptr = s as *mut Surface;
-
-    // One lock acquisition resolves liveness and whether this is the bottom of
-    // the stack.
-    let is_main = {
-        let stack = G_SURFACE_STACK.lock();
-        if !stack.live().contains(&SurfacePtr(s_ptr)) {
-            return None;
-        }
-        stack.is_main(SurfacePtr(s_ptr))
-    };
-
-    if is_main && G_GATE.lock().in_transition() {
-        return None;
     }
 
-    {
-        // SAFETY: the live set says this pointer is still ours.
-        let surf = unsafe { &*s_ptr };
-        if surf.external.load(Ordering::Acquire) {
-            return None;
+    /// `gpu` is the process's GPU device; the surface's painter is built on it.
+    pub(crate) fn alloc_surface(
+        &self,
+        overlay: jfn_platform_abi::Overlay,
+        gpu: Arc<Surfaces>,
+    ) -> Result<*mut c_void, AllocError> {
+        let mut surface = Surface::new(gpu);
+        let mut attached = Err(AllocError::Uninitialized);
+        run_on_main_sync(|| {
+            attached = self.attach_content_layer().map(|(view, layer)| {
+                surface.view = view;
+                surface.layer = layer;
+            });
+        });
+        attached?;
+        let surf_ptr = Box::into_raw(Box::new(surface));
+        {
+            let mut stack = self.surfaces.lock();
+            stack.register(SurfacePtr(surf_ptr));
+            let order = match overlay {
+                jfn_platform_abi::Overlay::Web => [&[SurfacePtr(surf_ptr)], stack.stack()].concat(),
+                jfn_platform_abi::Overlay::Shell => {
+                    [stack.stack(), &[SurfacePtr(surf_ptr)]].concat()
+                }
+            };
+            stack.replace_stack(&order);
         }
-        let layer = NonNull::new(surf.layer.cast::<c_void>())?;
-        let mut painter = surf.painter.lock();
-        let built = if painter.is_none() {
-            surf.gpu
-                .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
-                .map(|built| *painter = Some(built))
-                .map_err(PresentFailed::from)
-        } else {
+
+        let apply = || unsafe {
+            let order: Vec<usize> = self
+                .surfaces
+                .lock()
+                .stack()
+                .iter()
+                .map(|p| p.0 as usize)
+                .collect();
+            let Some(window) = self.window.ns_window() else {
+                return Err(WindowError::NoWindow);
+            };
+            let content_view: *mut AnyObject = objc2::msg_send![&*window, contentView];
+            if content_view.is_null() {
+                return Err(WindowError::NoContentView);
+            }
+            let mut prev: *mut AnyObject = ptr::null_mut();
+            for raw in &order {
+                let s_ptr = *raw as *mut Surface;
+                let view = (*s_ptr).view;
+                if view.is_null() {
+                    continue;
+                }
+                let _: () = objc2::msg_send![
+                    content_view,
+                    addSubview: view,
+                    positioned: 1u64,
+                    relativeTo: prev,
+                ];
+                prev = view;
+            }
+            if let Some(input_view) = self.window.input_view() {
+                let _: () = objc2::msg_send![
+                    content_view,
+                    addSubview: &*input_view,
+                    positioned: 1u64,
+                    relativeTo: prev,
+                ];
+            }
             Ok(())
         };
-        let presented = built.and_then(|()| painter.as_mut().map(present).transpose());
-        drop(painter);
-        match presented {
-            Ok(Some(_presented)) => {}
-            // The frame never entered the commit stream; `None` asks CEF
-            // for its successor.
-            Ok(None) | Err(PresentFailed::Deferred(_)) => return None,
-            Err(e) => {
-                failures.fail(DetachError::new("overlay rendering", e));
-                return None;
-            }
+        let mut applied = Ok(());
+        run_on_main_sync(|| applied = apply());
+        if let Err(error) = applied {
+            // The handle reaches no caller, so nobody else would free it.
+            self.free_surface(surf_ptr.cast::<c_void>());
+            return Err(AllocError::backend(error));
         }
+        Ok(surf_ptr as *mut c_void)
     }
 
-    if is_main {
-        // Clear the gate when the frame matches the expected post-transition
-        // size. `coded` is the allocation size.
-        G_GATE.lock().note_present_size((size.w, size.h));
-    }
-    Some(Presented::issued())
-}
-
-fn warn_once_if_off_main() {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !is_main_thread() && !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[GPU] present arrived off the main thread");
-    }
-}
-
-/// The `CAMetalLayer` for `s`, or `None` before it exists.
-///
-/// The first call marks the surface external: [`present_frame`] builds no
-/// painter for it and drops every frame.
-pub fn macos_surface_window_target(s: *mut c_void) -> Option<WindowTarget> {
-    if s.is_null() {
-        return None;
-    }
-    let s_ptr = s as *mut Surface;
-    if !is_live(s_ptr) {
-        return None;
-    }
-    // SAFETY: the live set says this pointer is still ours.
-    let surf = unsafe { &*s_ptr };
-    surf.external.store(true, Ordering::Release);
-    drop(surf.painter.lock().take());
-    let layer = NonNull::new(surf.layer.cast::<c_void>())?;
-    Some(WindowTarget::CoreAnimationLayer { layer })
-}
-
-pub(crate) fn macos_surface_resize(
-    s: *mut c_void,
-    size: jfn_platform_abi::SurfaceSize,
-    failures: CallbackFailures,
-) {
-    if s.is_null() {
-        return;
-    }
-    let physical = size.extent.physical();
-    let (pw, ph) = (physical.w, physical.h);
-    let s_addr = s as usize;
-    run_on_main_async(move || unsafe {
-        let s_ptr = s_addr as *mut Surface;
-        if !is_live(s_ptr) {
+    pub(crate) fn free_surface(&self, s: *mut c_void) {
+        if s.is_null() {
             return;
         }
-        let surf = &*s_ptr;
-        if surf.view.is_null() || surf.layer.is_null() {
-            return;
-        }
-        let win = jfn_macos_get_window();
-        if !win.is_null() {
-            let content_view: *mut AnyObject = objc2::msg_send![win, contentView];
-            if content_view.is_null() {
-                failures.fail(DetachError::new(
-                    "overlay resize",
-                    WindowError::NoContentView,
-                ));
-                return;
-            }
-            let bounds: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
-            let _: () = objc2::msg_send![surf.view, setFrame: bounds];
-        }
-        let _: () = objc2::msg_send![surf.layer, setContentsScale: size.extent.scale().as_f64()];
-        if pw > 0 && ph > 0 {
-            // The drawable resize, on the thread that owns the layer.
-            if let Some(painter) = surf.painter.lock().as_mut() {
-                painter.resize(FrameSize { w: pw, h: ph });
-            }
-        }
-    });
-}
+        let s_ptr = s as *mut Surface;
 
-/// Hides or shows `s`'s view, and nothing else: the view keeps its frame and
-/// its place in the stack, so a surface that comes back is exactly where it
-/// was.
-///
-/// The change is wrapped in an explicit `CATransaction` and flushed before the
-/// main-thread closure returns, so the commit carrying it has been issued by
-/// the time the returned [`VisibilityCommit`] exists — hence
-/// [`Ack::immediate`].
-pub fn macos_set_surface_visibility(s: *mut c_void, visibility: Visibility) -> VisibilityCommit {
-    if !s.is_null() {
-        let s_addr = s as usize;
+        // Leave the registry first, on the calling thread: the pointer stops
+        // being resolvable before the bounce, so no entry point will reach it
+        // again and there is nothing left to race the `Box::from_raw`.
+        // `deregister`, not `remove`: `remove`'s live fallback would name a main
+        // surface that is not `stack.first()`.
+        self.surfaces.lock().deregister(SurfacePtr(s_ptr));
+
+        let s_addr = s_ptr as usize;
         run_on_main_sync(move || unsafe {
-            let s_ptr = s_addr as *mut Surface;
-            if !is_live(s_ptr) {
-                return;
-            }
-            let surf = &*s_ptr;
-            if surf.view.is_null() {
-                return;
-            }
-            let transaction = objc2::class!(CATransaction);
-            let _: () = objc2::msg_send![transaction, begin];
-            let _: () = objc2::msg_send![surf.view, setHidden: !visibility.is_shown()];
-            let _: () = objc2::msg_send![transaction, commit];
-            let _: () = objc2::msg_send![transaction, flush];
-        });
-    }
-    VisibilityCommit::issued(visibility, Ack::immediate())
-}
-
-// =====================================================================
-// Compositor teardown — called from C++ macos_cleanup via the narrow
-// jfn_macos_compositor_cleanup accessor. Drops any stragglers and clears
-// the stack.
-// =====================================================================
-
-pub fn jfn_macos_compositor_cleanup() {
-    // Detach lingering subviews + release retained AppKit objects.
-    let stragglers: Vec<usize> = G_SURFACE_STACK
-        .lock()
-        .take_stack()
-        .iter()
-        .map(|e| e.0 as usize)
-        .collect();
-    for raw in stragglers {
-        if raw == 0 {
-            continue;
-        }
-        unsafe {
-            let surf = &mut *(raw as *mut Surface);
-            // First, for the same retain-release reason as the free path.
+            let surf = &mut *(s_addr as *mut Surface);
+            // First, so wgpu releases its CAMetalLayer retain on the main thread.
             drop(surf.painter.lock().take());
             if !surf.view.is_null() {
                 let _: () = objc2::msg_send![surf.view, removeFromSuperview];
                 let _: () = objc2::msg_send![surf.view, release];
                 surf.view = ptr::null_mut();
             }
+            // layer is owned by the view; do not release.
             surf.layer = ptr::null_mut();
-            // We don't own the Box — Browsers will call free_surface on
-            // each surface during its own teardown, which will reclaim
-            // the heap allocation. We just zero our cached AppKit refs.
-        }
+        });
+
+        // Reclaim the heap allocation.
+        unsafe { drop(Box::from_raw(s_ptr)) };
     }
 
-    G_GATE.lock().end();
+    pub(crate) fn present(
+        &self,
+        s: *mut c_void,
+        tex: &SharedTexture,
+        failures: &CallbackFailures,
+    ) -> Option<Presented> {
+        self.present_frame(s, failures, tex.coded(), |painter| {
+            painter.present_shared(tex, || {})
+        })
+    }
+
+    pub(crate) fn present_software(
+        &self,
+        s: *mut c_void,
+        pixels: &[u8],
+        size: PhysicalSize,
+        dirty: &[JfnRect],
+        failures: &CallbackFailures,
+    ) -> Option<Presented> {
+        if pixels.is_empty() || size.w <= 0 || size.h <= 0 {
+            failures.fail(DetachError::new(
+                "overlay rendering",
+                "the frame carries no picture",
+            ));
+            return None;
+        }
+        self.present_frame(
+            s,
+            failures,
+            FrameSize {
+                w: size.w,
+                h: size.h,
+            },
+            |painter| {
+                // CEF's OnPaint buffer is tightly packed.
+                painter.present_pixels(
+                    &Pixels {
+                        size: FrameSize {
+                            w: size.w,
+                            h: size.h,
+                        },
+                        stride: size.w as u32 * 4,
+                        bgra: pixels,
+                        dirty,
+                    },
+                    || {},
+                )
+            },
+        )
+    }
+
+    /// Presents inline on the calling thread, which is the main thread: CEF's UI
+    /// thread runs there on this platform.
+    ///
+    /// Configures nothing: the extent is whatever [`Self::resize`] last set.
+    /// The painter lock is released before the registry locks are taken again.
+    fn present_frame(
+        &self,
+        s: *mut c_void,
+        failures: &CallbackFailures,
+        size: FrameSize,
+        present: impl FnOnce(&mut Painter) -> Result<Presented, PresentFailed>,
+    ) -> Option<Presented> {
+        if s.is_null() {
+            return None;
+        }
+        if !is_main_thread() && !self.off_main_present_logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!("[GPU] present arrived off the main thread");
+        }
+        let s_ptr = s as *mut Surface;
+
+        // One lock acquisition resolves liveness and whether this is the bottom of
+        // the stack.
+        let is_main = {
+            let stack = self.surfaces.lock();
+            if !stack.live().contains(&SurfacePtr(s_ptr)) {
+                return None;
+            }
+            stack.is_main(SurfacePtr(s_ptr))
+        };
+
+        if is_main && self.resize_gate.0.lock().in_transition() {
+            return None;
+        }
+
+        {
+            // SAFETY: the live set says this pointer is still ours.
+            let surf = unsafe { &*s_ptr };
+            if surf.external.load(Ordering::Acquire) {
+                return None;
+            }
+            let layer = NonNull::new(surf.layer.cast::<c_void>())?;
+            let mut painter = surf.painter.lock();
+            let built = if painter.is_none() {
+                surf.gpu
+                    .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
+                    .map(|built| *painter = Some(built))
+                    .map_err(PresentFailed::from)
+            } else {
+                Ok(())
+            };
+            let presented = built.and_then(|()| painter.as_mut().map(present).transpose());
+            drop(painter);
+            match presented {
+                Ok(Some(_presented)) => {}
+                // The frame never entered the commit stream; `None` asks CEF
+                // for its successor.
+                Ok(None) | Err(PresentFailed::Deferred(_)) => return None,
+                Err(e) => {
+                    failures.fail(DetachError::new("overlay rendering", e));
+                    return None;
+                }
+            }
+        }
+
+        if is_main {
+            // Clear the gate when the frame matches the expected post-transition
+            // size. `coded` is the allocation size.
+            self.resize_gate
+                .0
+                .lock()
+                .note_present_size((size.w, size.h));
+        }
+        Some(Presented::issued())
+    }
+
+    /// The `CAMetalLayer` for `s`, or `None` before it exists.
+    ///
+    /// The first call marks the surface external: [`Self::present_frame`] builds no
+    /// painter for it and drops every frame.
+    pub(crate) fn window_target(&self, s: *mut c_void) -> Option<WindowTarget> {
+        if s.is_null() {
+            return None;
+        }
+        let s_ptr = s as *mut Surface;
+        if !self.is_live(s_ptr) {
+            return None;
+        }
+        // SAFETY: the live set says this pointer is still ours.
+        let surf = unsafe { &*s_ptr };
+        surf.external.store(true, Ordering::Release);
+        drop(surf.painter.lock().take());
+        let layer = NonNull::new(surf.layer.cast::<c_void>())?;
+        Some(WindowTarget::CoreAnimationLayer { layer })
+    }
+
+    pub(crate) fn resize(
+        self: &Arc<Self>,
+        s: *mut c_void,
+        size: jfn_platform_abi::SurfaceSize,
+        failures: CallbackFailures,
+    ) {
+        if s.is_null() {
+            return;
+        }
+        let physical = size.extent.physical();
+        let (pw, ph) = (physical.w, physical.h);
+        let s_addr = s as usize;
+        let compositor = Arc::clone(self);
+        run_on_main_async(move || unsafe {
+            let s_ptr = s_addr as *mut Surface;
+            if !compositor.is_live(s_ptr) {
+                return;
+            }
+            let surf = &*s_ptr;
+            if surf.view.is_null() || surf.layer.is_null() {
+                return;
+            }
+            if let Some(window) = compositor.window.ns_window() {
+                let content_view: *mut AnyObject = objc2::msg_send![&*window, contentView];
+                if content_view.is_null() {
+                    failures.fail(DetachError::new(
+                        "overlay resize",
+                        WindowError::NoContentView,
+                    ));
+                    return;
+                }
+                let bounds: objc2_foundation::NSRect = objc2::msg_send![content_view, bounds];
+                let _: () = objc2::msg_send![surf.view, setFrame: bounds];
+            }
+            let _: () =
+                objc2::msg_send![surf.layer, setContentsScale: size.extent.scale().as_f64()];
+            if pw > 0 && ph > 0 {
+                // The drawable resize, on the thread that owns the layer.
+                if let Some(painter) = surf.painter.lock().as_mut() {
+                    painter.resize(FrameSize { w: pw, h: ph });
+                }
+            }
+        });
+    }
+
+    /// Hides or shows `s`'s view, and nothing else: the view keeps its frame and
+    /// its place in the stack, so a surface that comes back is exactly where it
+    /// was.
+    ///
+    /// The change is wrapped in an explicit `CATransaction` and flushed before the
+    /// main-thread closure returns, so the commit carrying it has been issued by
+    /// the time the returned [`VisibilityCommit`] exists — hence
+    /// [`Ack::immediate`].
+    pub(crate) fn set_visibility(
+        &self,
+        s: *mut c_void,
+        visibility: Visibility,
+    ) -> VisibilityCommit {
+        if !s.is_null() {
+            let s_addr = s as usize;
+            run_on_main_sync(move || unsafe {
+                let s_ptr = s_addr as *mut Surface;
+                if !self.is_live(s_ptr) {
+                    return;
+                }
+                let surf = &*s_ptr;
+                if surf.view.is_null() {
+                    return;
+                }
+                let transaction = objc2::class!(CATransaction);
+                let _: () = objc2::msg_send![transaction, begin];
+                let _: () = objc2::msg_send![surf.view, setHidden: !visibility.is_shown()];
+                let _: () = objc2::msg_send![transaction, commit];
+                let _: () = objc2::msg_send![transaction, flush];
+            });
+        }
+        VisibilityCommit::issued(visibility, Ack::immediate())
+    }
+
+    /// Detaches every surface still stacked and ends any resize transition. Runs
+    /// on the main thread.
+    pub(crate) fn cleanup(&self) {
+        // Detach lingering subviews + release retained AppKit objects.
+        let stragglers: Vec<usize> = self
+            .surfaces
+            .lock()
+            .take_stack()
+            .iter()
+            .map(|e| e.0 as usize)
+            .collect();
+        for raw in stragglers {
+            if raw == 0 {
+                continue;
+            }
+            unsafe {
+                let surf = &mut *(raw as *mut Surface);
+                // First, for the same retain-release reason as the free path.
+                drop(surf.painter.lock().take());
+                if !surf.view.is_null() {
+                    let _: () = objc2::msg_send![surf.view, removeFromSuperview];
+                    let _: () = objc2::msg_send![surf.view, release];
+                    surf.view = ptr::null_mut();
+                }
+                surf.layer = ptr::null_mut();
+                // We don't own the Box — Browsers will call free_surface on
+                // each surface during its own teardown, which will reclaim
+                // the heap allocation. We just zero our cached AppKit refs.
+            }
+        }
+
+        self.resize_gate.0.lock().end();
+    }
 }

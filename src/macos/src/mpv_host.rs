@@ -2,6 +2,8 @@
 //! heap workaround) and a VO wait loop that keeps the main CFRunLoop
 //! serviced while mpv brings its window up.
 
+use std::sync::Arc;
+
 use jfn_platform_abi::{LocalBoxFuture, MpvHost, VoPump, VoWait, WindowDecorations};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
@@ -21,6 +23,7 @@ fn metal_has_mac2_family() -> bool {
 
 pub struct MacosMpvHost {
     pub(crate) playback: jfn_playback::CoordinatorHandle,
+    pub(crate) window: Arc<crate::init::PlayerWindow>,
 }
 
 impl MpvHost for MacosMpvHost {
@@ -90,6 +93,6 @@ impl MpvHost for MacosMpvHost {
     }
 
     fn logical_content_size(&self) -> Option<jfn_platform_abi::LogicalSize> {
-        crate::init::logical_content_size()
+        self.window.logical_content_size()
     }
 }
