@@ -9,7 +9,7 @@ pub struct Version {
 
 /// Short HEAD hash and dirty flag. `(None, false)` when there is no repo.
 pub fn git_info() -> Result<(Option<String>, bool)> {
-    let root = paths::repo_root();
+    let root = paths::repo_root()?;
     if !root.join(".git").try_exists()? {
         return Ok((None, false));
     }
@@ -31,7 +31,7 @@ pub fn read() -> Result<Version> {
 }
 
 pub fn cef_package_version() -> Result<String> {
-    let lock = paths::repo_root().join("src").join("Cargo.lock");
+    let lock = paths::repo_root()?.join("src").join("Cargo.lock");
     let lockfile =
         cargo_lock::Lockfile::load(&lock).with_context(|| format!("parse {}", lock.display()))?;
     lockfile

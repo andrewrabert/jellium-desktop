@@ -16,7 +16,7 @@ use jfn_platform_abi::{
 
 use crate::overlay_actor::OverlayActor;
 use crate::registry::{Overlays, Presenter, SurfaceId, SurfaceRecord};
-use crate::x11_state::PaintServices;
+use crate::x11_state::{NoNativeHandle, PaintServices};
 
 pub use jfn_platform_abi::JfnRect;
 
@@ -162,11 +162,18 @@ pub fn surface_set_top_inset(overlays: &Overlays, id: SurfaceId, top_physical: c
 ///
 /// The first call makes the caller the surface's presenter, and frames handed
 /// to [`present`] are given back from then on.
-#[must_use]
-pub fn window_target(overlays: &Overlays, id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
+///
+/// # Errors
+/// Fails when no swapchain can be bound to the window that was created.
+pub fn window_target(
+    overlays: &Overlays,
+    id: SurfaceId,
+) -> Result<Option<jfn_gpu_paint::WindowTarget>, NoNativeHandle> {
     let (first, window, paint) = {
         let mut g = overlays.surfaces().lock();
-        let record = g.get_mut(id)?;
+        let Some(record) = g.get_mut(id) else {
+            return Ok(None);
+        };
         let first = record.presenter == Presenter::Actor;
         record.presenter = Presenter::TargetHolder;
         let (window, paint) = (record.window, Arc::clone(&record.paint));
@@ -176,7 +183,7 @@ pub fn window_target(overlays: &Overlays, id: SurfaceId) -> Option<jfn_gpu_paint
     if first {
         overlays.request_resync();
     }
-    paint.window_target(window?)
+    window.map(|window| paint.window_target(window)).transpose()
 }
 
 /// Registers under the same lock used to publish the native window.

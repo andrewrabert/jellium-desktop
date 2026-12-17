@@ -51,7 +51,7 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = paths::repo_root()
+    let src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
@@ -127,7 +127,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
     let mut vars = HashMap::new();
     vars.insert("APP_VERSION_FULL", ver.full.clone());
     template::configure_file(
-        &paths::repo_root()
+        &paths::repo_root()?
             .join("resources")
             .join("macos")
             .join("Info.plist.in"),
@@ -136,7 +136,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
     )?;
 
     // AppIcon
-    let icon_src = paths::repo_root()
+    let icon_src = paths::repo_root()?
         .join("resources")
         .join("macos")
         .join("AppIcon.icns");
@@ -147,7 +147,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
     std::fs::create_dir_all(&icd_dir)?;
     let icd_dst = icd_dir.join("MoltenVK_icd.json");
     xfs::copy_file(
-        &paths::repo_root()
+        &paths::repo_root()?
             .join("resources")
             .join("macos")
             .join("MoltenVK_icd.json"),
@@ -155,7 +155,7 @@ pub fn install(build_dir: &Path, prefix: &Path, _args: &crate::BuildArgs) -> Res
     )?;
 
     // Bundled mpv Lua scripts.
-    let scripts_src = paths::repo_root()
+    let scripts_src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");

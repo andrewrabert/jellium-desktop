@@ -6,7 +6,8 @@ use crate::cef_bool::{CefBool, Handling, Refused};
 use crate::cef_object::CefObject;
 use crate::cef_string::{UrlError, userfree_to_string};
 use cef::*;
-use jfn_platform_abi::{LivePlatform, PlatformError};
+use jfn_platform_abi::PlatformError;
+use jfn_playback::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
@@ -65,7 +66,7 @@ impl Embedded {
 
 #[derive(Clone)]
 pub struct JfnSchemeFactoryBuilder {
-    platform: LivePlatform,
+    shutdown: Shutdown,
     cef: CefObject<cef::sys::_cef_scheme_handler_factory_t, Self>,
 }
 
@@ -101,9 +102,8 @@ impl cef::ImplSchemeHandlerFactory for JfnSchemeFactoryBuilder {
         let resource = match resource {
             Ok(resource) => resource,
             Err(e) => {
-                if let Some(platform) = self.platform.lease() {
-                    platform.failed(PlatformError::new("embedded resource", e));
-                }
+                self.shutdown
+                    .fail(PlatformError::new("embedded resource", e));
                 return None;
             }
         };
@@ -220,7 +220,7 @@ impl cef::ImplResourceHandler for JfnResourceHandlerBuilder {
 #[error("CEF refused the app:// scheme handler")]
 pub struct SchemeRefused;
 
-pub fn register(platform: LivePlatform) -> Result<(), SchemeRefused> {
+pub fn register(shutdown: Shutdown) -> Result<(), SchemeRefused> {
     let scheme = CefString::from("app");
     let domain = CefString::from("");
     let registered = register_scheme_handler_factory(
@@ -228,7 +228,7 @@ pub fn register(platform: LivePlatform) -> Result<(), SchemeRefused> {
         Some(&domain),
         Some(&mut cef::SchemeHandlerFactory::new(
             JfnSchemeFactoryBuilder {
-                platform,
+                shutdown,
                 cef: CefObject::default(),
             },
         )),

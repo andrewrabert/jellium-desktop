@@ -17,9 +17,8 @@ use iced_runtime::user_interface::{self, UserInterface};
 use iced_widget::Widget as _;
 use jfn_gpu_paint::{Acquired, Presented};
 use jfn_platform_abi::{
-    ExtentError, FrameSource, LivePlatform, LogicalSize, PlatformError, PlatformLease,
-    SurfaceHandle, Visibility, WindowBasis, WindowExtent, WindowPoint, WindowState,
-    WindowStateError,
+    ExtentError, FrameSource, LogicalSize, PlatformError, PlatformLease, SurfaceHandle, Visibility,
+    WindowBasis, WindowExtent, WindowPoint, WindowState, WindowStateError,
 };
 use jfn_playback::Shutdown;
 
@@ -126,7 +125,6 @@ impl Deadline {
 
 #[derive(Clone)]
 pub struct ShellHandle {
-    platform: LivePlatform,
     shutdown: Shutdown,
     input_tx: UnboundedSender<Input>,
     transition_tx: UnboundedSender<Transition>,
@@ -170,11 +168,8 @@ impl ShellHandle {
     }
 
     fn deliver<T>(&self, requests: &UnboundedSender<T>, request: T) {
-        if requests.send(request).is_err()
-            && !self.shutdown.is_requested()
-            && let Some(platform) = self.platform.lease()
-        {
-            platform.failed(PlatformError::new(
+        if requests.send(request).is_err() && !self.shutdown.is_requested() {
+            self.shutdown.fail(PlatformError::new(
                 "shell overlay request",
                 RenderThreadEnded,
             ));
@@ -195,7 +190,7 @@ pub struct Channel {
 
 impl Channel {
     #[must_use]
-    pub fn new(platform: LivePlatform, shutdown: Shutdown) -> Self {
+    pub fn new(shutdown: Shutdown) -> Self {
         let (input_tx, input_rx) = unbounded_channel();
         let (transition_tx, transition_rx) = unbounded_channel();
         let (web_overlay_tx, web_overlay_rx) = unbounded_channel();
@@ -203,7 +198,6 @@ impl Channel {
         let (window_tx, window_rx) = watch::channel(None);
         Self {
             shell: ShellHandle {
-                platform,
                 shutdown,
                 input_tx,
                 transition_tx,
@@ -1549,11 +1543,11 @@ mod tests {
         let rt = private_runtime();
         let gpu = crate::fake_platform::gpu();
         let platform = crate::fake_platform::lease(Arc::clone(&gpu));
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let window_changes = jfn_platform_abi::WindowChanges::default();
         let (lifecycle, _events) = unbounded_channel();
         let playback = jfn_playback::PlaybackCoordinator::new(
-            LivePlatform::preparing(),
+            jfn_platform_abi::LivePlatform::preparing(),
             jfn_playback::lifecycle::Lifecycle::new(lifecycle, shutdown.clone()),
             shutdown.clone(),
             window_changes.clone(),
@@ -1570,7 +1564,7 @@ mod tests {
             connect_screen: watch::Sender::new(crate::theme_color::ConnectScreen::Showing),
             chrome,
             router: Arc::new(jfn_input::Router::new(
-                LivePlatform::preparing(),
+                jfn_platform_abi::LivePlatform::preparing(),
                 playback.handle(),
             )),
             window_changes,
@@ -1583,7 +1577,7 @@ mod tests {
         rt.block_on(super::run(
             super::SurfaceHandle::from_id(1),
             &gpu,
-            Channel::new(LivePlatform::preparing(), shutdown),
+            Channel::new(shutdown),
             stopped,
             application,
             &platform,
@@ -1680,7 +1674,7 @@ mod tests {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
             platform: platform.clone(),
-            shutdown: Shutdown::default(),
+            shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
@@ -1688,7 +1682,7 @@ mod tests {
                 String::new(),
                 jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             ),
-            titlebar: Titlebar::new(platform, Shutdown::default()),
+            titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1762,7 +1756,7 @@ mod tests {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
             platform: platform.clone(),
-            shutdown: Shutdown::default(),
+            shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
@@ -1770,7 +1764,7 @@ mod tests {
                 String::new(),
                 jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             ),
-            titlebar: Titlebar::new(platform, Shutdown::default()),
+            titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1797,7 +1791,7 @@ mod tests {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut model = Model {
             platform: platform.clone(),
-            shutdown: Shutdown::default(),
+            shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
@@ -1805,7 +1799,7 @@ mod tests {
                 String::new(),
                 jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             ),
-            titlebar: Titlebar::new(platform, Shutdown::default()),
+            titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1896,7 +1890,7 @@ mod tests {
         let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let model = Model {
             platform: platform.clone(),
-            shutdown: Shutdown::default(),
+            shutdown: Shutdown::new().0,
             strings: crate::shell::lang::strings_for("en"),
             stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
@@ -1904,7 +1898,7 @@ mod tests {
                 String::new(),
                 jfn_config::SettingsWriter::start(|| {}).unwrap().requests(),
             ),
-            titlebar: Titlebar::new(platform, Shutdown::default()),
+            titlebar: Titlebar::new(platform, Shutdown::new().0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,

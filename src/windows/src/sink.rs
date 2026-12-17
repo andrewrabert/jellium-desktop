@@ -16,7 +16,6 @@ use jfn_playback::sink_core::{
 use jfn_playback::{
     CoordinatorHandle, MediaMetadata, MediaType as PbMediaType, PlaybackEvent, PlaybackEventKind,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use windows::Foundation::TimeSpan;
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
@@ -68,9 +67,7 @@ impl QueuedSink for WindowsSink {
     }
 
     fn teardown(self) -> Result<(), PlatformError> {
-        let mut smtc = self.smtc;
-        let released = teardown_smtc(&smtc).map_err(|e| PlatformError::new("SMTC release", e));
-        smtc.refused.try_recv().map_or(released, Err)
+        teardown_smtc(&self.smtc).map_err(|e| PlatformError::new("SMTC release", e))
     }
 }
 
@@ -80,7 +77,6 @@ struct Smtc {
     button_token: i64,
     seek_token: i64,
     cached_thumbnail: Option<RandomAccessStreamReference>,
-    refused: UnboundedReceiver<PlatformError>,
 }
 
 fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Result<Smtc> {
@@ -105,11 +101,9 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
     smtc.SetIsPreviousEnabled(false)?;
 
     let updater = smtc.DisplayUpdater()?;
-    let (refuse, refused) = unbounded_channel();
 
     let button_token = {
         let playback = playback.clone();
-        let refuse = refuse.clone();
         let handler =
             windows::Foundation::TypedEventHandler::new(
                 move |_sender: windows_core::Ref<SystemMediaTransportControls>,
@@ -123,7 +117,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
                         .map_err(|e| PlatformError::new("SMTC button", e))
                         .and_then(|button| on_button_pressed(button, &playback));
                     if let Err(e) = served {
-                        report(&refuse, &playback, e);
+                        playback.shutdown().fail(e);
                     }
                     Ok(())
                 },
@@ -147,7 +141,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
                         let pos_us = span.Duration / 10;
                         sink_core::seek_to_ms(pos_us / 1000, &playback);
                     }
-                    Err(e) => report(&refuse, &playback, PlatformError::new("SMTC seek", e)),
+                    Err(e) => playback.shutdown().fail(PlatformError::new("SMTC seek", e)),
                 }
                 Ok(())
             },
@@ -162,20 +156,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
         button_token,
         seek_token,
         cached_thumbnail: None,
-        refused,
     })
-}
-
-fn report(
-    refuse: &UnboundedSender<PlatformError>,
-    playback: &CoordinatorHandle,
-    error: PlatformError,
-) {
-    if let Err(unreceived) = refuse.send(error) {
-        tracing::error!(target: "Media", "{}", unreceived.0);
-        std::process::exit(1);
-    }
-    playback.shutdown().request();
 }
 
 fn teardown_smtc(s: &Smtc) -> windows::core::Result<()> {

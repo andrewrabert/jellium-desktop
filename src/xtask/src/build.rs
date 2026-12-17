@@ -27,7 +27,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
 
     // Cargo invocation — mirror the env CMake passes today.
     let target_dir = out.join("cargo-target");
-    let manifest = paths::repo_root()
+    let manifest = paths::repo_root()?
         .join("src")
         .join("jfn_rust")
         .join("Cargo.toml");
@@ -69,7 +69,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
         cmd.env_remove("EXTERNAL_MPV_DIR");
         cmd.env(
             "JFN_MPV_INCLUDE_DIR",
-            paths::mpv_source_dir().join("include"),
+            paths::mpv_source_dir()?.join("include"),
         );
         cmd.env("JFN_MPV_LIB_DIR", &mpv_info.build_dir);
     }

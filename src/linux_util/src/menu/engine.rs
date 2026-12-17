@@ -831,7 +831,7 @@ mod tests {
     fn menu_on(surface: Arc<dyn PopupSurface>, alive: bool) -> SoftwareMenu {
         let thread = alive.then(|| std::thread::spawn(|| {}));
         SoftwareMenu {
-            emitter: Emitter::new(surface, Shutdown::default()),
+            emitter: Emitter::new(surface, Shutdown::new().0),
             thread: Mutex::new(thread),
         }
     }

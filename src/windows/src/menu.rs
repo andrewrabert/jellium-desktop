@@ -14,7 +14,9 @@ use jfn_platform_abi::{
     MenuRequest, MenuSelection, MenuShutdownError, Unrepresentable, WindowStateError,
     menu_has_selectable,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, SetLastError, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING,
@@ -25,7 +27,8 @@ use windows::core::PCWSTR;
 
 use crate::host_window::{Command, HostWindow, WindowThreadState};
 
-/// What `TrackPopupMenuEx` returns under `TPM_RETURNCMD` when no item was chosen.
+/// What `TrackPopupMenuEx` returns under `TPM_RETURNCMD` when no item was
+/// chosen, and when it failed; only the thread's last error tells them apart.
 const NO_COMMAND: c_int = 0;
 
 /// Which menu requests an end applies to.
@@ -251,8 +254,15 @@ fn track(
     window.menu.cancelled.set(false);
     window.menu.tracking.set(true);
     let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON;
-    let picked = unsafe { TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None) };
+    let (picked, refused) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let picked = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None);
+        (picked, GetLastError())
+    };
     window.menu.tracking.set(false);
+    if picked.0 == NO_COMMAND {
+        refused.ok()?;
+    }
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }?;
     Ok(match picked.0 {
         NO_COMMAND => MenuOutcome::Dismissed,

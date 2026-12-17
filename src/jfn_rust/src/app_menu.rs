@@ -58,14 +58,10 @@ impl AppMenu {
             }
             CLIENT_SETTINGS => self.shell.open_client_settings(),
             EXIT => self.shutdown.request(),
-            _ => {
-                if let Some(lease) = self.platform.lease() {
-                    lease.failed(PlatformError::new(
-                        "application menu",
-                        format!("no command {}", id.get()),
-                    ));
-                }
-            }
+            _ => self.shutdown.fail(PlatformError::new(
+                "application menu",
+                format!("no command {}", id.get()),
+            )),
         }
     }
 
@@ -120,6 +116,7 @@ impl AppMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jfn_playback::shutdown::Failure;
     #[test]
     fn restricted_menu_keeps_fullscreen_and_exit_but_omits_settings() {
         assert_eq!(
@@ -143,9 +140,13 @@ mod tests {
             [TOGGLE_FULLSCREEN, EXIT]
         );
         let platform = LivePlatform::preparing();
-        let shutdown = Shutdown::default();
-        let channel = crate::shell::actor::Channel::new(platform.clone(), shutdown.clone());
+        let (shutdown, mut failures) = Shutdown::new();
+        let channel = crate::shell::actor::Channel::new(shutdown.clone());
         AppMenu::new(platform, channel.handle(), shutdown.clone()).dispatch(MenuItemId::new(-1));
-        assert!(!shutdown.is_requested());
+        assert!(shutdown.is_requested());
+        assert!(matches!(
+            failures.try_recv(),
+            Ok(Failure::Platform(error)) if error.to_string() == "application menu: no command -1"
+        ));
     }
 }

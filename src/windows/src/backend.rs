@@ -25,9 +25,6 @@ use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecut
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-use parking_lot::Mutex;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-
 use jfn_platform_abi::{
     DetachError, DisplayBackend, LocalBoxFuture, PaintFrame, Platform, PlatformError,
     PlatformInitError, Presented, Visibility, VisibilityCommit, WindowDecorations,
@@ -48,7 +45,6 @@ fn win_pump() {}
 /// life of the thread.
 struct ExecutionStateTask {
     flags: EXECUTION_STATE,
-    refusals: UnboundedSender<DetachError>,
     shutdown: Shutdown,
     /// The CEF object this task lives inside; null until `wrap_rc`.
     cef: *mut RcImpl<_cef_task_t, Self>,
@@ -67,7 +63,6 @@ impl Clone for ExecutionStateTask {
         unsafe { self.as_base().add_ref() };
         Self {
             flags: self.flags,
-            refusals: self.refusals.clone(),
             shutdown: self.shutdown.clone(),
             cef: self.cef,
         }
@@ -88,12 +83,10 @@ impl ImplTask for ExecutionStateTask {
         if unsafe { SetThreadExecutionState(self.flags) } != EXECUTION_STATE_REFUSED {
             return;
         }
-        let refusal = DetachError::new("idle inhibit", "Windows refused the execution state");
-        if let Err(unreceived) = self.refusals.send(refusal) {
-            tracing::error!(target: "platform", "{}", unreceived.0);
-            std::process::exit(1);
-        }
-        self.shutdown.request();
+        self.shutdown.fail(PlatformError::new(
+            "idle inhibit",
+            "Windows refused the execution state",
+        ));
     }
 
     fn get_raw(&self) -> *mut _cef_task_t {
@@ -101,11 +94,7 @@ impl ImplTask for ExecutionStateTask {
     }
 }
 
-fn win_set_idle_inhibit(
-    level: IdleInhibitLevel,
-    refusals: UnboundedSender<DetachError>,
-    shutdown: Shutdown,
-) -> Result<(), PlatformError> {
+fn win_set_idle_inhibit(level: IdleInhibitLevel, shutdown: Shutdown) -> Result<(), PlatformError> {
     let flags = match level {
         IdleInhibitLevel::None => ES_CONTINUOUS,
         IdleInhibitLevel::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
@@ -113,7 +102,6 @@ fn win_set_idle_inhibit(
     };
     let mut task = Task::new(ExecutionStateTask {
         flags,
-        refusals,
         shutdown,
         cef: std::ptr::null_mut(),
     });
@@ -166,24 +154,24 @@ unsafe fn win_clipboard_offer(text: &str) -> windows::core::Result<()> {
     unsafe {
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
         let dst = GlobalLock(mem).cast::<u16>();
-        if dst.is_null() {
-            let locked = windows::core::Error::from_thread();
-            if GlobalFree(Some(mem)).is_ok() {
-                tracing::error!("GlobalFree: {}", windows::core::Error::from_thread());
-            }
-            return Err(locked);
-        }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        let unlocked = GlobalUnlock(mem).or_else(|e| e.code().ok());
+        let offered = if dst.is_null() {
+            Err(windows::core::Error::from_thread())
+        } else {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(mem).or_else(|e| e.code().ok()).and_then(|()| {
+                SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(mem.0))).map(|_| ())
+            })
+        };
         // Ownership of the block passes to the OS only once SetClipboardData
         // succeeds; a failure leaves it ours to free.
-        let offered = unlocked.and_then(|()| {
-            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(mem.0))).map(|_| ())
-        });
-        if offered.is_err() && GlobalFree(Some(mem)).is_ok() {
-            tracing::error!("GlobalFree: {}", windows::core::Error::from_thread());
-        }
-        offered
+        offered.map_err(|refused| {
+            // `GlobalFree` returns the block when it could not free it.
+            if GlobalFree(Some(mem)).is_err() {
+                return refused;
+            }
+            let kept = windows::core::Error::from_thread();
+            windows::core::Error::new(refused.code(), format!("{refused}; GlobalFree: {kept}"))
+        })
     }
 }
 
@@ -191,10 +179,16 @@ fn win_clipboard_read_text_async(on_done: OnText) -> windows::core::Result<()> {
     let text = unsafe {
         OpenClipboard(None)?;
         let text = win_clipboard_text();
-        let closed = CloseClipboard().inspect_err(|e| tracing::error!("CloseClipboard: {e}"));
-        let text = text?;
-        closed?;
-        text
+        match (text, CloseClipboard()) {
+            (Ok(text), Ok(())) => text,
+            (Err(e), Ok(())) | (Ok(_), Err(e)) => return Err(e),
+            (Err(read), Err(closed)) => {
+                return Err(windows::core::Error::new(
+                    read.code(),
+                    format!("{read}; CloseClipboard: {closed}"),
+                ));
+            }
+        }
     };
     on_done(text.as_deref());
     Ok(())
@@ -210,8 +204,13 @@ fn win_clipboard_write_text(owner: HWND, text: &str) -> windows::core::Result<()
     unsafe {
         OpenClipboard(Some(owner))?;
         let replaced = win_clipboard_replace(text);
-        let closed = CloseClipboard().inspect_err(|e| tracing::error!("CloseClipboard: {e}"));
-        replaced.and(closed)
+        match (replaced, CloseClipboard()) {
+            (Err(refused), Err(closed)) => Err(windows::core::Error::new(
+                refused.code(),
+                format!("{refused}; CloseClipboard: {closed}"),
+            )),
+            (replaced, closed) => replaced.and(closed),
+        }
     }
 }
 
@@ -274,10 +273,6 @@ pub struct WindowsPlatform {
     /// platform hands out borrows it.
     window: HostWindow,
     main_thread: jfn_platform_abi::MainThreadPark,
-    refusals: (
-        UnboundedSender<DetachError>,
-        Mutex<UnboundedReceiver<DetachError>>,
-    ),
 }
 
 impl Platform for WindowsPlatform {
@@ -327,9 +322,7 @@ impl Platform for WindowsPlatform {
             let caption = self.window.stop_caption().await;
             self.window.stop_notifier();
             let composition = self.window.renderer.cleanup();
-            let mut refusals = self.refusals.1.lock();
-            let refused = std::iter::from_fn(|| refusals.try_recv().ok().map(Err));
-            DetachError::first([caption, composition].into_iter().chain(refused))
+            DetachError::first([caption, composition])
         })
     }
 
@@ -511,11 +504,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError> {
-        win_set_idle_inhibit(
-            level,
-            self.refusals.0.clone(),
-            self.window.playback().shutdown().clone(),
-        )
+        win_set_idle_inhibit(level, self.window.playback().shutdown().clone())
     }
 
     fn follow_theme_color(
@@ -562,10 +551,8 @@ pub fn make_windows_platform(
     playback: jfn_playback::CoordinatorHandle,
     router: std::sync::Arc<jfn_input::Router>,
 ) -> Box<dyn Platform> {
-    let (refuse, refusals) = unbounded_channel();
     Box::new(WindowsPlatform {
         window: HostWindow::new(playback, router),
         main_thread: jfn_platform_abi::MainThreadPark::default(),
-        refusals: (refuse, Mutex::new(refusals)),
     })
 }

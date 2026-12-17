@@ -39,7 +39,6 @@ use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use x11rb::connection::Connection as _;
 use x11rb::errors::ConnectError;
 use x11rb::reexports::x11rb_protocol::errors::{DisplayParsingError, ParseError};
@@ -61,7 +60,7 @@ use x11rb::reexports::x11rb_protocol::x11_utils::{
 };
 use x11rb::reexports::x11rb_protocol::xauth::{Family, get_auth};
 
-use jfn_platform_abi::DetachError;
+use jfn_platform_abi::{DetachError, PlatformError};
 use jfn_playback::Shutdown;
 
 /// The kernel caps `SCM_RIGHTS` at this many fds per message; a cmsg buffer
@@ -198,6 +197,8 @@ struct Relay {
     /// Root windows of the real server, one per screen.
     roots: Arc<[Window]>,
     embed: Arc<SharedEmbed>,
+    /// Ended by a connection that fails, on that connection's own thread.
+    shutdown: Shutdown,
 }
 
 impl MpvProxy {
@@ -234,6 +235,7 @@ impl MpvProxy {
             upstream,
             roots,
             embed,
+            shutdown: shutdown.clone(),
         });
 
         let xauthority = std::env::var_os("XAUTHORITY");
@@ -356,12 +358,10 @@ async fn run_acceptor(
 ) -> Result<(), RelayError> {
     let abstract_l = register_listener(abstract_l).map_err(RelayError::Accept)?;
     let fs_l = register_listener(fs_l).map_err(RelayError::Accept)?;
-    let (failures, mut failed): (_, UnboundedReceiver<RelayError>) = unbounded_channel();
     tokio::select! {
-        () = stop.notified() => failed.try_recv().map_or(Ok(()), Err),
-        Some(e) = failed.recv() => Err(e),
-        e = accept_loop(&abstract_l, &relay, &failures) => Err(RelayError::Accept(e)),
-        e = accept_loop(&fs_l, &relay, &failures) => Err(RelayError::Accept(e)),
+        () = stop.notified() => Ok(()),
+        e = accept_loop(&abstract_l, &relay) => Err(RelayError::Accept(e)),
+        e = accept_loop(&fs_l, &relay) => Err(RelayError::Accept(e)),
     }
 }
 
@@ -378,11 +378,7 @@ fn register_listener(listener: UnixListener) -> io::Result<AsyncFd<UnixListener>
 
 /// Accepts on one listener for as long as its readiness can be awaited;
 /// returns the error that ended it.
-async fn accept_loop(
-    listener: &AsyncFd<UnixListener>,
-    relay: &Arc<Relay>,
-    failures: &UnboundedSender<RelayError>,
-) -> io::Error {
+async fn accept_loop(listener: &AsyncFd<UnixListener>, relay: &Arc<Relay>) -> io::Error {
     loop {
         let mut ready = match listener.readable().await {
             Ok(ready) => ready,
@@ -391,36 +387,31 @@ async fn accept_loop(
         // Readiness is cleared only when the accept queue is empty, so a
         // backlog keeps the listener ready until it has been drained.
         if let Ok(accepted) = ready.try_io(|l| l.get_ref().accept())
-            && let Err(e) =
-                accepted.and_then(|(stream, _)| relay_connection(stream, relay, failures))
+            && let Err(e) = accepted.and_then(|(stream, _)| relay_connection(stream, relay))
         {
             return e;
         }
     }
 }
 
-fn relay_connection(
-    stream: UnixStream,
-    relay: &Arc<Relay>,
-    failures: &UnboundedSender<RelayError>,
-) -> io::Result<()> {
+fn relay_connection(stream: UnixStream, relay: &Arc<Relay>) -> io::Result<()> {
     let relay = Arc::clone(relay);
-    let failures = failures.clone();
     thread::Builder::new()
         .name("x11-proxy-conn".into())
         .spawn(move || {
-            if let Err(error) = handle_conn(stream, &relay)
-                && let Err(unowned) = failures.send(error)
-            {
-                tracing::error!(target: "x11-proxy", "{}", unowned.0);
-                std::process::exit(1);
+            if let Err(error) = handle_conn(stream, &relay) {
+                relay.shutdown.fail(PlatformError::new("X11 proxy", error));
             }
         })?;
     Ok(())
 }
 
-fn handle_conn(client: UnixStream, relay: &Relay) -> Result<(), RelayError> {
-    let up = connect_upstream(&relay.upstream).map_err(RelayError::Upstream)?;
+/// Fails with every failure of the connection, what ended it first.
+fn handle_conn(client: UnixStream, relay: &Relay) -> Result<(), DetachError> {
+    let failed = |e| DetachError::new("mpv's X11 connection", e);
+    let up = connect_upstream(&relay.upstream)
+        .map_err(RelayError::Upstream)
+        .map_err(failed)?;
     let client: OwnedFd = client.into();
     let cf = client.as_raw_fd();
     let uf = up.as_raw_fd();
@@ -434,7 +425,7 @@ fn handle_conn(client: UnixStream, relay: &Relay) -> Result<(), RelayError> {
         }
         Ok(())
     };
-    let closed = thread::scope(|s| {
+    let (requests, replies) = thread::scope(|s| {
         let requests = s.spawn(|| {
             let outcome = pump_requests(cf, uf, relay);
             ended.get_or_init(|| outcome);
@@ -443,12 +434,11 @@ fn handle_conn(client: UnixStream, relay: &Relay) -> Result<(), RelayError> {
         let outcome = pump_replies(uf, cf, &relay.embed);
         ended.get_or_init(|| outcome);
         let replies = close();
-        requests
-            .join()
-            .map_err(|_panic| RelayError::Panicked)?
-            .and(replies)
+        let requests = requests.join().unwrap_or(Err(RelayError::Panicked));
+        (requests, replies)
     });
-    ended.into_inner().unwrap_or(Ok(())).and(closed)
+    let ended = ended.into_inner().unwrap_or(Ok(()));
+    DetachError::first([ended, requests, replies].map(|result| result.map_err(failed)))
 }
 
 /// Build the ordered upstream-address candidates from a parsed `DISPLAY`,

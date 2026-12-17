@@ -26,7 +26,7 @@ fn copy_writable(src: &Path, dst: &Path) -> Result<()> {
 pub fn complete(app: &Path) -> Result<()> {
     let macos_dir = app.join("Contents").join("MacOS");
     let fw_dir = app.join("Contents").join("Frameworks");
-    let entitlements = paths::repo_root()
+    let entitlements = paths::repo_root()?
         .join("resources")
         .join("macos")
         .join("entitlements.plist");

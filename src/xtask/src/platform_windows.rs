@@ -13,7 +13,7 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = crate::paths::repo_root()
+    let src = crate::paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
@@ -53,7 +53,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         xfs::copy_glob(&dir.join("lib"), prefix, &["*.dll"])?;
     }
 
-    let scripts_src = crate::paths::repo_root()
+    let scripts_src = crate::paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");

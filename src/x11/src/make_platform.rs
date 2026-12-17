@@ -224,10 +224,7 @@ impl Platform for X11Platform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
-        Box::pin(async move {
-            let released = self.stop_services().await;
-            jfn_platform_abi::DetachError::first([released, self.xdg_open.finish()])
-        })
+        Box::pin(async move { self.stop_services().await })
     }
 
     // Runs after mpv_terminate_destroy: mpv's embedded window is gone, so the
@@ -273,7 +270,12 @@ impl Platform for X11Platform {
     }
 
     fn surface_window_target(&self, s: SurfaceHandle) -> Option<jfn_platform_abi::WindowTarget> {
-        surface::window_target(&self.overlays, SurfaceId::from_handle(s))
+        surface::window_target(&self.overlays, SurfaceId::from_handle(s)).unwrap_or_else(|error| {
+            self.playback
+                .shutdown()
+                .fail(PlatformError::new("X11 overlay", error));
+            None
+        })
     }
 
     fn on_surface_target_ready(&self, s: SurfaceHandle, ready: Box<dyn FnOnce() + Send>) {

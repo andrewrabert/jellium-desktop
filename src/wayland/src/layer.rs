@@ -79,10 +79,13 @@ impl LayerSurface {
         }
     }
 
-    pub(crate) fn window_target(&self) -> Option<WindowTarget> {
-        let display = NonNull::new(self.conn.backend().display_ptr().cast::<c_void>())?;
-        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>())?;
-        Some(WindowTarget::Wayland { display, surface })
+    pub(crate) fn window_target(&self) -> Result<WindowTarget, PresentError> {
+        let display = NonNull::new(self.conn.backend().display_ptr().cast::<c_void>());
+        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>());
+        display
+            .zip(surface)
+            .map(|(display, surface)| WindowTarget::Wayland { display, surface })
+            .ok_or(PresentError::NoTarget)
     }
 
     pub(crate) fn attach_none(&self) {
@@ -182,11 +185,17 @@ impl SurfaceRef {
         &self.surface
     }
 
-    pub(crate) fn window_target(&self) -> Option<WindowTarget> {
-        let backend = self.surface.backend().upgrade()?;
-        let display = NonNull::new(backend.display_ptr().cast::<c_void>())?;
-        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>())?;
-        Some(WindowTarget::Wayland { display, surface })
+    pub(crate) fn window_target(&self) -> Result<WindowTarget, PresentError> {
+        let display = self
+            .surface
+            .backend()
+            .upgrade()
+            .and_then(|backend| NonNull::new(backend.display_ptr().cast::<c_void>()));
+        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>());
+        display
+            .zip(surface)
+            .map(|(display, surface)| WindowTarget::Wayland { display, surface })
+            .ok_or(PresentError::NoTarget)
     }
 
     pub(crate) fn set_destination(&self, w: i32, h: i32) {

@@ -29,7 +29,7 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSString};
 // +1-retained NSView returned here; ownership moves into INPUT_VIEW.
 use crate::input::{Cursor, jfn_input_macos_create_view};
 
-use jfn_platform_abi::{DetachError, LogicalSize, PlatformInitError};
+use jfn_platform_abi::{DetachError, LogicalSize, PlatformError, PlatformInitError};
 use jfn_playback::lifecycle::LifecycleEvent;
 use jfn_playback::{CoordinatorHandle, Shutdown};
 
@@ -80,34 +80,21 @@ static INIT_STATE: Mutex<InitState> = Mutex::new(InitState {
     frame_driver: None,
 });
 
-/// Where AppKit and CEF callbacks, which can return no error, report one. The
-/// first requests the shutdown and is what the cleanup returns.
+/// Where AppKit and CEF callbacks, which can return no error, report one. Each
+/// requests the shutdown and is recorded with it.
 #[derive(Clone)]
 pub(crate) struct CallbackFailures {
-    first: Arc<Mutex<Result<(), DetachError>>>,
     shutdown: Shutdown,
 }
 
 impl CallbackFailures {
-    pub(crate) fn new(shutdown: Shutdown) -> Self {
-        Self {
-            first: Arc::new(Mutex::new(Ok(()))),
-            shutdown,
-        }
+    pub(crate) const fn new(shutdown: Shutdown) -> Self {
+        Self { shutdown }
     }
 
     pub(crate) fn fail(&self, error: DetachError) {
-        {
-            let mut first = self.first.lock();
-            if first.is_ok() {
-                *first = Err(error);
-            }
-        }
-        self.shutdown.request();
-    }
-
-    fn take(&self) -> Result<(), DetachError> {
-        std::mem::replace(&mut *self.first.lock(), Ok(()))
+        self.shutdown
+            .fail(PlatformError::new("macOS callback", error));
     }
 }
 
@@ -934,7 +921,7 @@ pub fn macos_init(
 
 use crate::compositor::jfn_macos_compositor_cleanup;
 
-pub fn macos_cleanup(failures: &CallbackFailures) -> Result<(), DetachError> {
+pub fn macos_cleanup() {
     let mut state = INIT_STATE.lock();
     unsafe {
         stop_display_link(&mut state);
@@ -952,8 +939,6 @@ pub fn macos_cleanup(failures: &CallbackFailures) -> Result<(), DetachError> {
             state.window = ptr::null_mut();
         }
     }
-    drop(state);
-    failures.take()
 }
 
 // =====================================================================

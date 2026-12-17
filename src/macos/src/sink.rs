@@ -34,7 +34,6 @@ use objc2_media_player::{
     MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
 };
 use std::ptr::NonNull;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 fn ns_key(s: &NSString) -> &ProtocolObject<dyn NSCopying> {
     ProtocolObject::from_ref(s)
@@ -68,14 +67,12 @@ impl MacosSink {
     fn open(playback: CoordinatorHandle) -> Result<Self, PlatformError> {
         let media_remote =
             MediaRemote::load().map_err(|e| PlatformError::new("MediaRemote.framework", e))?;
-        let (refuse, refused) = unbounded_channel();
-        let delegate = init_remote_command_center(MediaKeysIvars { playback, refuse });
+        let delegate = init_remote_command_center(MediaKeysIvars { playback });
         media_remote.set_can_be_now_playing(true);
         Ok(Self {
             remote: Remote {
                 media_remote,
                 delegate,
-                refused,
             },
             metadata: MediaMetadata::default(),
             position_us: 0,
@@ -88,7 +85,6 @@ impl MacosSink {
 struct Remote {
     media_remote: MediaRemote,
     delegate: Retained<MediaKeysDelegate>,
-    refused: UnboundedReceiver<PlatformError>,
 }
 
 impl QueuedSink for MacosSink {
@@ -97,9 +93,8 @@ impl QueuedSink for MacosSink {
     }
 
     fn teardown(self) -> Result<(), PlatformError> {
-        let mut remote = self.remote;
-        teardown_remote_command_center(&remote.delegate);
-        remote.refused.try_recv().map_or(Ok(()), Err)
+        teardown_remote_command_center(&self.remote.delegate);
+        Ok(())
     }
 }
 
@@ -109,16 +104,11 @@ impl QueuedSink for MacosSink {
 
 struct MediaKeysIvars {
     playback: CoordinatorHandle,
-    refuse: UnboundedSender<PlatformError>,
 }
 
 impl MediaKeysIvars {
     fn fail(&self, error: PlatformError) -> MPRemoteCommandHandlerStatus {
-        if let Err(unreceived) = self.refuse.send(error) {
-            tracing::error!(target: "Media", "{}", unreceived.0);
-            std::process::exit(1);
-        }
-        self.playback.shutdown().request();
+        self.playback.shutdown().fail(error);
         MPRemoteCommandHandlerStatus::CommandFailed
     }
 }

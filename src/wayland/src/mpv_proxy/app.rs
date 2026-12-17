@@ -215,12 +215,14 @@ async fn serve_app_state(
         Ok(()) => relay_app(&state, &poll, &ctx, &mut mpv.worker).await,
         Err(_) => Err(ProxyError::StartupUnreceived),
     };
-    let finished = mpv.finish();
-    if let (Err(_), Err(e)) = (&relayed, &finished) {
-        tracing::error!(target: "MpvProxy", "{e}");
+    match (relayed, mpv.finish()) {
+        (relayed, Ok(())) => relayed,
+        (Ok(()), Err(mpv)) => Err(mpv.into()),
+        (Err(relay), Err(mpv)) => Err(ProxyError::RelayAndMpv {
+            relay: Box::new(relay),
+            mpv,
+        }),
     }
-    relayed?;
-    Ok(finished?)
 }
 
 async fn relay_app(

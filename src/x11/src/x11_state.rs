@@ -183,12 +183,16 @@ pub struct PaintServices {
     pub colormap: Colormap,
 }
 
+#[derive(Copy, Clone, Debug, thiserror::Error)]
+#[error("the input connection has no native handle")]
+pub struct NoNativeHandle;
+
 impl PaintServices {
-    /// The swapchain target `window` is, or `None` when the input connection
-    /// has no native handle.
-    pub fn window_target(&self, window: Window) -> Option<WindowTarget> {
-        Some(WindowTarget::Xcb {
-            connection: NonNull::new(self.input.get_raw_conn().cast::<c_void>())?,
+    /// The swapchain target `window` is.
+    pub fn window_target(&self, window: Window) -> Result<WindowTarget, NoNativeHandle> {
+        Ok(WindowTarget::Xcb {
+            connection: NonNull::new(self.input.get_raw_conn().cast::<c_void>())
+                .ok_or(NoNativeHandle)?,
             window,
             screen: self.screen.into(),
             visual: self.argb_visual,
