@@ -318,6 +318,12 @@ impl CurrentSettings {
         read(&self.values.borrow())
     }
 
+    /// Follows every change made to the settings from now on.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Settings> {
+        self.values.subscribe()
+    }
+
     /// Changes the settings and saves them.
     ///
     /// # Errors

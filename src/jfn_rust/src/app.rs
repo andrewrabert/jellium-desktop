@@ -403,7 +403,6 @@ fn initialize_cef(
     runtime: BrowserCef,
     native: &InitializedNative,
     shutdown: Shutdown,
-    settings: CurrentSettings,
     directories: &Directories,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
@@ -417,7 +416,6 @@ fn initialize_cef(
         gpu,
         rt,
         shutdown,
-        settings,
         &jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
             remote_debugging_port: opts.remote_debugging_port,
@@ -1971,7 +1969,6 @@ async fn start_initialized(
             cef,
             resources.native.get(),
             shutdown.clone(),
-            settings.clone(),
             &directories,
             &opts,
         )?);
@@ -2117,7 +2114,6 @@ async fn run_with_cef(
             runtime,
             native,
             services.shutdown.clone(),
-            start.settings.clone(),
             &start.directories,
             opts,
         )?);

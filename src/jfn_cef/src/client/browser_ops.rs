@@ -18,6 +18,8 @@ pub enum BrowserRefused {
     Native,
     #[error(transparent)]
     ExtraInfo(#[from] crate::injection::ExtraInfoError),
+    #[error(transparent)]
+    Settings(#[from] jfn_config::SettingsError),
 }
 
 impl Inner {
@@ -87,6 +89,20 @@ impl Inner {
         f.execute_java_script(Some(&code), Some(&CefString::from("")), 0);
     }
 
+    /// Tells the page the server address as it is now.
+    pub(crate) fn tell_server_address(&self) {
+        let address = self
+            .settings
+            .read(|settings| jfn_js_json::to_js_json(settings.server_url()));
+        match address {
+            Ok(address) => self.exec_js(&format!("window._nativeServerAddressChanged({address})")),
+            Err(e) => self
+                .surface()
+                .platform()
+                .failed(PlatformError::new("server address for the page", e)),
+        }
+    }
+
     pub(super) fn send_process_message_named(&self, name: &str) {
         let Some(f) = self.focused_or_main() else {
             return;
@@ -133,16 +149,15 @@ impl Inner {
             ),
         );
 
-        let window_decorations = self
-            .settings
-            .read(jfn_config::Settings::configured_window_decorations);
-        let mut extra = crate::injection::build_web(
-            self.surface().platform().platform(),
-            &self.device_profile_json,
-            shared,
-            window_decorations,
-        )
-        .into_dictionary()?;
+        let extra = self.settings.read(|settings| {
+            crate::injection::build_web(
+                self.surface().platform().platform(),
+                &self.device_profile_json,
+                shared,
+                settings,
+            )
+        })?;
+        let mut extra = extra.into_dictionary()?;
 
         let mut client = crate::client_impl::make_client(Arc::clone(self));
         let url_cef = CefString::from(url);

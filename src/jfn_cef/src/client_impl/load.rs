@@ -27,6 +27,18 @@ impl cef::rc::Rc for JfnLoadHandlerBuilder {
 }
 
 impl cef::ImplLoadHandler for JfnLoadHandlerBuilder {
+    /// A new page may run in a new renderer, which knows only the server address
+    /// the browser was created with.
+    fn on_load_start(
+        &self,
+        _browser: Option<&mut Browser>,
+        frame: Option<&mut Frame>,
+        _transition_type: TransitionType,
+    ) {
+        if frame.is_some_and(|f| CefBool::from(f.is_main()) == CefBool::True) {
+            self.inner.tell_server_address();
+        }
+    }
     fn on_load_end(
         &self,
         _browser: Option<&mut Browser>,

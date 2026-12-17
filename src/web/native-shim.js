@@ -342,6 +342,9 @@
             console.error('[Media] Signal not found:', signal, 'api exists:', !!window.api);
         }
     };
+    window._nativeServerAddressChanged = function(address) {
+        window.jmpInfo.settings.main.userWebClient = address;
+    };
     window._nativeFullscreenChanged = function(fullscreen) {
         window._isFullscreen = fullscreen;
         const player = window._mpvVideoPlayerInstance;
