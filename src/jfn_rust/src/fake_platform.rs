@@ -30,9 +30,9 @@ pub fn gpu() -> Arc<Surfaces> {
             #[cfg(target_os = "linux")]
             jfn_gpu_paint::DisplayServer::Wayland,
             DisplayRefresh::default(),
+            |_| {},
         ));
-    let (surfaces, _failures) = opened.unwrap();
-    Arc::new(surfaces)
+    Arc::new(opened.unwrap())
 }
 
 pub fn lease(gpu: Arc<Surfaces>) -> PlatformLease {
@@ -45,9 +45,12 @@ pub fn lease(gpu: Arc<Surfaces>) -> PlatformLease {
         rt.handle(),
         gpu,
         std::ptr::null_mut(),
+        Box::new(|_| {}),
     ));
-    let (runtime, _failures) = initialized.map_err(|(error, _prepared)| error).unwrap();
-    runtime.lease()
+    initialized
+        .map_err(|(error, _prepared)| error)
+        .unwrap()
+        .lease()
 }
 
 impl WindowSource for FakePlatform {

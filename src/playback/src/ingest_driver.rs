@@ -253,6 +253,11 @@ pub enum IngestionStartError {
     EventThread(#[source] std::io::Error),
     #[error("mpv ingest thread: {0}")]
     IngestThread(#[source] std::io::Error),
+    #[error("mpv ingest thread: {ingest}; {events}")]
+    IngestThreadAndEvents {
+        ingest: std::io::Error,
+        events: jfn_mpv::EventLoopError,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -267,6 +272,11 @@ pub enum IngestionError {
     EventLoop(#[from] jfn_mpv::EventLoopError),
     #[error("the mpv ingest thread panicked")]
     IngestThreadPanicked,
+    #[error("{events}; {ingest}")]
+    EventLoopAndIngest {
+        events: jfn_mpv::EventLoopError,
+        ingest: Box<Self>,
+    },
 }
 
 pub struct MpvIngestion {
@@ -302,18 +312,32 @@ impl MpvIngestion {
                     playback.shutdown().request();
                 }
                 ended
-            })
-            .map_err(IngestionStartError::IngestThread)?;
-        Ok(Self { events, ingest })
+            });
+        match ingest {
+            Ok(ingest) => Ok(Self { events, ingest }),
+            Err(ingest) => Err(match events.stop() {
+                Ok(()) => IngestionStartError::IngestThread(ingest),
+                Err(events) => IngestionStartError::IngestThreadAndEvents { ingest, events },
+            }),
+        }
     }
 
     /// # Errors
     /// Why ingestion ended early, or which of its threads panicked.
-    pub fn stop(mut self) -> Result<(), IngestionError> {
+    pub fn stop(self) -> Result<(), IngestionError> {
         let events = self.events.stop();
-        let ingest = self.ingest.join();
-        events?;
-        ingest.map_err(|_panic| IngestionError::IngestThreadPanicked)?
+        let ingest = self
+            .ingest
+            .join()
+            .unwrap_or(Err(IngestionError::IngestThreadPanicked));
+        match (events, ingest) {
+            (Ok(()), ingest) => ingest,
+            (Err(events), Ok(())) => Err(events.into()),
+            (Err(events), Err(ingest)) => Err(IngestionError::EventLoopAndIngest {
+                events,
+                ingest: Box::new(ingest),
+            }),
+        }
     }
 }
 

@@ -272,7 +272,7 @@ pub(crate) fn macos_wait_for_source() {
 ///
 /// # Safety
 /// Must run on the AppKit main thread.
-unsafe fn stop_app_with_sentinel() {
+unsafe fn stop_app_with_sentinel(failures: &CallbackFailures) {
     unsafe {
         let pool: *mut objc2::runtime::AnyObject =
             objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
@@ -296,10 +296,13 @@ unsafe fn stop_app_with_sentinel() {
             data2: 0isize,
         ];
         if sentinel.is_null() {
-            tracing::error!("main loop stop: AppKit created no event");
-            std::process::exit(1);
+            failures.fail(DetachError::new(
+                "main loop stop",
+                "AppKit created no event",
+            ));
+        } else {
+            let _: () = objc2::msg_send![app, postEvent: sentinel, atStart: true];
         }
-        let _: () = objc2::msg_send![app, postEvent: sentinel, atStart: true];
         let _: () = objc2::msg_send![pool, drain];
     }
 }
@@ -307,14 +310,15 @@ unsafe fn stop_app_with_sentinel() {
 /// Stop the NSApplication run loop from any thread. Posts the stop to the
 /// main queue — never inline, so the calling frame unwinds first — and wakes
 /// the run loop. Fire-and-forget.
-pub fn macos_wake_main_loop() {
-    post_to_main(|| unsafe { stop_app_with_sentinel() });
+fn macos_wake_main_loop(failures: &CallbackFailures) {
+    let stopping = failures.clone();
+    post_to_main(move || unsafe { stop_app_with_sentinel(&stopping) });
     // Belt-and-suspenders: also wake the main CFRunLoop directly in case the
     // main thread is currently in CFRunLoopRunInMode rather than [NSApp run].
     // Harmless when [NSApp run] is active.
     let Some(main) = CFRunLoop::main() else {
-        tracing::error!("main loop stop: no main run loop");
-        std::process::exit(1);
+        failures.fail(DetachError::new("main loop stop", "no main run loop"));
+        return;
     };
     main.wake_up();
 }
@@ -513,7 +517,10 @@ impl Platform for MacosPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
-        Box::pin(async { macos_cleanup(&self.failures) })
+        Box::pin(async {
+            macos_cleanup();
+            Ok(())
+        })
     }
 
     // mpv's window is gone by the time this runs and AppKit owns nothing past
@@ -705,7 +712,7 @@ impl Platform for MacosPlatform {
     }
 
     fn wake_main_loop(&self) {
-        macos_wake_main_loop();
+        macos_wake_main_loop(&self.failures);
     }
 
     fn set_cursor(

@@ -363,8 +363,11 @@ impl Drop for Shell {
             drop(subscriptions);
             drop(actor);
             // Nothing here confirms the render thread ended.
+            platform.failed(PlatformError::new(
+                "shell overlay",
+                "it was dropped without confirming that its render thread ended",
+            ));
             platform.abandon();
-            tracing::error!("shell drop: termination unconfirmed");
         }
     }
 }

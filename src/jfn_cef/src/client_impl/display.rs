@@ -46,8 +46,22 @@ impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
         _custom_cursor_info: Option<&CursorInfo>,
     ) -> c_int {
         let t: sys::cef_cursor_type_t = type_.into();
-        if let Some(shape) = CursorShape::from_cef(t as i32) {
-            self.inner.input().cursor_from_web(shape);
+        match (CursorShape::from_cef(t as i32), t) {
+            (Some(shape), _) => self.inner.input().cursor_from_web(shape),
+            // These are no fixed shape: the page's own bitmap, and the cursors of
+            // a drag. The cursor stays as it is.
+            (
+                None,
+                sys::cef_cursor_type_t::CT_CUSTOM
+                | sys::cef_cursor_type_t::CT_DND_NONE
+                | sys::cef_cursor_type_t::CT_DND_MOVE
+                | sys::cef_cursor_type_t::CT_DND_COPY
+                | sys::cef_cursor_type_t::CT_DND_LINK,
+            ) => {}
+            (None, unknown) => self.inner.surface().platform().failed(PlatformError::new(
+                "page cursor",
+                format!("CEF named an unknown cursor type {}", unknown as i32),
+            )),
         }
         Handling::Handled.into()
     }

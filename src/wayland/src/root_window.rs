@@ -49,7 +49,8 @@ use wayland_protocols_plasma::server_decoration_palette::client::{
     org_kde_kwin_server_decoration_palette_manager::OrgKdeKwinServerDecorationPaletteManager,
 };
 
-use jfn_platform_abi::{DetachError, EffectiveDecorations, WindowDecorations};
+use jfn_platform_abi::{DetachError, EffectiveDecorations, PlatformError, WindowDecorations};
+use jfn_playback::Shutdown;
 use jfn_playback::lifecycle::LifecycleEvent;
 
 use crate::app_conn::AppDisplayError;
@@ -138,6 +139,8 @@ pub struct RootShared {
     decoration_request: Mutex<DecorationRequest>,
     effective: EffectiveState,
     boot: Mutex<BootGeometry>,
+    /// Ended by a request that cannot be queued.
+    shutdown: Shutdown,
     commands_tx: UnboundedSender<WindowCommand>,
     /// Drained only by the root thread; the lock is what lets the receiver
     /// live beside its sender in this shared struct.
@@ -165,9 +168,10 @@ struct BootGeometry {
 }
 
 impl RootShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(shutdown: Shutdown) -> Self {
         let (commands_tx, commands_rx) = unbounded_channel();
         Self {
+            shutdown,
             decoration_request: Mutex::new(DecorationRequest::Auto),
             effective: EffectiveState(Mutex::new(EffectiveDecorations::ClientSide)),
             boot: Mutex::new(BootGeometry {
@@ -228,10 +232,12 @@ impl RootShared {
     }
 
     /// Queue a request for the root thread and wake it. Sending and waking are
-    /// one operation so a queued request can't sit unnoticed. The receiver is a
-    /// sibling field of the leaked runtime, so the send never fails.
+    /// one operation so a queued request can't sit unnoticed.
     fn send(&self, cmd: WindowCommand) {
-        let _ = self.commands_tx.send(cmd);
+        if let Err(error) = self.commands_tx.send(cmd) {
+            self.shutdown
+                .fail(PlatformError::new("Wayland root window request", error));
+        }
         self.wake();
     }
 

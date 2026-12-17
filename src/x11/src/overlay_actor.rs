@@ -28,14 +28,14 @@ use x11rb::rust_connection::RustConnection;
 use crate::paint::PaintTier;
 use crate::registry::ContentSurface;
 use crate::shm::{ShmError, shm_alloc, shm_free};
-use crate::x11_state::{PaintServices, ShmBuffer};
+use crate::x11_state::{NoNativeHandle, PaintServices, ShmBuffer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayError {
     #[error("overlay runtime: {0}")]
     Runtime(#[from] std::io::Error),
-    #[error("the input connection has no native handle")]
-    ConnectionMissing,
+    #[error(transparent)]
+    Target(#[from] NoNativeHandle),
     #[error("overlay surface: {0}")]
     Surface(#[from] SurfaceLost),
     #[error("overlay frame: {0}")]
@@ -372,9 +372,7 @@ fn present_gpu(
     let painter = if let Some(painter) = painter {
         painter
     } else {
-        let target = paint
-            .window_target(window)
-            .ok_or(OverlayError::ConnectionMissing)?;
+        let target = paint.window_target(window)?;
         // Seed with the parent-derived target extent so the first configure
         // already matches the window the geometry thread sized.
         let init = PhysicalSize {

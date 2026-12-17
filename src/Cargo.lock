@@ -2386,7 +2386,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "raw-window-handle",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "trybuild",
  "wgpu",

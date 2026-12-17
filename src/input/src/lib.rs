@@ -104,9 +104,9 @@ impl Router {
                 tracing::trace!(target: "Main", "input: window state: {error}");
             }
             error => {
-                if let Some(lease) = self.platform.lease() {
-                    lease.failed(PlatformError::new("input: window state", error));
-                }
+                self.playback
+                    .shutdown()
+                    .fail(PlatformError::new("input: window state", error));
             }
         }
     }

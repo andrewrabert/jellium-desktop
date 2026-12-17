@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 use error_reporter::Report;
+use jfn_platform_abi::PlatformError;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
@@ -50,7 +51,6 @@ pub struct Proxy {
     upstream_display_name: Option<String>,
     /// Holds the socket's name on the filesystem until `stop`.
     socket_dir: Mutex<Option<TempDir>>,
-    ended: Mutex<oneshot::Receiver<Result<(), ProxyError>>>,
 }
 
 impl Proxy {
@@ -62,16 +62,8 @@ impl Proxy {
 
     /// Removes the socket from the filesystem so nothing outlives the process.
     /// The listener threads are detached; the OS cleans up on process exit.
-    fn stop(&self) -> Result<(), ProxyStopError> {
-        self.socket_dir
-            .lock()
-            .take()
-            .map_or(Ok(()), TempDir::close)
-            .map_err(ProxyStopError::Socket)?;
-        self.ended
-            .lock()
-            .try_recv()
-            .map_or(Ok(()), |ended| ended.map_err(ProxyStopError::Ended))
+    fn stop(&self) -> io::Result<()> {
+        self.socket_dir.lock().take().map_or(Ok(()), TempDir::close)
     }
 }
 
@@ -169,7 +161,7 @@ impl ProxyShared {
         self.proxy.get()?.upstream_display_name.as_deref()
     }
 
-    pub(crate) fn stop(&self) -> Result<(), ProxyStopError> {
+    pub(crate) fn stop(&self) -> io::Result<()> {
         self.proxy.get().map_or(Ok(()), Proxy::stop)
     }
 }
@@ -223,14 +215,11 @@ pub enum ProxyError {
     Relay(#[from] RelayError),
     #[error(transparent)]
     Mpv(#[from] MpvWorkerError),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ProxyStopError {
-    #[error("socket removal: {0}")]
-    Socket(#[source] io::Error),
-    #[error(transparent)]
-    Ended(ProxyError),
+    #[error("{relay}; {mpv}")]
+    RelayAndMpv {
+        relay: Box<Self>,
+        mpv: MpvWorkerError,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -247,6 +236,7 @@ pub enum ProxyStartError {
     AlreadyStarted,
 }
 
+/// A proxy that fails once it has started ends the app through its shutdown.
 pub async fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
     // Capture upstream BEFORE the caller overrides WAYLAND_DISPLAY, so S_app
     // connects to the real compositor rather than our own socket.
@@ -260,15 +250,16 @@ pub async fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
     let upstream_for_thread = upstream.clone();
 
     let (tx_app, rx_app) = oneshot::channel::<AppStartup>();
-    let (tx_ended, rx_ended) = oneshot::channel();
+    let (tx_ended, mut rx_ended) = oneshot::channel();
     thread::Builder::new()
         .name("proxy-app".into())
         .spawn(move || {
             let ended = run_app_state(rt, tx_app, upstream_for_thread);
-            let failed = ended.is_err();
-            let _ = tx_ended.send(ended);
-            if failed {
-                rt.playback().shutdown().request();
+            // `start` no longer listens once the proxy has started.
+            if let Err(Err(error)) = tx_ended.send(ended) {
+                rt.playback()
+                    .shutdown()
+                    .fail(PlatformError::new("mpv proxy", error));
             }
         })
         .map_err(ProxyStartError::Spawn)?;
@@ -278,12 +269,17 @@ pub async fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
             Ok(Ok(())) | Err(_) => ProxyStartError::Exited,
         });
     };
+    rx_ended.close();
+    match rx_ended.try_recv() {
+        Ok(Err(e)) => return Err(ProxyStartError::App(e)),
+        Ok(Ok(())) => return Err(ProxyStartError::Exited),
+        Err(_) => {}
+    }
     *rt.proxy().app_client_fd.lock() = Some(startup.app_fd);
     Ok(Proxy {
         display_name: startup.display_name,
         upstream_display_name: upstream,
         socket_dir: Mutex::new(Some(startup.socket_dir)),
-        ended: Mutex::new(rx_ended),
     })
 }
 

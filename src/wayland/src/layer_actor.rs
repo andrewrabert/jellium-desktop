@@ -753,7 +753,7 @@ impl Runner {
             // are a `wl_buffer` dmabuf attach and never reach wgpu.
             None => painter.insert(Box::new(
                 gpu.new_surface(
-                    layer.window_target().ok_or(PresentError::NoTarget)?,
+                    layer.window_target()?,
                     PhysicalSize {
                         w: p.width.cast_signed(),
                         h: p.height.cast_signed(),
@@ -796,7 +796,7 @@ impl Runner {
         let Backend::Shm { shadow } = &mut self.backend else {
             return Err(PresentError::WrongBackend);
         };
-        compose_shm_shadow(shadow, p);
+        compose_shm_shadow(shadow, p)?;
         let buf = draw_from_pixels(&mut self.shm_pool, &shadow.pixels, width, height)?;
         layer.present(&FrameCommit::new(
             FrameBuffer::Shm(&buf),
@@ -905,7 +905,7 @@ impl Runner {
     }
 }
 
-fn compose_shm_shadow(shadow: &mut ShmShadow, payload: &ShmPayload) {
+fn compose_shm_shadow(shadow: &mut ShmShadow, payload: &ShmPayload) -> Result<(), DrawError> {
     let (width, height) = (payload.width, payload.height);
     if shadow.size != (width, height) {
         let stride = (width.max(0) as usize).saturating_mul(4);
@@ -915,9 +915,15 @@ fn compose_shm_shadow(shadow: &mut ShmShadow, payload: &ShmPayload) {
         shadow.size = (width, height);
     }
     if let Some(full_pixels) = payload.full_pixels.as_deref() {
+        if full_pixels.len() != shadow.pixels.len() {
+            return Err(DrawError::ShortPixels {
+                have: full_pixels.len(),
+                need: shadow.pixels.len(),
+            });
+        }
         shadow.pixels.copy_from_slice(full_pixels);
     }
-    apply_dirty_to_shadow(&mut shadow.pixels, width, &payload.rects);
+    apply_dirty_to_shadow(&mut shadow.pixels, width, &payload.rects)
 }
 
 fn copy_dirty_rect(frame: &SoftwareFrame<'_>, rect: &JfnRect) -> Option<ShmRect> {
@@ -931,16 +937,36 @@ fn copy_dirty_rect(frame: &SoftwareFrame<'_>, rect: &JfnRect) -> Option<ShmRect>
     Some(ShmRect { x, y, w, h, pixels })
 }
 
-fn apply_dirty_to_shadow(shadow: &mut [u8], width: i32, rects: &[ShmRect]) {
-    let stride = width as usize * 4;
+fn apply_dirty_to_shadow(
+    shadow: &mut [u8],
+    width: i32,
+    rects: &[ShmRect],
+) -> Result<(), DrawError> {
     for rect in rects {
-        let row_bytes = rect.w as usize * 4;
-        for row in 0..rect.h as usize {
-            let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
-            let src = row * row_bytes;
-            shadow[start..start + row_bytes].copy_from_slice(&rect.pixels[src..src + row_bytes]);
+        let outside = || DrawError::Damage {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+        };
+        let pixels = |side: i32| usize::try_from(side).map_err(|_negative| outside());
+        let bytes = |side: i32| pixels(side)?.checked_mul(4).ok_or_else(outside);
+        let (stride, left, row_bytes) = (bytes(width)?, bytes(rect.x)?, bytes(rect.w)?);
+        let top = pixels(rect.y)?;
+        for row in 0..pixels(rect.h)? {
+            let dst = top
+                .checked_add(row)
+                .and_then(|line| line.checked_mul(stride)?.checked_add(left))
+                .and_then(|start| shadow.get_mut(start..start.checked_add(row_bytes)?))
+                .ok_or_else(outside)?;
+            let src = row
+                .checked_mul(row_bytes)
+                .and_then(|start| rect.pixels.get(start..start.checked_add(row_bytes)?))
+                .ok_or_else(outside)?;
+            dst.copy_from_slice(src);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1193,8 +1219,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "out of range for slice")]
-    fn apply_dirty_to_shadow_panics_on_extreme_offsets() {
+    fn apply_dirty_to_shadow_rejects_extreme_offsets() {
         let mut shadow = vec![0u8; 4 * 2 * 2];
         let rects = vec![ShmRect {
             x: i32::MAX,
@@ -1203,7 +1228,15 @@ mod tests {
             h: 1,
             pixels: vec![0xFF; 4],
         }];
-        apply_dirty_to_shadow(&mut shadow, 2, &rects);
+        assert!(matches!(
+            apply_dirty_to_shadow(&mut shadow, 2, &rects),
+            Err(DrawError::Damage {
+                x: i32::MAX,
+                y: i32::MAX,
+                w: i32::MAX,
+                h: 1,
+            })
+        ));
     }
 
     #[test]
@@ -1216,14 +1249,13 @@ mod tests {
             h: 1,
             pixels: vec![0xFF; 4],
         }];
-        apply_dirty_to_shadow(&mut shadow, 2, &rects);
+        apply_dirty_to_shadow(&mut shadow, 2, &rects).unwrap();
         assert_eq!(&shadow[12..16], &[0xFF; 4]);
         assert_eq!(&shadow[0..12], &[0u8; 12]);
     }
 
     #[test]
-    #[should_panic(expected = "out of range for slice")]
-    fn apply_dirty_to_shadow_panics_on_rect_exceeding_shadow() {
+    fn apply_dirty_to_shadow_rejects_a_rect_exceeding_the_shadow() {
         let mut shadow = vec![0u8; 4 * 2 * 2];
         let rects = vec![ShmRect {
             x: 5,
@@ -1232,7 +1264,15 @@ mod tests {
             h: 1,
             pixels: vec![0xFF; 4],
         }];
-        apply_dirty_to_shadow(&mut shadow, 2, &rects);
+        assert!(matches!(
+            apply_dirty_to_shadow(&mut shadow, 2, &rects),
+            Err(DrawError::Damage {
+                x: 5,
+                y: 5,
+                w: 1,
+                h: 1,
+            })
+        ));
     }
 
     #[test]
@@ -1246,7 +1286,7 @@ mod tests {
             height: h,
         };
         let mut shadow = ShmShadow::default();
-        compose_shm_shadow(&mut shadow, &payload);
+        compose_shm_shadow(&mut shadow, &payload).unwrap();
         assert_eq!(shadow.pixels, source);
         assert_eq!(shadow.size, (w, h));
     }

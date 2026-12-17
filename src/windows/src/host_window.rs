@@ -20,8 +20,8 @@ use jfn_color::Rgb;
 use jfn_input::{PointerFocus, Router};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
-    BootGeometry, DetachError, HostReleaseError, MenuHandle, PlatformInitError, Scale,
-    WindowExtent, WindowStateError,
+    BootGeometry, DetachError, HostReleaseError, MenuHandle, PlatformError, PlatformInitError,
+    Scale, WindowExtent, WindowStateError,
 };
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -357,17 +357,13 @@ pub(crate) struct WindowThreadState {
     /// The windowed placement fullscreen replaced, maximized state included.
     placement: Cell<Option<WINDOWPLACEMENT>>,
     pub(crate) menu: MenuState,
-    outcome: RefCell<Result<(), WindowThreadError>>,
 }
 
 impl WindowThreadState {
     pub(crate) fn fail(&self, error: WindowThreadError) {
-        let mut outcome = self.outcome.borrow_mut();
-        if outcome.is_ok() {
-            *outcome = Err(error);
-        }
-        drop(outcome);
-        self.playback.shutdown().request();
+        self.playback
+            .shutdown()
+            .fail(PlatformError::new("Windows host window", error));
     }
 
     /// The extent last published; `NoWindow` before the first sample.
@@ -630,14 +626,15 @@ fn run_window_thread(
         minimized: Cell::new(false),
         placement: Cell::new(None),
         menu: MenuState::new(),
-        outcome: RefCell::new(Ok(())),
     });
     let hwnd = match create_window(boot, &state) {
         Ok(hwnd) => hwnd,
         Err(e) => {
             if let Err(Err(e)) = ready.send(Err(e)) {
-                tracing::error!(target: "platform", "{e}");
-                std::process::exit(1);
+                state
+                    .playback
+                    .shutdown()
+                    .fail(PlatformError::new("Windows host window", e));
             }
             return Ok(());
         }
@@ -671,11 +668,9 @@ fn run_window_thread(
             },
         }
     }
-    let released = unsafe { GetModuleHandleW(None) }
+    unsafe { GetModuleHandleW(None) }
         .and_then(|hinst| unsafe { UnregisterClassW(CLASS_NAME, Some(hinst.into())) })
         .map_err(WindowThreadError::ClassRelease)
-        .inspect_err(|e| tracing::error!(target: "platform", "{e}"));
-    state.outcome.replace(Ok(())).and(released)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

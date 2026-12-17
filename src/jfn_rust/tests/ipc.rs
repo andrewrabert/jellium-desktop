@@ -52,7 +52,7 @@ where
     Req: DeserializeOwned + Debug + Send + 'static,
     Resp: Serialize + Send + Sync + 'static,
 {
-    match rt.block_on(Listener::try_start(instance, handle, Shutdown::default())) {
+    match rt.block_on(Listener::try_start(instance, handle, Shutdown::new().0)) {
         Start::Started(listener) => listener,
         Start::AlreadyRunning => panic!("unexpected AlreadyRunning"),
         Start::Failed(e) => panic!("start failed: {e}"),
@@ -106,11 +106,7 @@ fn second_bind_reports_already_running() {
     let rt = rt();
     let (_dir, instance) = scratch_instance();
     let _first = serving(&rt, &instance, echo_len);
-    match rt.block_on(Listener::try_start(
-        &instance,
-        echo_len,
-        Shutdown::default(),
-    )) {
+    match rt.block_on(Listener::try_start(&instance, echo_len, Shutdown::new().0)) {
         Start::AlreadyRunning => {}
         Start::Started(_) => panic!("expected AlreadyRunning, got Started"),
         Start::Failed(e) => panic!("expected AlreadyRunning, got Failed: {e}"),

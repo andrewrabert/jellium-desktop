@@ -216,8 +216,10 @@ pub struct InitOptions {
 pub enum InitError {
     #[error("CEF initialization failed")]
     Native,
-    #[error("CEF readiness task was rejected")]
-    Readiness,
+    #[error("CEF initialization failed; signal handlers: {0}")]
+    NativeAndSignalHandlers(#[source] std::io::Error),
+    #[error(transparent)]
+    Readiness(#[from] crate::ready::ReadinessError),
     #[error("CEF paths: {0}")]
     Paths(#[from] std::io::Error),
     #[error("CEF cannot be given the path {}, which is not Unicode", .0.display())]
@@ -419,18 +421,27 @@ impl BrowserCef {
     /// it until exit.
     /// # Errors
     /// Fails when the CEF paths cannot be resolved, CEF initialization fails,
-    /// or CEF rejects the readiness task.
+    /// or CEF rejects the readiness task. A failure of one of CEF's callbacks
+    /// ends the app through `shutdown`.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
         gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
         rt: &tokio::runtime::Handle,
+        shutdown: jfn_playback::Shutdown,
         options: &InitOptions,
     ) -> Result<InitializedCef, InitError> {
         let session = std::sync::Arc::new(Session::new(rt));
         // Keeps the lease if native startup unwinds.
         let mut pin = InitializationPin(Some(platform.lease()));
-        let result = crate::ffi::jfn_cef_initialize(&self.loaded, platform, gpu, &session, options);
+        let result = crate::ffi::jfn_cef_initialize(
+            &self.loaded,
+            platform,
+            gpu,
+            &session,
+            shutdown,
+            options,
+        );
         let lease = pin.0.take().ok_or(InitError::Native)?;
         result?;
         Ok(InitializedCef {

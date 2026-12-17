@@ -90,9 +90,8 @@ fn main() -> Result<()> {
         Cmd::Build(a) => build::run(&a),
         Cmd::Install(a) => install::run(&a).map(|_| ()),
         Cmd::Package(a) => package::run(&a),
-        Cmd::FetchCef => {
-            cef::ensure(&paths::cef_cache_dir()).map(|dir| println!("CEF ready: {}", dir.display()))
-        }
+        Cmd::FetchCef => cef::ensure(&paths::cef_cache_dir()?)
+            .map(|dir| println!("CEF ready: {}", dir.display())),
         Cmd::Version => {
             println!("{}", version::read()?.full);
             Ok(())

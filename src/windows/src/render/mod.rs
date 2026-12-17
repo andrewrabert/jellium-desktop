@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use jfn_gpu_paint::{FrameSize, Pixels, PresentFailed, WindowTarget};
 use jfn_platform_abi::{
-    Ack, Content, DetachError, PaintFrame, Presented, SurfaceHandle, SurfaceSize, Unrepresentable,
-    Visibility, VisibilityCommit, WindowStateError,
+    Ack, Content, DetachError, PaintFrame, PlatformError, Presented, SurfaceHandle, SurfaceSize,
+    Unrepresentable, Visibility, VisibilityCommit, WindowStateError,
 };
 use jfn_playback::Shutdown;
 use parking_lot::Mutex;
@@ -106,7 +106,6 @@ struct Registry {
     /// the root's child order.
     surfaces: Vec<Entry>,
     next_id: u64,
-    failure: Option<RenderError>,
     shutdown: Shutdown,
 }
 
@@ -120,13 +119,9 @@ impl Registry {
         self.devices.as_ref().map_or(Ok(()), Devices::commit)
     }
 
-    fn fail(&mut self, error: RenderError) {
-        if self.failure.is_some() {
-            tracing::error!(target: "platform", "{error}");
-        } else {
-            self.failure = Some(error);
-        }
-        self.shutdown.request();
+    fn fail(&self, error: RenderError) {
+        self.shutdown
+            .fail(PlatformError::new("overlay rendering", error));
     }
 }
 
@@ -144,7 +139,6 @@ impl Renderer {
             devices: None,
             surfaces: Vec::new(),
             next_id: 1,
-            failure: None,
             shutdown,
         }))
     }
@@ -177,10 +171,6 @@ impl Renderer {
     /// window-changed notifier has stopped; the window itself outlives this.
     pub(crate) fn cleanup(&self) -> Result<(), DetachError> {
         let mut st = self.0.lock();
-        let failed = st
-            .failure
-            .take()
-            .map_or(Ok(()), |e| Err(DetachError::new("overlay rendering", e)));
         let removed = st.devices.as_ref().map_or(Ok(()), |devices| unsafe {
             devices.root().RemoveAllVisuals()
         });
@@ -188,7 +178,6 @@ impl Renderer {
         let committed = st.commit();
         st.devices = None;
         DetachError::first([
-            failed,
             removed.map_err(|e| DetachError::new("DirectComposition visuals", e)),
             committed.map_err(|e| DetachError::new("DirectComposition commit", e)),
         ])

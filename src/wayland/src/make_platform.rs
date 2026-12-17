@@ -148,7 +148,7 @@ impl Platform for WaylandPlatform {
         Box::pin(async move {
             let dbus = self.dbus.stop().await;
             let released = crate::lifecycle::cleanup(self.rt());
-            jfn_platform_abi::DetachError::first([dbus, released, self.xdg_open.finish()])
+            jfn_platform_abi::DetachError::first([dbus, released])
         })
     }
 
@@ -156,23 +156,18 @@ impl Platform for WaylandPlatform {
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
     ) -> Result<(), jfn_platform_abi::HostReleaseError> {
-        let stopped = self
-            .rt()
-            .proxy()
-            .stop()
-            .map_err(|e| jfn_platform_abi::HostReleaseError::new("mpv proxy", e));
-        // Every release runs; a failed one is reported after the rest.
-        #[cfg(feature = "kde-palette")]
-        let stopped = {
-            let removed = crate::kde_palette::post_window_cleanup(self.rt()).map_err(|e| {
-                jfn_platform_abi::HostReleaseError::new("titlebar color scheme removal", e)
-            });
-            if let (Err(_), Err(e)) = (&stopped, &removed) {
-                tracing::error!("{e}");
-            }
-            stopped.and(removed)
-        };
-        stopped
+        // Every release runs, and the error carries every one that failed.
+        jfn_platform_abi::DetachError::first([
+            self.rt()
+                .proxy()
+                .stop()
+                .map_err(|e| jfn_platform_abi::DetachError::new("mpv proxy socket removal", e)),
+            #[cfg(feature = "kde-palette")]
+            crate::kde_palette::post_window_cleanup(self.rt()).map_err(|e| {
+                jfn_platform_abi::DetachError::new("titlebar color scheme removal", e)
+            }),
+        ])
+        .map_err(|e| jfn_platform_abi::HostReleaseError::new("window host", e))
     }
 
     fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {

@@ -9,7 +9,6 @@ use crate::refresh::DisplayRefresh;
 use crate::shared;
 use crate::swapchain::Swapchain;
 use crate::types::WindowTarget;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// The one swapchain format the process presents in, on every window system.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -79,7 +78,8 @@ impl Surfaces {
     /// is spawned; otherwise two threads read a half-populated ICD dispatch
     /// table and the NVIDIA proprietary driver crashes.
     ///
-    /// The receiver yields every failure of the device that no call returns.
+    /// `on_failure` takes every failure of the device that no call returns, on
+    /// the thread wgpu reports it on.
     ///
     /// # Errors
     /// [`SurfaceLost`] when no adapter or device can be opened.
@@ -87,7 +87,8 @@ impl Surfaces {
     pub async fn open(
         display: DisplayServer,
         refresh: DisplayRefresh,
-    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
+    ) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = match display {
@@ -97,23 +98,24 @@ impl Surfaces {
             )?,
             DisplayServer::Wayland => best_ranked(&adapters).map(|adapter| (adapter, true)),
         };
-        Self::on_adapter(instance, chosen, refresh).await
+        Self::on_adapter(instance, chosen, refresh, on_failure).await
     }
 
     /// Open the process's wgpu device, on the best-ranked adapter: this
     /// platform has one backend and no window system to ask.
     ///
     /// wgpu's adapter and device requests are futures; the caller awaits
-    /// them. The receiver yields every failure of the device that no call
-    /// returns.
+    /// them. `on_failure` takes every failure of the device that no call
+    /// returns, on the thread wgpu reports it on.
     #[cfg(not(target_os = "linux"))]
     pub async fn open(
         refresh: DisplayRefresh,
-    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
+    ) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = best_ranked(&adapters).map(|adapter| (adapter, true));
-        Self::on_adapter(instance, chosen, refresh).await
+        Self::on_adapter(instance, chosen, refresh, on_failure).await
     }
 
     /// Open the device on the adapter `chosen` names, with whether that adapter
@@ -122,7 +124,8 @@ impl Surfaces {
         instance: wgpu::Instance,
         chosen: Option<(wgpu::Adapter, bool)>,
         refresh: DisplayRefresh,
-    ) -> Result<(Self, UnboundedReceiver<DeviceFailure>), SurfaceLost> {
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
+    ) -> Result<Self, SurfaceLost> {
         let (adapter, device_matched) = chosen.ok_or(Kind::NoAdapter)?;
         let info = adapter.get_info();
 
@@ -133,24 +136,17 @@ impl Surfaces {
             import_capable,
         } = opened;
 
-        let (failures, failed) = unbounded_channel();
+        let on_failure = Arc::new(on_failure);
         device.set_device_lost_callback({
-            let failures = failures.clone();
+            let on_failure = Arc::clone(&on_failure);
             move |reason, message| {
-                if reason == wgpu::DeviceLostReason::Destroyed {
-                    return;
-                }
-                if let Err(unowned) = failures.send(DeviceFailure::Lost { reason, message }) {
-                    tracing::error!("gpu_paint: {}", unowned.0);
-                    std::process::exit(1);
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    on_failure(DeviceFailure::Lost { reason, message });
                 }
             }
         });
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            if let Err(unowned) = failures.send(DeviceFailure::Uncaptured(error)) {
-                tracing::error!("gpu_paint: {}", unowned.0);
-                std::process::exit(1);
-            }
+            on_failure(DeviceFailure::Uncaptured(error));
         }));
 
         // Importing needs both halves: this device's import path must be live,
@@ -173,7 +169,7 @@ impl Surfaces {
 
         let max_texture_dim = device.limits().max_texture_dimension_2d;
 
-        let surfaces = Self {
+        Ok(Self {
             instance,
             adapter,
             device,
@@ -186,8 +182,7 @@ impl Surfaces {
             submit_gate: parking_lot::RwLock::new(()),
             can_import_shared,
             refresh,
-        };
-        Ok((surfaces, failed))
+        })
     }
 
     /// Whether this device can import shared buffers. Whether the producer can

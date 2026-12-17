@@ -4,7 +4,9 @@
 //!   1. `JFN_MPV_INCLUDE_DIR` env override (set by xtask during in-tree build;
 //!      macOS and Windows only).
 //!   2. `EXTERNAL_MPV_DIR` env override.
-//!   3. pkg-config `mpv` (system install / `/opt/jellium-desktop/libmpv`).
+//!   3. pkg-config `mpv` (system install / `/opt/jellium-desktop/libmpv`),
+//!      asked only when neither override names a directory. Its failure is the
+//!      build's failure, except where the vendored header stands in for it.
 //!   4. Vendored `third_party/mpv/include` (macOS and Windows only).
 //!
 //! Linkage: `JFN_MPV_LIB_DIR` (in-tree meson build dir; macOS and Windows only)
@@ -85,7 +87,6 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
     println!("cargo:rerun-if-env-changed=EXTERNAL_AVCODEC_DIR");
 
     let mut include_dirs: Vec<PathBuf> = Vec::new();
-    let mut linked_via_pkgconfig = false;
 
     if let Some(dir) = env::var_os("EXTERNAL_AVCODEC_DIR") {
         let root = PathBuf::from(&dir);
@@ -110,9 +111,7 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
     if include_dirs.is_empty() {
         let lib = pkg_config::Config::new().probe("libavcodec")?;
         include_dirs.extend(lib.include_paths.iter().cloned());
-        linked_via_pkgconfig = true;
     }
-    let _ = linked_via_pkgconfig;
 
     let header_dir = include_dirs
         .iter()
@@ -185,24 +184,25 @@ fn resolve_paths() -> BuildResult<(Vec<PathBuf>, bool)> {
         println!("cargo:rustc-link-search=native={}", libdir.display());
     }
 
-    match pkg_config::Config::new()
-        .atleast_version("0.37")
-        .probe("mpv")
-    {
-        Ok(lib) => {
-            includes.extend(lib.include_paths);
-            linked = true;
-        }
-        Err(error) if includes.is_empty() && !submodule => return Err(error.into()),
-        Err(_) => {}
-    }
-
-    // Vendored fallback (header-only — does not configure linkage).
+    // Header-only: it does not configure linkage.
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let vendored = manifest.join("../../third_party/mpv/include");
-    if submodule && vendored.exists() {
-        includes.push(vendored);
+    let vendored = (submodule && vendored.try_exists()?).then_some(vendored);
+
+    if includes.is_empty() {
+        let probed = pkg_config::Config::new()
+            .atleast_version("0.37")
+            .probe("mpv");
+        match (probed, &vendored) {
+            (Ok(lib), _) => {
+                includes.extend(lib.include_paths);
+                linked = true;
+            }
+            (Err(error), None) => return Err(error.into()),
+            (Err(_), Some(_)) => {}
+        }
     }
+    includes.extend(vendored);
 
     Ok((includes, linked))
 }

@@ -69,8 +69,8 @@ pub use window_source::{
 /// `chrome/browser/chrome_browser_main_posix.cc` installs SIGINT/SIGTERM
 /// handlers during `CefInitialize`, and that path is NOT gated by
 /// `disable_signal_handlers`. Snapshot the caller's handlers on
-/// construction and restore them on drop, confining Chromium's installs to
-/// the guarded window. No-op off unix.
+/// construction and put them back with [`SignalGuard::restore`], confining
+/// Chromium's installs to the guarded window. No-op off unix.
 pub use signal::SignalGuard;
 
 #[derive(Default)]
@@ -799,7 +799,7 @@ struct Dependents {
 
 struct LeaseState {
     dependents: tokio::sync::watch::Sender<Dependents>,
-    failures: tokio::sync::mpsc::UnboundedSender<PlatformError>,
+    on_failure: Box<dyn Fn(PlatformError) + Send + Sync>,
 }
 impl LeaseState {
     async fn dependents_released(&self) -> Result<(), PlatformBusy> {
@@ -850,11 +850,10 @@ impl PlatformLease {
         self.platform
     }
 
+    /// Hands a failure no call returns to the owner the platform was
+    /// initialized with.
     pub fn failed(&self, error: PlatformError) {
-        if let Err(unowned) = self.live.failures.send(error) {
-            tracing::error!("platform: {}", unowned.0);
-            std::process::exit(1);
-        }
+        (self.live.on_failure)(error);
     }
 
     pub fn abandon(self) {
@@ -926,6 +925,9 @@ impl PreparedPlatform {
     pub fn platform(&self) -> &'static dyn Platform {
         self.platform
     }
+    /// `on_failure` takes every failure reported through
+    /// [`PlatformLease::failed`], on the thread that reports it.
+    ///
     /// # Errors
     /// Fails when backend initialization fails or panics; the error returns
     /// `self` for rollback.
@@ -935,13 +937,8 @@ impl PreparedPlatform {
         rt: &tokio::runtime::Handle,
         gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
-    ) -> Result<
-        (
-            PlatformRuntime,
-            tokio::sync::mpsc::UnboundedReceiver<PlatformError>,
-        ),
-        (PlatformInitError, Self),
-    > {
+        on_failure: Box<dyn Fn(PlatformError) + Send + Sync>,
+    ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::task::Poll;
         let access = LifecycleAccess { _private: () };
@@ -965,7 +962,6 @@ impl PreparedPlatform {
         if let Err(error) = result {
             return Err((error, self));
         }
-        let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
         let lease = PlatformLease {
             platform: self.platform,
             live: std::sync::Arc::new(LeaseState {
@@ -973,21 +969,18 @@ impl PreparedPlatform {
                     live: 1,
                     abandoned: false,
                 }),
-                failures,
+                on_failure,
             }),
         };
         *live.0.lock() = PlatformPhase::Live(PlatformLeaseWeak {
             platform: self.platform,
             live: std::sync::Arc::downgrade(&lease.live),
         });
-        Ok((
-            PlatformRuntime {
-                lease,
-                live: live.clone(),
-                _thread: std::marker::PhantomData,
-            },
-            failed,
-        ))
+        Ok(PlatformRuntime {
+            lease,
+            live: live.clone(),
+            _thread: std::marker::PhantomData,
+        })
     }
     /// # Errors
     /// Fails when backend detachment, window termination or host release

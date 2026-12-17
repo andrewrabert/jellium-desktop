@@ -13,7 +13,7 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = paths::repo_root()
+    let src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
@@ -50,7 +50,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         )?;
     }
 
-    let scripts_src = paths::repo_root()
+    let scripts_src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");

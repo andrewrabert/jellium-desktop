@@ -86,7 +86,7 @@ fn modal(open: bool) -> ShellState {
 /// A router holding the focus state of a fresh process, and the double
 /// installed behind its web slot.
 fn own_web_focus() -> (Router, Double) {
-    let shutdown = Shutdown::default();
+    let shutdown = Shutdown::new().0;
     let playback = PlaybackCoordinator::new(
         LivePlatform::preparing(),
         Lifecycle::new(tokio::sync::mpsc::unbounded_channel().0, shutdown.clone()),

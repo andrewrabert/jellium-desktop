@@ -3,16 +3,17 @@
 use crate::cef_object::CefObject;
 #[cfg(not(windows))]
 use cef::MainArgs;
-use cef::{CefString, Settings, api_hash, args, execute_process, initialize, shutdown, sys};
+use cef::{CefString, Settings, api_hash, args, execute_process, initialize, sys};
 #[cfg(not(windows))]
 use std::ffi::CString;
 use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jfn_platform_abi::{DisplayBackend, LivePlatform};
+use jfn_platform_abi::DisplayBackend;
+use jfn_playback::Shutdown;
 
-use crate::app::{JfnApp, JfnAppBuilder};
+use crate::app::{HostProcess, JfnApp, JfnAppBuilder};
 use crate::cef_bool::CefBool;
 use crate::runtime::{BrowserCef, LoadError, LoadedCef, ProcessDispatch, Session};
 use crate::state::PendingSwitch;
@@ -43,7 +44,7 @@ pub fn jfn_cef_start(loaded: LoadedCef) -> Result<ProcessDispatch, LoadError> {
     }
     let args = args::Args::new();
     let mut app = cef::App::new(JfnAppBuilder {
-        inner: JfnApp::new(LivePlatform::preparing(), Vec::new()),
+        inner: JfnApp::new(HostProcess::Subprocess),
         cef: CefObject::default(),
     });
     let executed = execute_process(
@@ -81,6 +82,7 @@ pub fn jfn_cef_initialize(
     runtime: &jfn_platform_abi::PlatformRuntime,
     gpu: &jfn_gpu_paint::Surfaces,
     session: &Arc<Session>,
+    shutdown: Shutdown,
     options: &crate::InitOptions,
 ) -> Result<(), crate::InitError> {
     let platform = runtime.platform();
@@ -126,11 +128,8 @@ pub fn jfn_cef_initialize(
         ..Settings::default()
     };
     let cef_host = platform.cef_host();
-    if cef_host.is_some() {
-        settings.external_message_pump = CefBool::True.into();
-    } else {
-        settings.multi_threaded_message_loop = CefBool::True.into();
-    }
+    settings.external_message_pump = CefBool::from(cef_host.is_some()).into();
+    settings.multi_threaded_message_loop = CefBool::from(cef_host.is_none()).into();
 
     if let Some(path) = paths.browser_subprocess_path {
         settings.browser_subprocess_path = cef_path(path)?;
@@ -166,8 +165,7 @@ pub fn jfn_cef_initialize(
     // handlers during CefInitialize and that path is not gated by
     // disable_signal_handlers. Snapshot the caller's handlers and restore
     // afterward so Chromium's installs are confined to the init window.
-    let _sig_guard =
-        jfn_platform_abi::SignalGuard::new().map_err(crate::InitError::SignalHandlers)?;
+    let signals = jfn_platform_abi::SignalGuard::new().map_err(crate::InitError::SignalHandlers)?;
 
     // An external pump must install its run-loop hooks before
     // CefInitialize so the first OnScheduleMessagePumpWork (fired
@@ -177,7 +175,11 @@ pub fn jfn_cef_initialize(
     }
 
     let mut app = cef::App::new(JfnAppBuilder {
-        inner: JfnApp::new(runtime.live().clone(), pending_switches),
+        inner: JfnApp::new(HostProcess::Browser {
+            platform: runtime.live().clone(),
+            shutdown,
+            switches: pending_switches,
+        }),
         cef: CefObject::default(),
     });
     let initialized = CefBool::from(initialize(
@@ -186,22 +188,23 @@ pub fn jfn_cef_initialize(
         Some(&mut app),
         std::ptr::null_mut(),
     ));
-    if initialized == CefBool::False {
+    let started = match (initialized, signals.restore()) {
+        (CefBool::True, restored) => restored
+            .map_err(crate::InitError::SignalHandlers)
+            .and_then(|()| Ok(crate::ready::post_cef_ready(session)?)),
+        (CefBool::False, Ok(())) => Err(crate::InitError::Native),
+        (CefBool::False, Err(e)) => Err(crate::InitError::NativeAndSignalHandlers(e)),
+    };
+    if started.is_err() {
         if let Some(host) = cef_host {
             host.pump_shutdown();
         }
         crate::ready::stop(session);
-        return Err(crate::InitError::Native);
-    }
-    if crate::ready::post_cef_ready(session).is_err() {
-        if let Some(host) = cef_host {
-            host.pump_shutdown();
+        if initialized == CefBool::True {
+            cef::shutdown();
         }
-        crate::ready::stop(session);
-        shutdown();
-        return Err(crate::InitError::Readiness);
     }
-    Ok(())
+    started
 }
 
 // Construct Chromium's browser-process `MainArgs` as `[argv[0]]`. The
@@ -225,5 +228,5 @@ pub fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
     if let Some(host) = runtime.platform().cef_host() {
         host.pump_shutdown();
     }
-    shutdown();
+    cef::shutdown();
 }

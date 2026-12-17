@@ -4,8 +4,8 @@
 //! root thread before it returns, which flushes the connection.
 
 use jfn_platform_abi::{
-    Ack, AllocError, Content, Overlay, PaintFrame, Presented, Unrepresentable, Visibility,
-    VisibilityCommit,
+    Ack, AllocError, Content, Overlay, PaintFrame, PlatformError, Presented, Unrepresentable,
+    Visibility, VisibilityCommit,
 };
 use wayland_client::backend::InvalidId;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -240,7 +240,15 @@ pub fn window_target(
     let target = s.surface.as_ref()?.window_target();
     drop(st);
     rt.root().wake();
-    target
+    match target {
+        Ok(target) => Some(target),
+        Err(error) => {
+            rt.playback()
+                .shutdown()
+                .fail(PlatformError::new("Wayland overlay", error));
+            None
+        }
+    }
 }
 
 // =====================================================================

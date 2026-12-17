@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 use jfn_gpu_paint::Surfaces;
-use jfn_platform_abi::Visibility;
+use jfn_platform_abi::{PlatformError, Visibility};
+use jfn_playback::Shutdown;
 
 use crate::layer::SurfaceRef;
 use crate::layer_actor::LayerActor;
@@ -207,6 +208,8 @@ pub enum DrawError {
     Buffer(#[from] CreateBufferError),
     #[error("{have} bytes of pixels for a buffer of {need}")]
     ShortPixels { have: usize, need: usize },
+    #[error("the {w}x{h} damage at {x},{y} lies outside its frame")]
+    Damage { x: i32, y: i32, w: i32, h: i32 },
 }
 
 pub fn draw_argb8888(
@@ -475,12 +478,15 @@ struct ManagedBuffer {
 
 pub struct DmabufRegistry {
     managed: Mutex<Vec<ManagedBuffer>>,
+    /// Ended by a buffer dropped without being managed here.
+    shutdown: Shutdown,
 }
 
 impl DmabufRegistry {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(shutdown: Shutdown) -> Self {
         Self {
             managed: Mutex::new(Vec::new()),
+            shutdown,
         }
     }
 
@@ -521,10 +527,10 @@ impl DmabufRegistry {
                 buf.destroy();
             }
             Some(pos) => mgd[pos].doomed = Some(buf),
-            None => {
-                tracing::error!("retire: untracked buffer — a release may have been missed");
-                std::process::exit(1);
-            }
+            None => self.shutdown.fail(PlatformError::new(
+                "dmabuf buffer",
+                "an untracked buffer was dropped; its release may have been missed",
+            )),
         }
         drop(mgd);
     }

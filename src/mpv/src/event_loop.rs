@@ -30,10 +30,12 @@ pub enum EventLoopError {
     Panicked,
 }
 
+/// Dropping it leaves the thread running; [`EventLoop::stop`] ends it.
+#[must_use = "the drain thread ends only through `stop`"]
 pub struct EventLoop {
     handle: Arc<Handle>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<(), DecodeError>>>,
+    thread: JoinHandle<Result<(), DecodeError>>,
 }
 
 impl EventLoop {
@@ -58,7 +60,7 @@ impl EventLoop {
             Self {
                 handle,
                 stop,
-                thread: Some(thread),
+                thread,
             },
             rx,
         ))
@@ -69,22 +71,13 @@ impl EventLoop {
     ///
     /// # Errors
     /// What ended the drain thread early.
-    pub fn stop(&mut self) -> Result<(), EventLoopError> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
+    pub fn stop(self) -> Result<(), EventLoopError> {
         self.stop.store(true, Ordering::Release);
         self.handle.wakeup();
-        Ok(thread.join().map_err(|_panic| EventLoopError::Panicked)??)
-    }
-}
-
-impl Drop for EventLoop {
-    fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::error!(target: "mpv", "{error}");
-            std::process::exit(1);
-        }
+        Ok(self
+            .thread
+            .join()
+            .map_err(|_panic| EventLoopError::Panicked)??)
     }
 }
 

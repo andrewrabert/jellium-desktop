@@ -2,6 +2,7 @@
 //! returns the exit code.
 
 use std::ffi::c_int;
+use std::io::Write as _;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,17 +17,19 @@ use clap::Parser;
 use jfn_cef::version::CefVersion;
 use jfn_cef::{APP_VERSION_FULL, BrowserCef, InitializedCef, LoadedCef, ProcessDispatch};
 use jfn_color::Rgb;
-use jfn_logging::{Category, Level};
+use jfn_logging::{Category, Console, Level};
 use jfn_platform_abi::{
     DisplayBackend, IdleInhibitLevel, Instance, LivePlatform, MpvScreen, Platform, PlatformError,
     PlatformInitError, WindowChanges, WindowDecorations, WindowGeometry, WindowStateError,
 };
-use jfn_playback::ingest_driver::{IngestError, IngestionError, IngestionStartError};
+use jfn_playback::ingest_driver::{IngestError, IngestionStartError};
 use jfn_playback::lifecycle::{Lifecycle, LifecycleEvent};
+use jfn_playback::shutdown::Failure;
 use jfn_playback::{
     CoordinatorError, CoordinatorHandle, MpvIngestion, PlaybackCoordinator, Shutdown,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 
 use crate::app_menu::AppMenu;
 use crate::cli;
@@ -37,8 +40,8 @@ use crate::startup_options::StartupOptions;
 enum RuntimeShutdownError {
     #[error(transparent)]
     Manager(#[from] crate::manager::ManagerError),
-    #[error("the shutdown manager task did not run to its end")]
-    ManagerJoinFailed,
+    #[error("the shutdown manager task did not run to its end: {0}")]
+    ManagerJoin(#[from] tokio::task::JoinError),
 }
 
 /// mpv background applied over the user's mpv.conf color for the app's
@@ -150,6 +153,8 @@ enum StartupError {
     WindowMode(#[from] jfn_playback::ingest_driver::WindowModeError),
     #[error("overlay startup: {0}")]
     WebOverlay(#[from] jfn_cef::web_overlay::OverlayStartError),
+    #[error(transparent)]
+    Manager(#[from] crate::manager::ManagerError),
 }
 
 impl StartupError {
@@ -175,7 +180,7 @@ struct CefInit {
 }
 
 const EXIT_SUCCESS: c_int = 0;
-pub const EXIT_FAILURE: c_int = 1;
+const EXIT_FAILURE: c_int = 1;
 
 pub(crate) const DEFAULT_LOG_FILTER: &str = "info";
 
@@ -183,20 +188,23 @@ fn init_logging(
     log_file: Option<&Path>,
     log_level: &str,
     version: &CefVersion,
-) -> Result<UnboundedReceiver<jfn_logging::LogFailure>, jfn_logging::LogInitError> {
+    shutdown: Shutdown,
+) -> Result<Console, jfn_logging::LogInitError> {
     let filter = if log_level.is_empty() {
         DEFAULT_LOG_FILTER
     } else {
         log_level
     };
-    let failures = jfn_logging::jfn_log_init(log_file, filter)?;
+    let console = jfn_logging::jfn_log_init(log_file, filter, move |error| {
+        shutdown.fail_log(PlatformError::new("logging", error));
+    })?;
 
     tracing::info!(target: "Main", "jellium-desktop {APP_VERSION_FULL}");
     tracing::info!(target: "Main", "CEF {}", version);
     if let Some(log_file) = log_file {
         tracing::info!(target: "Main", "Log file: {}", log_file.display());
     }
-    Ok(failures)
+    Ok(console)
 }
 
 fn log_mpv_versions(mpv: &jfn_mpv::Handle) -> Result<(), jfn_mpv::ReadError> {
@@ -389,10 +397,11 @@ fn device_profile(mpv: &MpvRuntime) -> Result<String, DeviceProfileError> {
 fn initialize_cef(
     rt: &tokio::runtime::Handle,
     runtime: BrowserCef,
-    platform: &jfn_platform_abi::PlatformRuntime,
-    gpu: &Arc<jfn_gpu_paint::Surfaces>,
+    native: &InitializedNative,
+    shutdown: Shutdown,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
+    let InitializedNative { platform, gpu, .. } = native;
     let shared_textures =
         platform.platform().shared_texture_supported() && !opts.disable_gpu_compositing;
     tracing::info!(target: "Main", "[FLOW] calling CefInitialize...");
@@ -401,6 +410,7 @@ fn initialize_cef(
         platform,
         gpu,
         rt,
+        shutdown,
         &jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
             remote_debugging_port: opts.remote_debugging_port,
@@ -463,14 +473,12 @@ impl PlaybackCoordination {
         Ok(())
     }
 
-    fn stop_producers(&mut self) -> Vec<CleanupError> {
-        let media = self
-            .backend
-            .media_session()
-            .stop()
-            .map_err(CleanupError::from);
+    fn stop_producers(&mut self) -> Vec<PlatformError> {
+        let media = self.backend.media_session().stop();
         let ingestion = self.ingestion.take().map_or(Ok(()), |ingestion| {
-            ingestion.stop().map_err(CleanupError::from)
+            ingestion
+                .stop()
+                .map_err(|e| PlatformError::new("mpv ingestion", e))
         });
         [media, ingestion]
             .into_iter()
@@ -479,7 +487,11 @@ impl PlaybackCoordination {
     }
 
     async fn shutdown(mut self) -> Vec<CleanupError> {
-        let mut failures = self.stop_producers();
+        let mut failures: Vec<_> = self
+            .stop_producers()
+            .into_iter()
+            .map(CleanupError::from)
+            .collect();
         failures.extend(self.coordinator.stop().await.err().map(CleanupError::from));
         failures
     }
@@ -488,10 +500,8 @@ impl PlaybackCoordination {
 /// Drop cannot wait for the coordinator: it stops the producers only.
 impl Drop for PlaybackCoordination {
     fn drop(&mut self) {
-        let failures = self.stop_producers();
-        if !failures.is_empty() {
-            tracing::error!(target: "Main", "playback: {}", CleanupErrors(failures));
-            std::process::exit(EXIT_FAILURE);
+        for failure in self.stop_producers() {
+            self.handle().shutdown().fail(failure);
         }
     }
 }
@@ -504,8 +514,6 @@ enum CleanupError {
     Fonts(#[from] crate::shell::FontWarmupError),
     #[error(transparent)]
     Coordinator(#[from] CoordinatorError),
-    #[error("mpv ingestion: {0}")]
-    Ingestion(#[from] IngestionError),
     #[error(transparent)]
     Shell(#[from] crate::shell::ShellShutdownError),
     #[error(transparent)]
@@ -518,8 +526,6 @@ enum CleanupError {
     Detach(#[from] jfn_platform_abi::DetachError),
     #[error(transparent)]
     PlatformOperation(#[from] PlatformError),
-    #[error("platform failures: {0}")]
-    PlatformFailures(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Settings(#[from] jfn_config::SettingsError),
 }
@@ -561,6 +567,7 @@ struct MpvRuntime {
     phase: MpvPhase,
     raw: *mut jfn_mpv::sys::mpv_handle,
     window_changes: WindowChanges,
+    shutdown: Shutdown,
     backend: &'static dyn Platform,
 }
 impl MpvRuntime {
@@ -579,6 +586,7 @@ impl MpvRuntime {
             },
             raw,
             window_changes: playback.window_changes().clone(),
+            shutdown: playback.shutdown().clone(),
             backend,
         }
     }
@@ -623,11 +631,11 @@ impl MpvRuntime {
         };
         drop(window_wake);
         let (ended, termination) = tokio::sync::oneshot::channel();
+        let shutdown = self.shutdown.clone();
         self.backend
             .run_blocking(Box::pin(async move {
                 if let Err(Err(unheard)) = ended.send(jfn_mpv::boot::terminate(mpv)) {
-                    tracing::error!(target: "Main", "mpv termination: {unheard}");
-                    std::process::exit(EXIT_FAILURE);
+                    shutdown.fail(PlatformError::new("mpv termination", unheard));
                 }
             }))
             .await?;
@@ -645,7 +653,8 @@ impl MpvRuntime {
             }
             Err(panic) => {
                 if let Err(error) = self.stop().await {
-                    tracing::error!(target: "Main", "mpv termination retained: {error}");
+                    self.shutdown
+                        .fail(PlatformError::new("mpv termination", error.to_string()));
                     if let MpvStopError::Blocking(error) = error {
                         error.abandon();
                     }
@@ -655,11 +664,17 @@ impl MpvRuntime {
         }
     }
 }
+/// Drop cannot await the termination: a live mpv is retained until the process
+/// ends.
 impl Drop for MpvRuntime {
     fn drop(&mut self) {
-        if matches!(self.phase, MpvPhase::Live { .. }) {
-            tracing::error!(target: "Main", "mpv termination skipped: dropped without teardown");
-            std::process::exit(EXIT_FAILURE);
+        let dropped = std::mem::replace(&mut self.phase, MpvPhase::Terminated);
+        if matches!(dropped, MpvPhase::Live { .. }) {
+            let _ = Box::leak(Box::new(dropped));
+            self.shutdown.fail(PlatformError::new(
+                "mpv termination",
+                "mpv was dropped without teardown",
+            ));
         }
     }
 }
@@ -677,42 +692,10 @@ struct MpvNative {
 struct InitializedNative {
     backend: &'static dyn Platform,
     platform: jfn_platform_abi::PlatformRuntime,
-    failures: PlatformFailures,
     mpv: MpvRuntime,
     gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 
-struct PlatformFailures {
-    collected: tokio::task::JoinHandle<Vec<PlatformError>>,
-    open: tokio::sync::oneshot::Sender<std::convert::Infallible>,
-}
-impl PlatformFailures {
-    fn collect(
-        rt: &tokio::runtime::Handle,
-        mut failures: tokio::sync::mpsc::UnboundedReceiver<PlatformError>,
-        shutdown: Shutdown,
-    ) -> Self {
-        let (open, mut closed) = tokio::sync::oneshot::channel();
-        let collected = rt.spawn(async move {
-            let mut failed = Vec::new();
-            loop {
-                let error = tokio::select! {
-                    biased;
-                    received = failures.recv() => match received {
-                        Some(error) => error,
-                        None => break,
-                    },
-                    _ = &mut closed => break,
-                };
-                tracing::error!(target: "Main", "platform: {error}");
-                shutdown.request();
-                failed.push(error);
-            }
-            failed
-        });
-        Self { collected, open }
-    }
-}
 trait NativePhase {
     async fn cleanup(self) -> Result<(), CleanupErrors>;
 }
@@ -781,10 +764,7 @@ impl NativePhase for MpvNative {
 impl NativePhase for InitializedNative {
     async fn cleanup(self) -> Result<(), CleanupErrors> {
         let Self {
-            platform,
-            failures: PlatformFailures { collected, open },
-            mut mpv,
-            ..
+            platform, mut mpv, ..
         } = self;
         let cleaned = caught(async {
             let mut errors: Vec<CleanupError> = platform
@@ -802,7 +782,6 @@ impl NativePhase for InitializedNative {
                     // The termination only borrows mpv, which
                     // [`MpvRuntime::leave`] retains beside the runtime.
                     let _ = Box::leak(Box::new(runtime));
-                    drop(open);
                     errors.push(reason.into());
                 }
                 Err(jfn_platform_abi::PlatformCleanupError::Termination { error, post_window }) => {
@@ -817,10 +796,6 @@ impl NativePhase for InitializedNative {
                     errors.extend(detached(error, rest.map_err(post_window_failure)).0);
                 }
             }
-            match collected.await {
-                Ok(failed) => errors.extend(failed.into_iter().map(CleanupError::from)),
-                Err(error) => errors.push(error.into()),
-            }
             if errors.is_empty() {
                 Ok(())
             } else {
@@ -831,29 +806,32 @@ impl NativePhase for InitializedNative {
         mpv.leave(cleaned).await
     }
 }
-struct NativeOwner<P: NativePhase>(Option<P>);
+struct NativeOwner<P: NativePhase> {
+    phase: Option<P>,
+    shutdown: Shutdown,
+}
 // The only optional phase is the consumed teardown slot. Callers cannot form
 // an initialized startup phase without its concrete platform and mpv owners.
 #[allow(clippy::expect_used)]
 impl<P: NativePhase> NativeOwner<P> {
     const fn get(&self) -> &P {
-        self.0
+        self.phase
             .as_ref()
             .expect("native phase already consumed by teardown")
     }
     const fn get_mut(&mut self) -> &mut P {
-        self.0
+        self.phase
             .as_mut()
             .expect("native phase already consumed by teardown")
     }
     const fn take(&mut self) -> P {
-        self.0
+        self.phase
             .take()
             .expect("native phase already consumed by teardown")
     }
 
     async fn cleanup(&mut self) -> Result<(), CleanupErrors> {
-        match self.0.take() {
+        match self.phase.take() {
             Some(phase) => phase.cleanup().await,
             None => Ok(()),
         }
@@ -861,9 +839,11 @@ impl<P: NativePhase> NativeOwner<P> {
 }
 impl<P: NativePhase> Drop for NativeOwner<P> {
     fn drop(&mut self) {
-        if self.0.is_some() {
-            tracing::error!(target: "Main", "native cleanup skipped: dropped without teardown");
-            std::process::exit(EXIT_FAILURE);
+        if self.phase.is_some() {
+            self.shutdown.fail(PlatformError::new(
+                "native cleanup",
+                "the platform was dropped without teardown",
+            ));
         }
     }
 }
@@ -875,7 +855,7 @@ struct StartupResources<P: NativePhase> {
     native: NativeOwner<P>,
 }
 impl StartupResources<PreparedNative> {
-    const fn with_mpv(
+    fn with_mpv(
         &mut self,
         mpv: MpvRuntime,
         gpu: Arc<jfn_gpu_paint::Surfaces>,
@@ -883,7 +863,10 @@ impl StartupResources<PreparedNative> {
         let PreparedNative { prepared } = self.native.take();
         StartupResources {
             services: self.services.advance(),
-            native: NativeOwner(Some(MpvNative { prepared, mpv, gpu })),
+            native: NativeOwner {
+                phase: Some(MpvNative { prepared, mpv, gpu }),
+                shutdown: self.native.shutdown.clone(),
+            },
         }
     }
 }
@@ -893,31 +876,39 @@ impl StartupResources<MpvNative> {
         &mut self,
         live: &LivePlatform,
         rt: &tokio::runtime::Handle,
-        shutdown: Shutdown,
     ) -> Result<StartupResources<InitializedNative>, jfn_platform_abi::PlatformInitError> {
         let MpvNative { prepared, mpv, gpu } = self.native.take();
         let backend = prepared.platform();
-        let initialized = prepared.initialize(live, rt, Arc::clone(&gpu), mpv.raw().cast());
+        let failing = self.native.shutdown.clone();
+        let initialized = prepared.initialize(
+            live,
+            rt,
+            Arc::clone(&gpu),
+            mpv.raw().cast(),
+            Box::new(move |error| failing.fail(error)),
+        );
         match initialized.await {
-            Ok((platform, failures)) => Ok(StartupResources {
+            Ok(platform) => Ok(StartupResources {
                 services: self.services.advance(),
-                native: NativeOwner(Some(InitializedNative {
-                    backend,
-                    platform,
-                    failures: PlatformFailures::collect(rt, failures, shutdown),
-                    mpv,
-                    gpu,
-                })),
+                native: NativeOwner {
+                    phase: Some(InitializedNative {
+                        backend,
+                        platform,
+                        mpv,
+                        gpu,
+                    }),
+                    shutdown: self.native.shutdown.clone(),
+                },
             }),
             Err((error, prepared)) => {
-                self.native.0 = Some(MpvNative { prepared, mpv, gpu });
+                self.native.phase = Some(MpvNative { prepared, mpv, gpu });
                 Err(error)
             }
         }
     }
 }
-#[derive(Default)]
 struct Services {
+    shutdown: Shutdown,
     cleaned: bool,
     backend: Option<&'static dyn Platform>,
     fonts: Option<crate::shell::FontWarmup>,
@@ -928,8 +919,9 @@ struct Services {
 }
 impl Services {
     /// Services with nothing left to clean up.
-    const fn spent() -> Self {
+    const fn spent(shutdown: Shutdown) -> Self {
         Self {
+            shutdown,
             cleaned: true,
             backend: None,
             fonts: None,
@@ -941,8 +933,9 @@ impl Services {
     }
 
     /// Hands the services to the next phase's owner; these become spent.
-    const fn advance(&mut self) -> Self {
-        std::mem::replace(self, Self::spent())
+    fn advance(&mut self) -> Self {
+        let spent = Self::spent(self.shutdown.clone());
+        std::mem::replace(self, spent)
     }
 
     async fn cleanup(&mut self) -> Result<(), CleanupErrors> {
@@ -981,7 +974,12 @@ impl Services {
             }
         }
         if let Some(playback) = &mut self.playback {
-            failures.extend(playback.stop_producers());
+            failures.extend(
+                playback
+                    .stop_producers()
+                    .into_iter()
+                    .map(CleanupError::from),
+            );
         }
         if let Some(settings) = self.settings.take()
             && let Err(error) = settings.stop()
@@ -1005,8 +1003,10 @@ impl Services {
 impl Drop for Services {
     fn drop(&mut self) {
         if !self.cleaned {
-            tracing::error!(target: "Main", "startup/runtime cleanup skipped: dropped without teardown");
-            std::process::exit(EXIT_FAILURE);
+            self.shutdown.fail(PlatformError::new(
+                "startup/runtime cleanup",
+                "the services were dropped without teardown",
+            ));
         }
     }
 }
@@ -1085,7 +1085,7 @@ impl RunningRuntime<'_> {
         }
         let manager = (&mut self.manager_task)
             .await
-            .map_err(|_| RuntimeShutdownError::ManagerJoinFailed)
+            .map_err(RuntimeShutdownError::from)
             .and_then(|r| r.map_err(RuntimeShutdownError::from));
         if let Err(error) = &manager {
             tracing::error!(target: "Main", "shutdown manager: {error}");
@@ -1182,7 +1182,7 @@ async fn start_web_overlay(
     shell: &ShellHandle,
     lifecycle: UnboundedReceiver<LifecycleEvent>,
     config: jfn_cef::WebOverlayConfig,
-) -> Result<StartedOverlay, jfn_cef::web_overlay::OverlayStartError> {
+) -> Result<StartedOverlay, StartupError> {
     let manager = crate::manager::jfn_manager_prepare(
         rt,
         platform.live().clone(),
@@ -1203,7 +1203,7 @@ async fn start_web_overlay(
                     .lease()
                     .failed(PlatformError::new("unactivated manager", unreleased));
             }
-            return Err(error);
+            return Err(error.into());
         }
         Err(panic) => {
             if let Err(unreleased) = manager.release().await {
@@ -1214,7 +1214,18 @@ async fn start_web_overlay(
             std::panic::resume_unwind(panic)
         }
     };
-    let manager_task = manager.activate(overlay.clone());
+    let manager_task = match manager.activate(overlay.clone()) {
+        Ok(manager_task) => manager_task,
+        // The browsers are running, and only the manager would have closed them.
+        Err(unmanaged) => {
+            if let Err(error) = overlay.close().await {
+                platform
+                    .lease()
+                    .failed(PlatformError::new("unmanaged web overlay", error));
+            }
+            return Err(unmanaged.into());
+        }
+    };
 
     let frame_driver = platform.platform().cef_host().map_or(Ok(()), |host| {
         host.start_frame_driver(std::sync::Arc::new({
@@ -1264,13 +1275,14 @@ struct Launch {
     backend: PreparedBackend,
     cef: BrowserCef,
     cli: cli::Cli,
+    console: Console,
     opts: StartupOptions,
     version: CefVersion,
-    log_failures: UnboundedReceiver<jfn_logging::LogFailure>,
 }
 
 impl Launch {
     fn start(
+        shutdown: &Shutdown,
         #[cfg(not(target_os = "linux"))] playback: &PlaybackCoordinator,
         #[cfg(not(target_os = "linux"))] router: &Arc<jfn_input::Router>,
         #[cfg(target_os = "macos")] shell: &shell::actor::Channel,
@@ -1313,23 +1325,168 @@ impl Launch {
         jfn_config::settings_load()?;
 
         let opts = StartupOptions::resolve(&cli)?;
-        let log_failures = init_logging(opts.log_file.as_deref(), &opts.log_level, &version)?;
+        let console = init_logging(
+            opts.log_file.as_deref(),
+            &opts.log_level,
+            &version,
+            shutdown.clone(),
+        )?;
         Ok(ControlFlow::Continue(Self {
             #[cfg(not(target_os = "linux"))]
             backend,
             cef,
             cli,
+            console,
             opts,
             version,
-            log_failures,
         }))
     }
 }
 
+/// The failures that end the app. Each is logged as it arrives; one the log
+/// cannot carry is printed on the console.
+struct FailureLog {
+    arriving: UnboundedReceiver<Failure>,
+    /// Held once logging has started.
+    console: Option<Console>,
+    unprinted: Vec<PlatformError>,
+    failed: bool,
+}
+
+impl FailureLog {
+    const fn new(arriving: UnboundedReceiver<Failure>) -> Self {
+        Self {
+            arriving,
+            console: None,
+            unprinted: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// Reports each failure as it arrives, until the app's run has ended and
+    /// every failure sent by then is reported.
+    async fn follow(mut self, mut run_ended: oneshot::Receiver<()>) -> Self {
+        loop {
+            let failure = tokio::select! {
+                biased;
+                Some(failure) = self.arriving.recv() => failure,
+                _ = &mut run_ended => return self,
+            };
+            self.failed = true;
+            match (failure, self.console.take()) {
+                (Failure::Platform(error), console) => {
+                    self.console = console;
+                    tracing::error!(target: "Main", "{error}");
+                }
+                (Failure::Log(error), None) => self.unprinted.push(error),
+                // The console blocks, so it is written off the shared workers.
+                (Failure::Log(error), Some(mut console)) => {
+                    let printing = tokio::task::spawn_blocking(move || {
+                        let printed = writeln!(console, "{error}");
+                        (console, error, printed)
+                    });
+                    match printing.await {
+                        Ok((console, error, printed)) => {
+                            self.console = Some(console);
+                            if let Err(source) = printed {
+                                self.unprinted.push(error);
+                                self.unprinted
+                                    .push(PlatformError::new("log console", source));
+                            }
+                        }
+                        Err(error) => self
+                            .unprinted
+                            .push(PlatformError::new("log console", error)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Logs what arrived after [`Self::follow`] ended, while the log is open.
+    fn log_arrived(&mut self) {
+        while let Ok(failure) = self.arriving.try_recv() {
+            self.failed = true;
+            match failure {
+                Failure::Platform(error) if tracing::dispatcher::has_been_set() => {
+                    tracing::error!(target: "Main", "{error}");
+                }
+                Failure::Platform(error) | Failure::Log(error) => self.unprinted.push(error),
+            }
+        }
+    }
+
+    /// Prints every failure the log did not carry, and says whether any failure
+    /// arrived at all.
+    fn close(&mut self) -> bool {
+        self.arriving.close();
+        while let Ok(Failure::Log(error) | Failure::Platform(error)) = self.arriving.try_recv() {
+            self.failed = true;
+            self.unprinted.push(error);
+        }
+        for error in self.unprinted.drain(..) {
+            let printed = self
+                .console
+                .as_mut()
+                .is_some_and(|console| writeln!(console, "{error}").is_ok());
+            if !printed {
+                eprintln!("{error}");
+            }
+        }
+        self.failed
+    }
+}
+
+impl Drop for FailureLog {
+    /// A panic on the way out still leaves every failure printed.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Runs the app to its end. Any failure reported to [`Shutdown`] makes the exit
+/// code a failure.
+#[must_use]
 pub fn jfn_app_main() -> c_int {
+    let (shutdown, arriving) = Shutdown::new();
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        launch(shutdown, FailureLog::new(arriving))
+    }));
+    let ended = ended.map(|launched| match launched {
+        Ok((code, mut failures)) => {
+            failures.log_arrived();
+            (code, Some(failures))
+        }
+        Err(error) => {
+            tracing::error!(target: "Main", "failure log: {error}");
+            (EXIT_FAILURE, None)
+        }
+    });
+    let log_closed = jfn_logging::jfn_log_shutdown();
+    if let Err(error) = &log_closed {
+        eprintln!("{error}");
+    }
+    match ended {
+        Ok((code, failures)) => {
+            let failed = failures.is_some_and(|mut failures| failures.close());
+            if failed || log_closed.is_err() {
+                EXIT_FAILURE
+            } else {
+                code
+            }
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Builds what the whole app shares, runs the process on its runtime and drops
+/// both. Hands back the failures, so those of the drops are reported too.
+fn launch(
+    shutdown: Shutdown,
+    mut failures: FailureLog,
+) -> Result<(c_int, FailureLog), tokio::task::JoinError> {
     let live = LivePlatform::preparing();
     let (lifecycle, reported_lifecycle) = tokio::sync::mpsc::unbounded_channel();
-    let shutdown = Shutdown::default();
     let playback = PlaybackCoordinator::new(
         live.clone(),
         Lifecycle::new(lifecycle, shutdown.clone()),
@@ -1337,9 +1494,10 @@ pub fn jfn_app_main() -> c_int {
         WindowChanges::new(),
     );
     let router = Arc::new(jfn_input::Router::new(live.clone(), playback.handle()));
-    let shell = shell::actor::Channel::new(live.clone(), shutdown.clone());
+    let shell = shell::actor::Channel::new(shutdown.clone());
 
     let launched = Launch::start(
+        &shutdown,
         #[cfg(not(target_os = "linux"))]
         &playback,
         #[cfg(not(target_os = "linux"))]
@@ -1352,17 +1510,18 @@ pub fn jfn_app_main() -> c_int {
         backend,
         cef,
         cli,
+        console,
         opts,
         version,
-        log_failures,
     } = match launched {
         Ok(ControlFlow::Continue(launch)) => launch,
-        Ok(ControlFlow::Break(code)) => return code,
+        Ok(ControlFlow::Break(code)) => return Ok((code, failures)),
         Err(error) => {
             eprintln!("{error}");
-            return EXIT_FAILURE;
+            return Ok((EXIT_FAILURE, failures));
         }
     };
+    failures.console = Some(console);
     #[cfg(target_os = "linux")]
     match jfn_linux_util::mesa::apply_compression_workarounds(version.major) {
         Ok(applied) => {
@@ -1372,14 +1531,14 @@ pub fn jfn_app_main() -> c_int {
         }
         Err(error) => {
             tracing::error!(target: "Main", "Mesa debug variable: {error}");
-            return EXIT_FAILURE;
+            return Ok((EXIT_FAILURE, failures));
         }
     }
     let metadata = match application_metadata(&version, opts.log_file.as_deref()) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::error!(target: "Main", "application metadata: {error}");
-            return EXIT_FAILURE;
+            return Ok((EXIT_FAILURE, failures));
         }
     };
 
@@ -1390,56 +1549,47 @@ pub fn jfn_app_main() -> c_int {
         Ok(runtime) => runtime,
         Err(e) => {
             tracing::error!(target: "Main", "tokio runtime: {e}");
-            return EXIT_FAILURE;
+            return Ok((EXIT_FAILURE, failures));
         }
     };
-    runtime.spawn(fail_with_logging(live.clone(), log_failures));
     let display_refresh = jfn_gpu_paint::DisplayRefresh::default();
+    let (run_ended, followed) = oneshot::channel();
+    let following = runtime.spawn(failures.follow(followed));
     runtime.block_on(async {
-        #[cfg(target_os = "linux")]
-        let backend = match crate::platform_install::prepare_from_cli(
-            &cli,
-            runtime.handle(),
-            playback.handle(),
-            Arc::clone(&router),
-            display_refresh.clone(),
-        )
-        .await
-        {
-            Ok(backend) => backend,
-            Err(error) => {
-                tracing::error!(target: "Main", "platform startup: {error}");
-                return EXIT_FAILURE;
-            }
-        };
-        let startup = Startup {
-            opts,
-            cef,
-            metadata,
-            live,
-            shutdown,
-            display_refresh,
-            lifecycle: reported_lifecycle,
-            router,
-            shell,
-        };
-        run_process(runtime.handle(), startup, playback, backend).await
+        let code = async {
+            #[cfg(target_os = "linux")]
+            let backend = match crate::platform_install::prepare_from_cli(
+                &cli,
+                runtime.handle(),
+                playback.handle(),
+                Arc::clone(&router),
+                display_refresh.clone(),
+            )
+            .await
+            {
+                Ok(backend) => backend,
+                Err(error) => {
+                    tracing::error!(target: "Main", "platform startup: {error}");
+                    return EXIT_FAILURE;
+                }
+            };
+            let startup = Startup {
+                opts,
+                cef,
+                metadata,
+                live,
+                shutdown,
+                display_refresh,
+                lifecycle: reported_lifecycle,
+                router,
+                shell,
+            };
+            run_process(runtime.handle(), startup, playback, backend).await
+        }
+        .await;
+        drop(run_ended);
+        Ok((code, following.await?))
     })
-}
-
-/// Ends the app with the first failure to write its log.
-async fn fail_with_logging(
-    live: LivePlatform,
-    mut failures: UnboundedReceiver<jfn_logging::LogFailure>,
-) {
-    let Some(error) = failures.recv().await else {
-        return;
-    };
-    let Some(platform) = live.lease() else {
-        eprintln!("{error}");
-        std::process::exit(EXIT_FAILURE);
-    };
-    platform.failed(PlatformError::new("logging", error));
 }
 
 async fn run_process(
@@ -1555,6 +1705,7 @@ async fn run_app(
     let backend = prepared.platform();
     let mut resources = StartupResources {
         services: Services {
+            shutdown: startup.shutdown.clone(),
             fonts: None,
             cleaned: false,
             backend: Some(backend),
@@ -1563,7 +1714,10 @@ async fn run_app(
             settings: None,
             playback: Some(PlaybackCoordination::new(playback, backend)),
         },
-        native: NativeOwner(Some(PreparedNative { prepared })),
+        native: NativeOwner {
+            phase: Some(PreparedNative { prepared }),
+            shutdown: startup.shutdown.clone(),
+        },
     };
     let starting = start_prepared(
         rt,
@@ -1601,24 +1755,19 @@ async fn start_prepared(
     // The process's one GPU device, held from here for the life of the app.
     // It opens before the host prepare so that the GPU instance it creates
     // exists before anything the prepare installs — see `Surfaces::open`.
-    #[cfg(target_os = "linux")]
-    let opened = jfn_gpu_paint::Surfaces::open(display, startup.display_refresh.clone()).await?;
-    #[cfg(not(target_os = "linux"))]
-    let opened = jfn_gpu_paint::Surfaces::open(startup.display_refresh.clone()).await?;
-    let (gpu, mut gpu_failures) = opened;
-    let gpu = Arc::new(gpu);
-    rt.spawn({
-        let live = startup.live.clone();
-        async move {
-            while let Some(error) = gpu_failures.recv().await {
-                let Some(platform) = live.lease() else {
-                    tracing::error!(target: "Main", "GPU device: {error}");
-                    std::process::exit(EXIT_FAILURE);
-                };
-                platform.failed(PlatformError::new("GPU device", error));
-            }
-        }
-    });
+    let gpu_failed = {
+        let shutdown = startup.shutdown.clone();
+        move |error| shutdown.fail(PlatformError::new("GPU device", error))
+    };
+    let gpu = Arc::new(
+        jfn_gpu_paint::Surfaces::open(
+            #[cfg(target_os = "linux")]
+            display,
+            startup.display_refresh.clone(),
+            gpu_failed,
+        )
+        .await?,
+    );
 
     setup_mpv_environment(backend, &gpu)
         .await
@@ -1706,9 +1855,7 @@ async fn start_mpv(
     // Platform init precedes both the shell overlay and `CefInitialize`: the
     // overlay's surface needs the backend's compositor devices, and the
     // connect screen must be on screen while CEF is still starting.
-    let initialized = resources
-        .initialize(&startup.live, rt, startup.shutdown.clone())
-        .await;
+    let initialized = resources.initialize(&startup.live, rt).await;
     let mut resources = match initialized {
         Ok(resources) => resources,
         Err(error) => {
@@ -1790,7 +1937,13 @@ async fn start_initialized(
     // allows it, it runs while the core thread builds the VO and its GPU
     // context instead of after.
     let cef = if backend.cef_init_precedes_mpv_window() {
-        resources.services.cef = Some(initialize_cef(rt, cef, platform, gpu, &opts)?);
+        resources.services.cef = Some(initialize_cef(
+            rt,
+            cef,
+            resources.native.get(),
+            shutdown.clone(),
+            &opts,
+        )?);
         CefStart::Started
     } else {
         CefStart::AfterWindow(cef)
@@ -1919,13 +2072,13 @@ async fn run_with_cef(
         save_settings,
     } = overlay;
     let StartupResources { services, native } = &mut *resources;
+    let native = native.get();
     let InitializedNative {
         backend,
         platform,
         mpv,
         gpu,
-        ..
-    } = native.get();
+    } = native;
     if backend.resolve_window_decorations(jfn_config::configured_window_decorations())
         == WindowDecorations::ServerThemed
     {
@@ -1935,7 +2088,8 @@ async fn run_with_cef(
     }
     let device_profile_json = device_profile(mpv)?;
     if let CefStart::AfterWindow(runtime) = cef {
-        services.cef = Some(initialize_cef(rt, runtime, platform, gpu, opts)?);
+        let shutdown = services.shutdown.clone();
+        services.cef = Some(initialize_cef(rt, runtime, native, shutdown, opts)?);
     }
     let playback = services
         .playback
@@ -1999,11 +2153,10 @@ async fn run_with_cef(
     } else {
         playback.start_producers(instance, mpv, mpv_theme_color)
     };
-    let playback = playback.handle();
     Ok(RunningRuntime {
+        playback: playback.handle(),
         resources,
         manager_task,
-        playback,
         _overlay: overlay,
     }
     .run(frame_driver, ingestion)
@@ -2017,7 +2170,7 @@ mod lifecycle_tests {
     fn fatal_boot_event_is_failure_and_only_requested_cancellation_succeeds() -> std::io::Result<()>
     {
         let (lifecycle, _events) = tokio::sync::mpsc::unbounded_channel();
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let playback = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(lifecycle, shutdown.clone()),
@@ -2050,7 +2203,10 @@ mod lifecycle_tests {
             }
         }
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut owner = NativeOwner(Some(Fake(calls.clone())));
+        let mut owner = NativeOwner {
+            phase: Some(Fake(calls.clone())),
+            shutdown: Shutdown::new().0,
+        };
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
         assert!(rt.block_on(owner.cleanup()).is_ok());
         assert!(rt.block_on(owner.cleanup()).is_ok());
@@ -2079,8 +2235,11 @@ mod lifecycle_tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rt.block_on(async {
                     let mut owner = StartupResources {
-                        services: Services::spent(),
-                        native: NativeOwner(Some(Fake(captured))),
+                        services: Services::spent(Shutdown::new().0),
+                        native: NativeOwner {
+                            phase: Some(Fake(captured)),
+                            shutdown: Shutdown::new().0,
+                        },
                     };
                     let outcome = caught(injected()).await;
                     owner.leave(outcome).await

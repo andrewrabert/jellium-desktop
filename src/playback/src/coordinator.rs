@@ -71,6 +71,11 @@ pub enum CoordinatorError {
     Worker(#[source] JoinError),
     #[error("the playback delivery thread panicked")]
     DeliveryPanicked,
+    #[error("{delivery}; {worker}")]
+    DeliveryAndWorker {
+        delivery: Box<Self>,
+        worker: Box<Self>,
+    },
 }
 
 struct Shared {
@@ -241,10 +246,10 @@ impl PlaybackCoordinator {
         self.start(rt)?;
         let playback = self.handle();
         self.window_subscription = Some(self.shared.window_changes.subscribe(move || {
-            if let Err(error) = playback.reconcile_window_mode()
-                && let Some(lease) = playback.platform().lease()
-            {
-                lease.failed(PlatformError::new("window mode", error));
+            if let Err(error) = playback.reconcile_window_mode() {
+                playback
+                    .shutdown()
+                    .fail(PlatformError::new("window mode", error));
             }
         }));
         Ok(())
@@ -297,7 +302,14 @@ impl PlaybackCoordinator {
         let delivery = delivery
             .join()
             .unwrap_or(Err(CoordinatorError::DeliveryPanicked));
-        delivery.and(worker)
+        match (delivery, worker) {
+            (Ok(()), worker) => worker,
+            (delivery, Ok(())) => delivery,
+            (Err(delivery), Err(worker)) => Err(CoordinatorError::DeliveryAndWorker {
+                delivery: Box::new(delivery),
+                worker: Box::new(worker),
+            }),
+        }
     }
 
     /// Close the input queue: the worker drains what was accepted and ends,
@@ -508,7 +520,7 @@ mod tests {
 
     #[test]
     fn dispatch_allows_registration_for_the_next_batch_and_preserves_order() {
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let coord = Arc::new(PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),
@@ -577,7 +589,7 @@ mod tests {
     #[test]
     fn a_failed_action_stops_the_coordinator_with_its_error() {
         let rt = runtime();
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let mut coord = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),
@@ -604,7 +616,7 @@ mod tests {
 
     #[test]
     fn dispatch_prunes_subscribers_whose_receiver_is_gone() {
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let coord = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),
@@ -625,7 +637,7 @@ mod tests {
     #[test]
     fn stop_drains_accepted_inputs_with_live_producer_handles() {
         let rt = runtime();
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let mut coord = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),
@@ -649,7 +661,7 @@ mod tests {
 
     #[test]
     fn snapshot_starts_fresh() {
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let coord = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),
@@ -665,7 +677,7 @@ mod tests {
     #[test]
     fn worker_updates_snapshot_after_input() {
         let rt = runtime();
-        let shutdown = Shutdown::default();
+        let shutdown = Shutdown::new().0;
         let mut coord = PlaybackCoordinator::new(
             LivePlatform::preparing(),
             Lifecycle::new(unbounded_channel().0, shutdown.clone()),

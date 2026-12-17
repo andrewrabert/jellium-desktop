@@ -13,7 +13,6 @@ crate-type = ["rlib"]
 memchr = "2"
 parking_lot.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "std",
@@ -30,7 +29,7 @@ tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "macros", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

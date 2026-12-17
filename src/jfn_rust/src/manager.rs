@@ -21,6 +21,8 @@ pub enum ManagerError {
     CloseDelivery(#[from] jfn_cef::CloseDeliveryError),
     #[error("the shutdown manager task panicked")]
     TaskPanicked,
+    #[error("the shutdown manager task ended before it was given the web overlay")]
+    EndedBeforeActivation,
     #[error("web overlay visibility: {0}")]
     Visibility(#[from] jfn_cef::UiTaskRejected),
     #[error("web overlay visibility: {visibility}; {close}")]
@@ -33,29 +35,22 @@ pub enum ManagerError {
 /// Starts the task before any browser exists; it waits for the overlay
 /// before entering application code.
 pub struct PreparedManager {
-    sender: Option<oneshot::Sender<jfn_cef::WebOverlay>>,
-    worker: Option<JoinHandle<Result<(), ManagerError>>>,
+    sender: oneshot::Sender<jfn_cef::WebOverlay>,
+    worker: JoinHandle<Result<(), ManagerError>>,
 }
 impl PreparedManager {
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the manager's sender was already taken; `activate` consumes
-    /// the manager, so this does not happen.
-    #[allow(clippy::expect_used)] // Each field is consumed exactly once here or in Drop.
-    #[must_use]
+    /// Returns [`ManagerError::EndedBeforeActivation`] when the task ended
+    /// before it could take the overlay.
     pub fn activate(
-        mut self,
+        self,
         overlay: jfn_cef::WebOverlay,
-    ) -> JoinHandle<Result<(), ManagerError>> {
-        // The task only waits for this value before entering application code.
+    ) -> Result<JoinHandle<Result<(), ManagerError>>, ManagerError> {
         self.sender
-            .take()
-            .expect("unactivated manager")
             .send(overlay)
-            .unwrap_or_else(|_| {
-                unreachable!("prepared manager receiver cannot exit before activation")
-            });
-        self.worker.take().expect("unactivated manager")
+            .map_err(|_unmanaged| ManagerError::EndedBeforeActivation)?;
+        Ok(self.worker)
     }
 
     /// Ends a manager that will not be activated: the task has ended once this
@@ -64,12 +59,9 @@ impl PreparedManager {
     /// # Errors
     ///
     /// Returns a [`ManagerError`] when the task failed or panicked.
-    pub async fn release(mut self) -> Result<(), ManagerError> {
-        self.sender.take();
-        match self.worker.take() {
-            Some(worker) => worker.await.unwrap_or(Err(ManagerError::TaskPanicked)),
-            None => Ok(()),
-        }
+    pub async fn release(self) -> Result<(), ManagerError> {
+        drop(self.sender);
+        self.worker.await.unwrap_or(Err(ManagerError::TaskPanicked))
     }
 }
 /// A manager dropped unactivated drops its sender, which ends the task before
@@ -99,10 +91,7 @@ pub fn jfn_manager_prepare(
         }
         ended
     });
-    PreparedManager {
-        sender: Some(sender),
-        worker: Some(worker),
-    }
+    PreparedManager { sender, worker }
 }
 
 /// Forwards the shutdown wake into mpv while startup owns event ingestion.
@@ -224,18 +213,16 @@ mod tests {
     fn dropping_unactivated_manager_ends_its_task_before_the_loop() -> std::io::Result<()> {
         let rt = runtime()?;
         let (_lifecycle, events) = tokio::sync::mpsc::unbounded_channel();
-        let mut manager = jfn_manager_prepare(
+        let PreparedManager { sender, worker } = jfn_manager_prepare(
             rt.handle(),
             jfn_platform_abi::LivePlatform::preparing(),
             events,
-            Shutdown::default(),
+            Shutdown::new().0,
         );
-        let worker = manager.worker.take();
         // There is no installed platform or CEF session in this unit test.
         // Entering manager_loop or its wake callback would violate that setup.
-        drop(manager);
-        let ended = worker.map(|worker| rt.block_on(worker));
-        assert!(matches!(ended, Some(Ok(Ok(())))));
+        drop(sender);
+        assert!(matches!(rt.block_on(worker), Ok(Ok(()))));
         Ok(())
     }
 

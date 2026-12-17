@@ -34,6 +34,8 @@ impl cef::ImplV8Handler for NativeHandlerBuilder {
         // Use current V8 context's frame so the message is associated
         // with the frame that executed the JS call.
         let Some(frame) = v8_context_get_current_context().and_then(|ctx| ctx.frame()) else {
+            // Only a frame can send the browser process a message.
+            eprintln!("renderer: CEF called a native function outside every frame");
             std::process::exit(libc::EXIT_FAILURE);
         };
         let Some(msg_name) = name else {

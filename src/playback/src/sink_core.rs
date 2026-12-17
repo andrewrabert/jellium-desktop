@@ -101,7 +101,7 @@ impl PositionThrottle {
 // =====================================================================
 
 mod harness {
-    use jfn_platform_abi::PlatformError;
+    use jfn_platform_abi::{DetachError, PlatformError};
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
 
@@ -157,7 +157,7 @@ mod harness {
     /// `build` sets up the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
     /// created there). `events` is the sink's own coordinator subscription.
-    /// A sink that fails while running requests `shutdown`;
+    /// A sink that fails while running requests `shutdown`, and
     /// [`RunningSink::stop`] returns why.
     ///
     /// # Errors
@@ -214,7 +214,11 @@ mod harness {
         let mut sink = build()?;
         let consumed = runtime.block_on(consume(&mut sink, events, stop));
         let released = sink.teardown();
-        consumed.and(released)
+        DetachError::first([
+            consumed.map_err(|e| DetachError::new("delivery", e)),
+            released.map_err(|e| DetachError::new("release", e)),
+        ])
+        .map_err(|e| PlatformError::new("media session", e))
     }
 
     async fn consume<S: QueuedSink>(

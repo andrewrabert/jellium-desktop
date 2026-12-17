@@ -5,7 +5,8 @@
 
 use crate::cef_object::CefObject;
 use cef::*;
-use jfn_platform_abi::PlatformError;
+use jfn_platform_abi::{LivePlatform, PlatformError};
+use jfn_playback::Shutdown;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -82,32 +83,42 @@ impl From<&mut Browser> for BrowserId {
     }
 }
 
+/// The process an app object was made in.
+#[derive(Clone)]
+pub enum HostProcess {
+    Browser {
+        platform: LivePlatform,
+        shutdown: Shutdown,
+        switches: Vec<PendingSwitch>,
+    },
+    /// Chromium started it and runs it to its end. Nothing in it can reach the
+    /// browser process's shutdown.
+    Subprocess,
+}
+
 #[derive(Clone)]
 pub struct JfnApp {
-    platform: jfn_platform_abi::LivePlatform,
-    switches: Vec<PendingSwitch>,
+    process: HostProcess,
     renderer: Arc<RendererState>,
 }
 
 impl JfnApp {
-    pub fn new(platform: jfn_platform_abi::LivePlatform, switches: Vec<PendingSwitch>) -> Self {
+    pub fn new(process: HostProcess) -> Self {
         Self {
-            platform,
-            switches,
+            process,
             renderer: Arc::new(RendererState::default()),
         }
     }
 
     fn failed(&self, error: PlatformError) {
-        if let Some(platform) = self.platform.lease() {
-            platform.failed(error);
-        } else {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Error,
-                &error.to_string(),
-            );
-            std::process::exit(libc::EXIT_FAILURE);
+        match &self.process {
+            HostProcess::Browser { shutdown, .. } => shutdown.fail(error),
+            // CEF's callback returns nothing, and Chromium may end the process
+            // without returning from `CefExecuteProcess`.
+            HostProcess::Subprocess => {
+                eprintln!("{error}");
+                std::process::exit(libc::EXIT_FAILURE);
+            }
         }
     }
 }
@@ -183,8 +194,8 @@ impl cef::ImplApp for JfnAppBuilder {
             DISABLED_FEATURES.iter().map(|f| (*f).to_string()).collect();
 
         let is_browser_process = process_type.and_then(CefString::as_slice).is_none();
-        if is_browser_process {
-            for sw in &self.inner.switches {
+        if is_browser_process && let HostProcess::Browser { switches, .. } = &self.inner.process {
+            for sw in switches {
                 match (sw.name.as_str(), sw.value.as_deref()) {
                     ("disable-features", Some(v)) => {
                         disable_features.extend(split_features(v));
@@ -282,13 +293,16 @@ impl cef::ImplBrowserProcessHandler for BphBuilder {
             jfn_logging::Level::Info,
             "CEF context initialized",
         );
-        if let Err(e) = crate::resource::register(self.app.platform.clone()) {
-            self.app.failed(PlatformError::new("embedded resources", e));
+        if let HostProcess::Browser { shutdown, .. } = &self.app.process
+            && let Err(e) = crate::resource::register(shutdown.clone())
+        {
+            shutdown.fail(PlatformError::new("embedded resources", e));
         }
     }
 
     fn on_schedule_message_pump_work(&self, delay_ms: i64) {
-        if let Some(platform) = self.app.platform.lease()
+        if let HostProcess::Browser { platform, .. } = &self.app.process
+            && let Some(platform) = platform.lease()
             && let Some(host) = platform.cef_host()
         {
             host.pump_schedule(delay_ms);
@@ -593,17 +607,17 @@ fn popup_options_message(frame: &Frame) -> Result<ProcessMessage, PopupOptionsEr
 }
 
 pub fn report_failure(frame: &Frame, failure: &str) {
-    let Some(mut message) =
-        process_message_create(Some(&CefString::from(crate::ipc::RENDERER_FAILED)))
-    else {
+    let message = process_message_create(Some(&CefString::from(crate::ipc::RENDERER_FAILED)))
+        .filter(|message| {
+            message.argument_list().is_some_and(|args| {
+                CefBool::from(args.set_string(0, Some(&CefString::from(failure)))) == CefBool::True
+            })
+        });
+    // The message is the renderer's only way to the browser process.
+    let Some(mut message) = message else {
+        eprintln!("renderer: {failure}; CEF could not create the message that reports it");
         std::process::exit(libc::EXIT_FAILURE);
     };
-    let Some(args) = message.argument_list() else {
-        std::process::exit(libc::EXIT_FAILURE);
-    };
-    if CefBool::from(args.set_string(0, Some(&CefString::from(failure)))) == CefBool::False {
-        std::process::exit(libc::EXIT_FAILURE);
-    }
     frame.send_process_message(
         ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
         Some(&mut message),

@@ -7,10 +7,8 @@ use std::io;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 
-use jfn_platform_abi::DetachError;
+use jfn_platform_abi::PlatformError;
 use jfn_playback::Shutdown;
-use parking_lot::Mutex;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Before launching `xdg-open`, determine how to handle the `WAYLAND_DISPLAY` environment variable.
 #[derive(Clone, Copy)]
@@ -31,23 +29,15 @@ pub enum XdgOpenError {
     Exit(ExitStatus),
 }
 
-pub struct XdgOpen {
-    failures: UnboundedSender<XdgOpenError>,
-    failed: Mutex<UnboundedReceiver<XdgOpenError>>,
-    shutdown: Shutdown,
-}
+pub struct XdgOpen(Shutdown);
 
 impl XdgOpen {
-    /// An `xdg-open` that does not open its target requests `shutdown`;
-    /// [`XdgOpen::finish`] returns why.
+    /// An `xdg-open` that does not open its target ends the app through
+    /// `shutdown`. Nothing awaits one that is still running when the app ends:
+    /// it may run for as long as the program it opened.
     #[must_use]
-    pub fn new(shutdown: Shutdown) -> Self {
-        let (failures, failed) = unbounded_channel();
-        Self {
-            failures,
-            failed: Mutex::new(failed),
-            shutdown,
-        }
+    pub const fn new(shutdown: Shutdown) -> Self {
+        Self(shutdown)
     }
 
     /// # Errors
@@ -67,16 +57,6 @@ impl XdgOpen {
     ) -> io::Result<()> {
         let display = wayland_display.map_or(WaylandDisplay::Unset, WaylandDisplay::Set);
         self.spawn(target.as_ref(), display)
-    }
-
-    /// # Errors
-    /// Fails with every `xdg-open` that did not open its target.
-    pub fn finish(&self) -> Result<(), DetachError> {
-        let mut failed = self.failed.lock();
-        DetachError::first(
-            std::iter::from_fn(|| failed.try_recv().ok())
-                .map(|error| Err(DetachError::new("opening a link", error))),
-        )
     }
 
     fn spawn(&self, target: &OsStr, wayland_display: WaylandDisplay<'_>) -> io::Result<()> {
@@ -100,8 +80,7 @@ impl XdgOpen {
 
         // spawn the process
         let mut child = command.spawn()?;
-        let failures = self.failures.clone();
-        let shutdown = self.shutdown.clone();
+        let shutdown = self.0.clone();
         // xdg-open exits quickly after daemonizing the real handler; reap it.
         thread::Builder::new()
             .name("jfn-xdg-open".into())
@@ -111,11 +90,7 @@ impl XdgOpen {
                     Ok(status) => XdgOpenError::Exit(status),
                     Err(error) => XdgOpenError::Wait(error),
                 };
-                if let Err(unowned) = failures.send(error) {
-                    tracing::error!("{}", unowned.0);
-                    std::process::exit(1);
-                }
-                shutdown.request();
+                shutdown.fail(PlatformError::new("opening a link", error));
             })?;
         Ok(())
     }
