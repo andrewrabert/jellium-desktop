@@ -29,6 +29,9 @@ const EGL_LINUX_DRM_FOURCC_EXT: egl::Int = 0x3271;
 const EGL_DMA_BUF_PLANE0_FD_EXT: egl::Int = 0x3272;
 const EGL_DMA_BUF_PLANE0_OFFSET_EXT: egl::Int = 0x3273;
 const EGL_DMA_BUF_PLANE0_PITCH_EXT: egl::Int = 0x3274;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: egl::Int = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: egl::Int = 0x3444;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 type GbmDevice = c_void;
 type GbmBo = c_void;
@@ -39,6 +42,19 @@ type FnGbmBoCreate = unsafe extern "C" fn(*mut GbmDevice, u32, u32, u32, u32) ->
 type FnGbmBoDestroy = unsafe extern "C" fn(*mut GbmBo);
 type FnGbmBoGetFd = unsafe extern "C" fn(*mut GbmBo) -> c_int;
 type FnGbmBoGetStride = unsafe extern "C" fn(*mut GbmBo) -> u32;
+type FnGbmBoGetModifier = unsafe extern "C" fn(*mut GbmBo) -> u64;
+type FnGbmBoGetPlaneCount = unsafe extern "C" fn(*mut GbmBo) -> c_int;
+type FnGbmBoCreateWithModifiers =
+    unsafe extern "C" fn(*mut GbmDevice, u32, u32, u32, *const u64, c_uint) -> *mut GbmBo;
+/// `(dpy, format, max, modifiers, external_only, num)`
+type FnEglQueryDmaBufModifiers = unsafe extern "C" fn(
+    egl::EGLDisplay,
+    egl::Int,
+    egl::Int,
+    *mut u64,
+    *mut c_uint,
+    *mut egl::Int,
+) -> c_uint;
 
 type FnGlGenTextures = unsafe extern "C" fn(c_int, *mut c_uint);
 type FnGlBindTexture = unsafe extern "C" fn(c_uint, c_uint);
@@ -218,15 +234,7 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
         return Err("gbm_create_device failed".into());
     }
 
-    let bo = unsafe {
-        (gbm.bo_create)(
-            device,
-            64,
-            64,
-            DrmFourcc::Argb8888 as u32,
-            GBM_BO_USE_RENDERING,
-        )
-    };
+    let bo = create_probe_bo(&gbm, device, &render_modifiers(egl, display));
     if bo.is_null() {
         unsafe { (gbm.device_destroy)(device) };
         return Err("gbm_bo_create ARGB8888 failed".into());
@@ -235,11 +243,18 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     let raw_dmabuf_fd = unsafe { (gbm.bo_get_fd)(bo) };
     let dmabuf_fd = (raw_dmabuf_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw_dmabuf_fd) });
     let stride = unsafe { (gbm.bo_get_stride)(bo) };
+    // The import passes plane 0 only, so a modifier is only meaningful for a
+    // single-plane BO; otherwise import implicitly, as before.
+    let modifier = if unsafe { (gbm.bo_get_plane_count)(bo) } == 1 {
+        unsafe { (gbm.bo_get_modifier)(bo) }
+    } else {
+        DRM_FORMAT_MOD_INVALID
+    };
 
     let result = dmabuf_fd.as_ref().map_or_else(
         || Err("gbm_bo_get_fd failed".to_string()),
         |dmabuf_fd| {
-            let img_attrs: [egl::Int; 13] = [
+            let mut img_attrs: Vec<egl::Int> = vec![
                 khronos_egl::WIDTH,
                 64,
                 khronos_egl::HEIGHT,
@@ -252,8 +267,9 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                 0,
                 EGL_DMA_BUF_PLANE0_PITCH_EXT,
                 stride.cast_signed(),
-                khronos_egl::NONE,
             ];
+            img_attrs.extend(modifier_attrs(modifier));
+            img_attrs.push(khronos_egl::NONE);
             let image = unsafe {
                 create_image(
                     display.as_ptr(),
@@ -306,6 +322,9 @@ struct GbmFns {
     bo_destroy: FnGbmBoDestroy,
     bo_get_fd: FnGbmBoGetFd,
     bo_get_stride: FnGbmBoGetStride,
+    bo_get_modifier: FnGbmBoGetModifier,
+    bo_get_plane_count: FnGbmBoGetPlaneCount,
+    bo_create_with_modifiers: Option<FnGbmBoCreateWithModifiers>,
 }
 
 impl GbmFns {
@@ -320,9 +339,109 @@ impl GbmFns {
                 bo_destroy: *lib.get::<FnGbmBoDestroy>(b"gbm_bo_destroy\0").ok()?,
                 bo_get_fd: *lib.get::<FnGbmBoGetFd>(b"gbm_bo_get_fd\0").ok()?,
                 bo_get_stride: *lib.get::<FnGbmBoGetStride>(b"gbm_bo_get_stride\0").ok()?,
+                bo_get_modifier: *lib
+                    .get::<FnGbmBoGetModifier>(b"gbm_bo_get_modifier\0")
+                    .ok()?,
+                bo_get_plane_count: *lib
+                    .get::<FnGbmBoGetPlaneCount>(b"gbm_bo_get_plane_count\0")
+                    .ok()?,
+                bo_create_with_modifiers: lib
+                    .get::<FnGbmBoCreateWithModifiers>(b"gbm_bo_create_with_modifiers\0")
+                    .ok()
+                    .map(|f| *f),
             })
         }
     }
+}
+
+/// `EGL_DMA_BUF_PLANE0_MODIFIER_{LO,HI}_EXT` for `modifier`, or nothing when
+/// it is `DRM_FORMAT_MOD_INVALID`. NVIDIA rejects a tiled BO imported without
+/// its modifier (`GL_INVALID_OPERATION` on bind), so it has to be explicit.
+fn modifier_attrs(modifier: u64) -> Vec<egl::Int> {
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Vec::new();
+    }
+    let [l0, l1, l2, l3, h0, h1, h2, h3] = modifier.to_le_bytes();
+    vec![
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        egl::Int::from_le_bytes([l0, l1, l2, l3]),
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        egl::Int::from_le_bytes([h0, h1, h2, h3]),
+    ]
+}
+
+/// Allocates the 64x64 ARGB8888 probe BO with the modifiers EGL can render
+/// to. Inside the app process a plain `gbm_bo_create` comes back LINEAR on
+/// NVIDIA, which its EGL won't bind as a texture. A multi-plane result (Mesa
+/// picks compressed DCC/CCS modifiers first) is discarded, since the probe
+/// imports plane 0 only. Falls back to the implicit-modifier allocation when
+/// the list or the entry point is unavailable or that allocation is unusable.
+fn create_probe_bo(gbm: &GbmFns, device: *mut GbmDevice, mods: &[u64]) -> *mut GbmBo {
+    let format = DrmFourcc::Argb8888 as u32;
+    let mut with_modifiers = if let Some(create) = gbm.bo_create_with_modifiers
+        && let Ok(count) = c_uint::try_from(mods.len())
+        && count > 0
+    {
+        unsafe { create(device, 64, 64, format, mods.as_ptr(), count) }
+    } else {
+        ptr::null_mut()
+    };
+    if !with_modifiers.is_null() && unsafe { (gbm.bo_get_plane_count)(with_modifiers) } != 1 {
+        unsafe { (gbm.bo_destroy)(with_modifiers) };
+        with_modifiers = ptr::null_mut();
+    }
+    if with_modifiers.is_null() {
+        unsafe { (gbm.bo_create)(device, 64, 64, format, GBM_BO_USE_RENDERING) }
+    } else {
+        with_modifiers
+    }
+}
+
+/// ARGB8888 modifiers the EGL display can render to, `external_only` ones
+/// dropped. Empty when `EGL_EXT_image_dma_buf_import_modifiers` is missing.
+fn render_modifiers(egl: &egl::Egl, display: egl::Display) -> Vec<u64> {
+    let Ok(query) = get_gl::<FnEglQueryDmaBufModifiers>(egl, "eglQueryDmaBufModifiersEXT") else {
+        return Vec::new();
+    };
+    let format = DrmFourcc::Argb8888 as egl::Int;
+    let dpy = display.as_ptr();
+    let mut count: egl::Int = 0;
+    let ok = unsafe {
+        query(
+            dpy,
+            format,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut count,
+        )
+    };
+    let Ok(len) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    if ok == 0 || len == 0 {
+        return Vec::new();
+    }
+    let mut mods = vec![0u64; len];
+    let mut external_only: Vec<c_uint> = vec![0; len];
+    let ok = unsafe {
+        query(
+            dpy,
+            format,
+            count,
+            mods.as_mut_ptr(),
+            external_only.as_mut_ptr(),
+            &raw mut count,
+        )
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    mods.truncate(usize::try_from(count).unwrap_or_default());
+    mods.into_iter()
+        .zip(external_only)
+        .filter_map(|(m, ext)| (ext == 0).then_some(m))
+        .collect()
 }
 
 fn find_drm_node(egl: &egl::Egl, display: egl::Display) -> Option<OwnedFd> {
@@ -359,4 +478,27 @@ fn get_gl<T>(egl: &egl::Egl, name: &str) -> Result<T, String> {
     egl.get_proc_address(name)
         .map(|p| unsafe { std::mem::transmute_copy::<extern "system" fn(), T>(&p) })
         .ok_or_else(|| format!("missing {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_attrs_split_lo_hi() {
+        // NVIDIA block-linear modifier seen on an RTX 4080.
+        assert_eq!(
+            modifier_attrs(0x0300_0000_0060_6013),
+            vec![
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                0x0060_6013,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+                0x0300_0000,
+            ]
+        );
+        assert_eq!(
+            modifier_attrs(DRM_FORMAT_MOD_INVALID),
+            Vec::<egl::Int>::new()
+        );
+    }
 }
