@@ -40,8 +40,6 @@ impl Dbus {
         }
     }
 
-    /// Either task failing requests the app's shutdown.
-    ///
     /// # Errors
     /// Fails when they were started before.
     pub fn start(&self, rt: &Handle) -> Result<(), DbusError> {
@@ -55,13 +53,10 @@ impl Dbus {
             mpris,
             inhibit,
             mpris_subscribed: false,
-            mpris_task: rt.spawn({
-                let shutdown = self.shutdown.clone();
-                async move {
-                    service::run(mpris_work)
-                        .await
-                        .inspect_err(|_| shutdown.request())
-                }
+            mpris_task: rt.spawn(async move {
+                service::run(mpris_work)
+                    .await
+                    .inspect_err(|error| tracing::error!("MPRIS service: {error}"))
             }),
             inhibit_task: rt.spawn({
                 let shutdown = self.shutdown.clone();
