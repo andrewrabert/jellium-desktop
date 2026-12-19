@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
         };
         let version_full = if !version.contains('-') || git_hash.is_empty() {
-            version.clone()
+            version
         } else if dirty {
             format!("{version}+{git_hash}-dirty")
         } else {
@@ -140,7 +140,7 @@ fn git_info(repo_root: &std::path::Path) -> Result<(String, bool), Box<dyn std::
     Ok((hash, repo.is_dirty()?))
 }
 
-/// Re-run when HEAD moves. git_dir holds HEAD; common_dir holds refs/packed-refs
+/// Re-run when HEAD moves. `git_dir` holds HEAD; `common_dir` holds refs/packed-refs
 /// (they differ under a linked worktree).
 #[cfg(target_os = "windows")]
 fn track_git_refs(repo_root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
