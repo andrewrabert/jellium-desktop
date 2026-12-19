@@ -37,8 +37,7 @@ pub(crate) fn start(
     playback: CoordinatorHandle,
 ) -> Result<RunningSink, PlatformError> {
     let events = playback.subscribe_events();
-    let shutdown = playback.shutdown().clone();
-    sink_core::run_sink("windows-sink", events, shutdown, move || {
+    sink_core::run_sink("windows-sink", events, move || {
         Ok(WindowsSink {
             smtc: init_smtc(hwnd_raw, &playback)
                 .map_err(|e| PlatformError::new("SMTC initialization", e))?,

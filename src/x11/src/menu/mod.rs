@@ -25,7 +25,6 @@ use jfn_platform_abi::{
     MenuOutcome, MenuPaint, MenuPlacement, MenuRequest, MenuShutdownError, PhysicalSize,
     PopupSurface, Unrepresentable, WindowBasis, WindowPoint,
 };
-use jfn_playback::Shutdown;
 
 use crate::conn_source::{X11Source, X11SourceError};
 use crate::shm::{ShmError, shm_alloc, shm_free};
@@ -106,26 +105,22 @@ impl X11MenuHost {
         &self,
         host: Arc<HostServices>,
         paint: Arc<PaintServices>,
-        shutdown: &Shutdown,
     ) -> Result<(), MenuStartError> {
         let (ops, mut queued) = unbounded_channel::<Op>();
         let popup = Arc::new(X11PopupSurface {
             tx: Mutex::new(Some(ops)),
             host: Arc::clone(&host),
-            shutdown: shutdown.clone(),
         });
         let engine = Arc::new(SoftwareMenu::spawn(
-            Arc::clone(&popup) as Arc<dyn PopupSurface>,
-            shutdown.clone(),
+            Arc::clone(&popup) as Arc<dyn PopupSurface>
         )?);
         let thread = std::thread::Builder::new()
             .name("jfn-x11-menu".into())
             .spawn({
                 let (popup, engine) = (Arc::clone(&popup), Arc::clone(&engine));
-                let shutdown = shutdown.clone();
                 move || {
                     let ended = popup_thread(&mut queued, host, paint, &engine)
-                        .inspect_err(|_| shutdown.request());
+                        .inspect_err(|error| tracing::error!(%error, "X11 popup worker failed"));
                     popup.close(queued, &engine);
                     ended
                 }
@@ -193,14 +188,13 @@ struct X11PopupSurface {
     /// `None` once the popup thread takes no more work.
     tx: Mutex<Option<UnboundedSender<Op>>>,
     host: Arc<HostServices>,
-    shutdown: Shutdown,
 }
 
 impl X11PopupSurface {
     fn send(&self, op: Op) {
         let sent = self.tx.lock().as_ref().map(|tx| tx.send(op));
         if !matches!(sent, Some(Ok(()))) {
-            self.shutdown.request();
+            tracing::error!("X11 popup worker unavailable");
         }
     }
 

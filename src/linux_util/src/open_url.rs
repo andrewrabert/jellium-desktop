@@ -7,9 +7,6 @@ use std::io;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 
-use jfn_platform_abi::PlatformError;
-use jfn_playback::Shutdown;
-
 /// Before launching `xdg-open`, determine how to handle the `WAYLAND_DISPLAY` environment variable.
 #[derive(Clone, Copy)]
 enum WaylandDisplay<'a> {
@@ -29,21 +26,13 @@ pub enum XdgOpenError {
     Exit(ExitStatus),
 }
 
-pub struct XdgOpen(Shutdown);
+pub struct XdgOpen;
 
 impl XdgOpen {
-    /// An `xdg-open` that does not open its target ends the app through
-    /// `shutdown`. Nothing awaits one that is still running when the app ends:
-    /// it may run for as long as the program it opened.
-    #[must_use]
-    pub const fn new(shutdown: Shutdown) -> Self {
-        Self(shutdown)
-    }
-
     /// # Errors
     /// Fails when `xdg-open` or the thread awaiting it cannot be started.
     pub fn open(&self, target: impl AsRef<OsStr>) -> io::Result<()> {
-        self.spawn(target.as_ref(), WaylandDisplay::Inherit)
+        Self::spawn(target.as_ref(), WaylandDisplay::Inherit)
     }
 
     /// Open the given URL using `xdg-open`, with optional control over the `WAYLAND_DISPLAY` environment variable.
@@ -56,10 +45,10 @@ impl XdgOpen {
         wayland_display: Option<&str>,
     ) -> io::Result<()> {
         let display = wayland_display.map_or(WaylandDisplay::Unset, WaylandDisplay::Set);
-        self.spawn(target.as_ref(), display)
+        Self::spawn(target.as_ref(), display)
     }
 
-    fn spawn(&self, target: &OsStr, wayland_display: WaylandDisplay<'_>) -> io::Result<()> {
+    fn spawn(target: &OsStr, wayland_display: WaylandDisplay<'_>) -> io::Result<()> {
         let mut command = Command::new("xdg-open");
         command
             .arg(target)
@@ -80,7 +69,6 @@ impl XdgOpen {
 
         // spawn the process
         let mut child = command.spawn()?;
-        let shutdown = self.0.clone();
         // xdg-open exits quickly after daemonizing the real handler; reap it.
         thread::Builder::new()
             .name("jfn-xdg-open".into())
@@ -90,7 +78,7 @@ impl XdgOpen {
                     Ok(status) => XdgOpenError::Exit(status),
                     Err(error) => XdgOpenError::Wait(error),
                 };
-                shutdown.fail(PlatformError::new("opening a link", error));
+                tracing::error!("opening a link: {error}");
             })?;
         Ok(())
     }

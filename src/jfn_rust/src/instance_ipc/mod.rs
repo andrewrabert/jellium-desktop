@@ -8,7 +8,6 @@ use interprocess::local_socket::tokio::{Listener as SocketListener, Stream as So
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name as SocketName, ToFsName};
 use jfn_paths::Directories;
 use jfn_platform_abi::Instance;
-use jfn_playback::Shutdown;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -105,32 +104,31 @@ impl Listener {
         directories: &Directories,
         instance: &Instance,
         handle: fn(&Req) -> Resp,
-        shutdown: Shutdown,
     ) -> Start
     where
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
     {
         match Name::for_instance(directories, instance) {
-            Ok(name) => Self::create(&name, handle, shutdown).await,
+            Ok(name) => Self::create(&name, handle).await,
             Err(e) => Start::Failed(e),
         }
     }
 
-    async fn create<Req, Resp>(name: &Name, handle: fn(&Req) -> Resp, shutdown: Shutdown) -> Start
+    async fn create<Req, Resp>(name: &Name, handle: fn(&Req) -> Resp) -> Start
     where
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
     {
         match Self::make(name, false) {
-            Ok(listener) => Self::spawn(listener, handle, shutdown),
+            Ok(listener) => Self::spawn(listener, handle),
             Err(held) if name_held(&held) => match Self::probe(name).await {
                 Probe::AlreadyRunning => Start::AlreadyRunning,
                 // Windows ignores `try_overwrite`, so this re-bind is the
                 // second opinion that turns a genuine denial back into the
                 // denial itself.
                 Probe::Vacant => match Self::make(name, true) {
-                    Ok(listener) => Self::spawn(listener, handle, shutdown),
+                    Ok(listener) => Self::spawn(listener, handle),
                     Err(e) => Start::Failed(e),
                 },
                 Probe::Failed(e) => Start::Failed(e),
@@ -159,11 +157,7 @@ impl Listener {
         }
     }
 
-    fn spawn<Req, Resp>(
-        listener: SocketListener,
-        handle: fn(&Req) -> Resp,
-        shutdown: Shutdown,
-    ) -> Start
+    fn spawn<Req, Resp>(listener: SocketListener, handle: fn(&Req) -> Resp) -> Start
     where
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
@@ -171,8 +165,8 @@ impl Listener {
         let (listening, closed) = oneshot::channel();
         let accept = tokio::spawn(async move {
             let ended = accept_loop(listener, handle, closed).await;
-            if ended.is_err() {
-                shutdown.request();
+            if let Err(error) = &ended {
+                tracing::error!(?error, "instance IPC listener failed");
             }
             ended
         });

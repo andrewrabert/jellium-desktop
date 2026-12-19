@@ -580,7 +580,7 @@ impl DataSourceHandler for State {
             return;
         };
         if let Err(e) = self.serve_text(&text, fd) {
-            self.failed(e);
+            tracing::error!("clipboard: {e}");
         }
     }
 
@@ -628,7 +628,7 @@ impl PrimarySelectionSourceHandler for State {
             return;
         };
         if let Err(e) = self.serve_text(&text, pipe) {
-            self.failed(e);
+            tracing::error!("clipboard: {e}");
         }
     }
 

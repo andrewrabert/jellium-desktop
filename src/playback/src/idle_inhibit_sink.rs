@@ -16,7 +16,7 @@ fn apply(platform: &LivePlatform, snap: &PlaybackSnapshot) {
     if let Some(lease) = platform.lease()
         && let Err(error) = lease.platform().set_idle_inhibit(level)
     {
-        lease.failed(error);
+        tracing::error!("idle inhibit: {error}");
     }
 }
 

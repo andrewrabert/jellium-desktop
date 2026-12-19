@@ -129,10 +129,7 @@ impl WlRuntime {
         if let Some(menu) = self.menu.get() {
             return Ok(menu);
         }
-        let menu = SoftwareMenu::spawn(
-            Arc::new(crate::popup::WlPopupSurface { rt: self }),
-            self.playback.shutdown().clone(),
-        )?;
+        let menu = SoftwareMenu::spawn(Arc::new(crate::popup::WlPopupSurface { rt: self }))?;
         Ok(self.menu.get_or_init(|| menu))
     }
 

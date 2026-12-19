@@ -77,12 +77,11 @@ impl WaylandPlatform {
         refresh: jfn_gpu_paint::DisplayRefresh,
     ) -> Self {
         let runtime = WlRuntime::install(paint_request, router, playback.clone(), refresh);
-        let dbus =
-            std::sync::Arc::new(jfn_linux_util::dbus::Dbus::new(playback.shutdown().clone()));
+        let dbus = std::sync::Arc::new(jfn_linux_util::dbus::Dbus::default());
         Self {
             runtime,
             mpv_host: crate::mpv_host::WaylandMpvHost::new(runtime),
-            xdg_open: jfn_linux_util::open_url::XdgOpen::new(playback.shutdown().clone()),
+            xdg_open: jfn_linux_util::open_url::XdgOpen,
             media_sink: jfn_linux_util::mpris::MprisSink::new(
                 playback,
                 std::sync::Arc::clone(&dbus),
