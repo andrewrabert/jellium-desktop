@@ -1,13 +1,8 @@
 #![allow(non_snake_case)]
 
-use std::ffi::{OsStr, c_int, c_void};
+use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-
-use cef::rc::Rc;
-use cef::rc::RcImpl;
-use cef::sys::{_cef_task_t, cef_base_ref_counted_t};
-use cef::{ImplTask, Task, ThreadId, WrapTask, post_task};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -17,10 +12,6 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
-    SetThreadExecutionState,
-};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -30,89 +21,12 @@ use jfn_platform_abi::{
     PlatformInitError, Presented, Visibility, VisibilityCommit, WindowDecorations,
 };
 
-use jfn_playback::Shutdown;
 use jfn_playback::sink_core::RunningSink;
 
 use crate::host_window::{Command, HostWindow};
 use crate::platform::win_clamp_window_geometry;
 
-const CEF_REFUSED: c_int = 0;
-const EXECUTION_STATE_REFUSED: EXECUTION_STATE = EXECUTION_STATE(0);
-
 fn win_pump() {}
-
-/// Applies an execution state on the CEF UI thread, which keeps it for the
-/// life of the thread.
-struct ExecutionStateTask {
-    flags: EXECUTION_STATE,
-    shutdown: Shutdown,
-    /// The CEF object this task lives inside; null until `wrap_rc`.
-    cef: *mut RcImpl<_cef_task_t, Self>,
-}
-
-impl WrapTask for ExecutionStateTask {
-    fn wrap_rc(&mut self, object: *mut RcImpl<_cef_task_t, Self>) {
-        self.cef = object;
-    }
-}
-
-impl Clone for ExecutionStateTask {
-    fn clone(&self) -> Self {
-        // SAFETY: the clone is a new owner of the CEF object, so it takes a
-        // reference that CEF's release of the clone gives back.
-        unsafe { self.as_base().add_ref() };
-        Self {
-            flags: self.flags,
-            shutdown: self.shutdown.clone(),
-            cef: self.cef,
-        }
-    }
-}
-
-impl Rc for ExecutionStateTask {
-    fn as_base(&self) -> &cef_base_ref_counted_t {
-        // SAFETY: `wrap_rc` set the pointer to the live `RcImpl` that owns
-        // this task, and `_cef_task_t` is a `#[repr(C)]` struct whose first
-        // field is its `cef_base_ref_counted_t`.
-        unsafe { &*(&raw const (*self.cef).cef_object).cast::<cef_base_ref_counted_t>() }
-    }
-}
-
-impl ImplTask for ExecutionStateTask {
-    fn execute(&self) {
-        if unsafe { SetThreadExecutionState(self.flags) } != EXECUTION_STATE_REFUSED {
-            return;
-        }
-        self.shutdown.fail(PlatformError::new(
-            "idle inhibit",
-            "Windows refused the execution state",
-        ));
-    }
-
-    fn get_raw(&self) -> *mut _cef_task_t {
-        self.cef.cast()
-    }
-}
-
-fn win_set_idle_inhibit(level: IdleInhibitLevel, shutdown: Shutdown) -> Result<(), PlatformError> {
-    let flags = match level {
-        IdleInhibitLevel::None => ES_CONTINUOUS,
-        IdleInhibitLevel::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
-        IdleInhibitLevel::Display => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
-    };
-    let mut task = Task::new(ExecutionStateTask {
-        flags,
-        shutdown,
-        cef: std::ptr::null_mut(),
-    });
-    if post_task(ThreadId::UI, Some(&mut task)) == CEF_REFUSED {
-        return Err(PlatformError::new(
-            "idle inhibit",
-            "CEF refused the execution-state task",
-        ));
-    }
-    Ok(())
-}
 
 /// The `CF_UNICODETEXT` on the already-open clipboard; `None` when it holds
 /// none.
@@ -504,7 +418,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError> {
-        win_set_idle_inhibit(level, self.window.playback().shutdown().clone())
+        self.window
+            .post(Command::SetIdleInhibit(level))
+            .map_err(|e| PlatformError::new("idle inhibit", e))
     }
 
     fn follow_theme_color(

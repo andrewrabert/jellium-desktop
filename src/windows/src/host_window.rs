@@ -20,8 +20,8 @@ use jfn_color::Rgb;
 use jfn_input::{PointerFocus, Router};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
-    BootGeometry, DetachError, HostReleaseError, MenuHandle, PlatformError, PlatformInitError,
-    Scale, WindowExtent, WindowStateError,
+    BootGeometry, DetachError, HostReleaseError, IdleInhibitLevel, MenuHandle, PlatformError,
+    PlatformInitError, Scale, WindowExtent, WindowStateError,
 };
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -32,6 +32,10 @@ use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+    SetThreadExecutionState,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE,
@@ -66,12 +70,14 @@ const NO_USER_DATA: isize = 0;
 
 const GET_MESSAGE_QUIT: i32 = 0;
 const GET_MESSAGE_FAILED: i32 = -1;
+const EXECUTION_STATE_REFUSED: EXECUTION_STATE = EXECUTION_STATE(0);
 
 /// A request carried to the window thread.
 pub(crate) enum Command {
     SetFullscreen(bool),
     ToggleFullscreen,
     SetCursor(CursorShape),
+    SetIdleInhibit(IdleInhibitLevel),
     SetCaptionColor(Rgb),
     OpenMenu {
         handle: MenuHandle,
@@ -127,6 +133,8 @@ pub(crate) enum WindowThreadError {
     },
     #[error("caption color: {0}")]
     CaptionColor(#[source] windows::core::Error),
+    #[error("Windows refused the execution state")]
+    IdleInhibit,
     #[error("context menu: {0}")]
     Menu(#[from] MenuTrackError),
     #[error("window sample: {0}")]
@@ -424,6 +432,19 @@ impl WindowThreadState {
                 self.cursor.set(shape);
                 crate::input::set_cursor(shape)
                     .map_err(|source| WindowThreadError::Cursor { shape, source })
+            }
+            Command::SetIdleInhibit(level) => {
+                let flags = match level {
+                    IdleInhibitLevel::None => ES_CONTINUOUS,
+                    IdleInhibitLevel::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+                    IdleInhibitLevel::Display => {
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                    }
+                };
+                if unsafe { SetThreadExecutionState(flags) } == EXECUTION_STATE_REFUSED {
+                    return Err(WindowThreadError::IdleInhibit);
+                }
+                Ok(())
             }
             Command::SetCaptionColor(color) => {
                 set_caption_color(hwnd, color).map_err(WindowThreadError::CaptionColor)
