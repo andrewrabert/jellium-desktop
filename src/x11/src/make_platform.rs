@@ -24,6 +24,8 @@ pub use jfn_platform_abi::{
     WindowGeometry, WindowOwner, WindowPos,
 };
 
+use jfn_linux_util::open_url::WaylandDisplay;
+
 pub struct X11Platform {
     playback: jfn_playback::CoordinatorHandle,
     router: Arc<jfn_input::Router>,
@@ -457,15 +459,13 @@ impl Platform for X11Platform {
     }
 
     fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open(url.as_str())
-            .map_err(|e| PlatformError::new("X11 URL opening", e))
+        self.xdg_open.open(url.as_str(), WaylandDisplay::Inherit);
+        Ok(())
     }
 
     fn open_path(&self, path: &std::path::Path) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open(path)
-            .map_err(|e| PlatformError::new("X11 path opening", e))
+        self.xdg_open.open(path, WaylandDisplay::Inherit);
+        Ok(())
     }
 }
 
@@ -500,7 +500,7 @@ pub fn make_x11_platform(
         menu: crate::menu::X11MenuHost::default(),
         media_sink: jfn_linux_util::mpris::MprisSink::new(playback.clone(), Arc::clone(&dbus)),
         dbus,
-        xdg_open: jfn_linux_util::open_url::XdgOpen,
+        xdg_open: jfn_linux_util::open_url::XdgOpen::new(rt.clone()),
         playback,
         gpu: OnceLock::new(),
         main_thread: jfn_platform_abi::MainThreadPark::default(),

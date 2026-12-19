@@ -55,6 +55,8 @@ impl TitlebarControls for WaylandTitlebar {
     }
 }
 
+use jfn_linux_util::open_url::WaylandDisplay;
+
 pub struct WaylandPlatform {
     runtime: &'static WlRuntime,
     mpv_host: crate::mpv_host::WaylandMpvHost,
@@ -71,6 +73,7 @@ pub struct WaylandPlatform {
 impl WaylandPlatform {
     #[must_use]
     pub fn new(
+        rt: &tokio::runtime::Handle,
         paint_request: Option<WlPaintOverride>,
         playback: jfn_playback::CoordinatorHandle,
         router: std::sync::Arc<jfn_input::Router>,
@@ -81,7 +84,7 @@ impl WaylandPlatform {
         Self {
             runtime,
             mpv_host: crate::mpv_host::WaylandMpvHost::new(runtime),
-            xdg_open: jfn_linux_util::open_url::XdgOpen,
+            xdg_open: jfn_linux_util::open_url::XdgOpen::new(rt.clone()),
             media_sink: jfn_linux_util::mpris::MprisSink::new(
                 playback,
                 std::sync::Arc::clone(&dbus),
@@ -380,21 +383,30 @@ impl Platform for WaylandPlatform {
     }
 
     fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open_with_wayland_display(url.as_str(), self.rt().proxy().upstream_display_name())
-            .map_err(|e| PlatformError::new("open URL", e))
+        let display = self
+            .rt()
+            .proxy()
+            .upstream_display_name()
+            .map_or(WaylandDisplay::Unset, WaylandDisplay::Set);
+        self.xdg_open.open(url.as_str(), display);
+        Ok(())
     }
 
     fn open_path(&self, path: &std::path::Path) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open_with_wayland_display(path, self.rt().proxy().upstream_display_name())
-            .map_err(|e| PlatformError::new("open path", e))
+        let display = self
+            .rt()
+            .proxy()
+            .upstream_display_name()
+            .map_or(WaylandDisplay::Unset, WaylandDisplay::Set);
+        self.xdg_open.open(path, display);
+        Ok(())
     }
 }
 
 /// Build a boxed Wayland platform. Called from `jfn_app_main` on Linux when
 /// the selected backend is Wayland.
 pub fn make_wayland_platform(
+    rt: &tokio::runtime::Handle,
     paint_request: Option<WlPaintOverride>,
     playback: jfn_playback::CoordinatorHandle,
     router: std::sync::Arc<jfn_input::Router>,
@@ -403,7 +415,7 @@ pub fn make_wayland_platform(
     Box<dyn Platform>,
     impl Future<Output = Result<(), PlatformInitError>>,
 ) {
-    let platform = WaylandPlatform::new(paint_request, playback, router, refresh);
+    let platform = WaylandPlatform::new(rt, paint_request, playback, router, refresh);
     let runtime = platform.rt();
     let decorations_probed = async move {
         runtime
