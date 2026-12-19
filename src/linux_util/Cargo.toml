@@ -29,7 +29,7 @@ libloading = "0.9"
 nix.workspace = true
 thiserror.workspace = true
 tiny-skia = "0.12"
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "process"] }
 tracing.workspace = true
 xkbcommon = "0.9"
 zbus.workspace = true
