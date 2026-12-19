@@ -85,7 +85,7 @@ pub fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, UnusableFra
 /// The compositor opens the shared handle inline, within this callback, so
 /// there is nothing to acquire.
 #[cfg(windows)]
-pub(crate) fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, UnusableFrame> {
+pub fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, UnusableFrame> {
     if info.shared_texture_handle.is_null() {
         return Err(UnusableFrame::NoPixels);
     }
@@ -100,7 +100,7 @@ pub(crate) fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, Unus
 /// The compositor wraps the `IOSurface` in an `MTLTexture` inline, within this
 /// callback, so there is nothing to acquire.
 #[cfg(target_os = "macos")]
-pub(crate) fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, UnusableFrame> {
+pub fn acquire(info: &AcceleratedPaintInfo) -> Result<SharedTexture, UnusableFrame> {
     if info.shared_texture_io_surface.is_null() {
         return Err(UnusableFrame::NoPixels);
     }

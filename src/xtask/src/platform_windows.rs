@@ -13,10 +13,7 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv(out: &Path, mpv_info: &mpv::Mpv, used_external: bool, _bin: &Path) -> Result<()> {
-    if !used_external {
-        let runtime = mpv::runtime_library_name();
-        xfs::copy_file(&mpv_info.build_dir.join(runtime), &out.join(runtime))?;
-    } else {
+    if used_external {
         let lib_dir = mpv_info.build_dir.join("lib");
         for entry in std::fs::read_dir(&lib_dir)? {
             let entry = entry?;
@@ -25,6 +22,9 @@ pub fn stage_mpv(out: &Path, mpv_info: &mpv::Mpv, used_external: bool, _bin: &Pa
                 std::fs::copy(entry.path(), out.join(&name))?;
             }
         }
+    } else {
+        let runtime = mpv::runtime_library_name();
+        xfs::copy_file(&mpv_info.build_dir.join(runtime), &out.join(runtime))?;
     }
     Ok(())
 }

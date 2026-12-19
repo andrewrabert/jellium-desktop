@@ -101,7 +101,11 @@ pub struct SharedTexture {
 
 #[cfg(windows)]
 impl SharedTexture {
-    pub fn new(handle: *mut std::ffi::c_void, coded: FrameSize, visible_rect: FrameSize) -> Self {
+    pub const fn new(
+        handle: *mut std::ffi::c_void,
+        coded: FrameSize,
+        visible_rect: FrameSize,
+    ) -> Self {
         Self {
             handle,
             coded,
@@ -109,19 +113,23 @@ impl SharedTexture {
         }
     }
 
-    pub fn handle(&self) -> *mut std::ffi::c_void {
+    #[must_use]
+    pub const fn handle(&self) -> *mut std::ffi::c_void {
         self.handle
     }
 
-    pub fn coded(&self) -> FrameSize {
+    #[must_use]
+    pub const fn coded(&self) -> FrameSize {
         self.coded
     }
 
-    pub fn visible_rect(&self) -> FrameSize {
+    #[must_use]
+    pub const fn visible_rect(&self) -> FrameSize {
         self.visible_rect
     }
 
-    pub fn visible(&self) -> FrameSize {
+    #[must_use]
+    pub const fn visible(&self) -> FrameSize {
         visible_or_coded(self.visible_rect, self.coded)
     }
 }

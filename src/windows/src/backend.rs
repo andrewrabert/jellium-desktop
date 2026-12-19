@@ -39,7 +39,7 @@ use crate::platform::win_clamp_window_geometry;
 const CEF_REFUSED: c_int = 0;
 const EXECUTION_STATE_REFUSED: EXECUTION_STATE = EXECUTION_STATE(0);
 
-fn win_pump() {}
+const fn win_pump() {}
 
 /// Applies an execution state on the CEF UI thread, which keeps it for the
 /// life of the thread.
@@ -243,7 +243,7 @@ fn win_shell_open(target: &OsStr) -> windows::core::Result<()> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }
+    unsafe { ShellExecuteExW(&raw mut info) }
 }
 
 use jfn_platform_abi::{

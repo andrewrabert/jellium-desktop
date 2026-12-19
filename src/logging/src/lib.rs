@@ -379,7 +379,7 @@ mod imp {
             let h = GetStdHandle(STD_ERROR_HANDLE);
             let mut mode: CONSOLE_MODE = 0;
             if h == INVALID_HANDLE_VALUE
-                || GetConsoleMode(h, &mut mode) == 0
+                || GetConsoleMode(h, &raw mut mode) == 0
                 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
             {
                 return Err(io::Error::last_os_error());
@@ -389,7 +389,7 @@ mod imp {
     }
 
     #[derive(Clone)]
-    pub(super) struct StderrWriter;
+    pub struct StderrWriter;
 
     impl Write for StderrWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -400,7 +400,7 @@ mod imp {
         }
     }
 
-    pub(super) fn make_console_writer() -> io::Result<(StderrWriter, bool)> {
+    pub fn make_console_writer() -> io::Result<(StderrWriter, bool)> {
         use std::io::IsTerminal;
         let is_tty = io::stderr().is_terminal();
         if is_tty {
@@ -409,13 +409,22 @@ mod imp {
         Ok((StderrWriter, is_tty))
     }
 
-    pub(super) struct StderrCapture;
+    pub struct StderrCapture;
 
     impl StderrCapture {
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "matches the Unix implementation, which can fail to create the capture pipe"
+        )]
         pub(super) fn start(_on_failure: super::OnFailure) -> io::Result<Option<Self>> {
             Ok(None)
         }
-        pub(super) fn stop(self) -> Result<(), LogFailure> {
+        #[expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "matches the Unix implementation, which joins the capture thread"
+        )]
+        pub(super) const fn stop(self) -> Result<(), LogFailure> {
             Ok(())
         }
     }

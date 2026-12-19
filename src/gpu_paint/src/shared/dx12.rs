@@ -14,6 +14,9 @@ use crate::shared::{ImportFailed, Imported, Opened};
 /// The LUID of the adapter this device opened on, packed high:low into one
 /// integer. A producer pinned to the same adapter never has to name it in a
 /// frame.
+///
+/// # Errors
+/// Fails if the adapter is unavailable or its description cannot be read.
 pub fn adapter_luid(adapter: &wgpu::Adapter) -> Result<i64, SurfaceLost> {
     let hal = unsafe { adapter.as_hal::<dx12::Api>() }.ok_or(Kind::NoAdapter)?;
     let desc = unsafe { hal.raw_adapter().GetDesc1() }.map_err(Kind::AdapterDescription)?;
@@ -79,7 +82,7 @@ impl super::Import for Importer {
         unsafe {
             hal_device
                 .raw_device()
-                .OpenSharedHandle(HANDLE(handle), &mut resource)
+                .OpenSharedHandle(HANDLE(handle), &raw mut resource)
         }
         .map_err(|e| {
             tracing::warn!("gpu_paint: OpenSharedHandle failed: {e:?}");
@@ -141,7 +144,11 @@ fn wgpu_format(format: DXGI_FORMAT) -> Option<wgpu::TextureFormat> {
 
 /// No queue-family transfer on D3D12: the resource crosses devices in the
 /// COMMON state and wgpu's own barriers take it from there.
-pub fn acquire_barrier(
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the shared backend API also serves fallible Vulkan barriers"
+)]
+pub const fn acquire_barrier(
     _device: &wgpu::Device,
     _encoder: &mut wgpu::CommandEncoder,
     _image: u64,
