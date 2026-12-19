@@ -76,16 +76,9 @@ impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
         let lvl: sys::cef_log_severity_t = level.into();
         let text = |text: Option<&CefString>| {
             text.and_then(CefString::as_slice)
-                .map_or_else(|| Ok(String::new()), String::from_utf16)
+                .map_or_else(String::new, String::from_utf16_lossy)
         };
-        match (text(message), text(source)) {
-            (Ok(msg), Ok(src)) => Inner::on_console_message(lvl as c_int, &msg, &src, line),
-            (Err(e), _) | (_, Err(e)) => self
-                .inner
-                .surface()
-                .platform()
-                .failed(PlatformError::new("page console message", e)),
-        }
+        Inner::on_console_message(lvl as c_int, &text(message), &text(source), line);
         Handling::Handled.into()
     }
 
