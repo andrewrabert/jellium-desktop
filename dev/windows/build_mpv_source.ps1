@@ -107,6 +107,7 @@ pacman -S --needed --noconfirm \
     $PkgPrefix-meson \
     $PkgPrefix-pkgconf \
     $PkgPrefix-ffmpeg \
+    $PkgPrefix-curl \
     $PkgPrefix-libplacebo \
     $PkgPrefix-libass \
     $PkgPrefix-vulkan-headers \
