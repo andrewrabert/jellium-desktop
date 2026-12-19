@@ -1533,11 +1533,8 @@ fn launch(
             return Ok((EXIT_FAILURE, failures));
         }
     }
-    let metadata = match application_metadata(
-        &launch.directories,
-        &launch.version,
-        launch.opts.log_file.as_deref(),
-    ) {
+    let log_file = launch.opts.log_file.as_deref();
+    let metadata = match application_metadata(&launch.directories, &launch.version, log_file) {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::error!(target: "Main", "application metadata: {error}");
