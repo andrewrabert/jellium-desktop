@@ -34,11 +34,11 @@ arc-swap = "1"
 cef = { version = "=158", default-features = false }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 gethostname = "1"
-iced_graphics = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false }
-iced_core = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["advanced"] }
-iced_runtime = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false }
-iced_widget = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["advanced", "canvas", "image", "wgpu"] }
-iced_wgpu = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["geometry", "image", "web-colors"] }
+iced_graphics = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false }
+iced_core = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false, features = ["advanced"] }
+iced_runtime = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false }
+iced_widget = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false, features = ["advanced", "canvas", "image", "wgpu"] }
+iced_wgpu = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false, features = ["geometry", "image", "web-colors"] }
 gix = { version = "0.91", default-features = false, features = ["status", "sha1"] }
 interprocess = { version = "2", features = ["tokio"] }
 libc = "0.2"
@@ -46,12 +46,12 @@ nix = { version = "0.32", features = ["event", "fs", "poll", "signal", "socket",
 objc2 = "0.6"
 parking_lot = "0.13"
 objc2-app-kit = "0.3"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDate", "CFRunLoop", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFRunLoop", "CFString"] }
 objc2-foundation = "0.3"
-objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "pwr_mgt"] }
-objc2-io-surface ={ version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "objc2"] }
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }
+objc2-io-surface ={ version = "0.3", default-features = false, features = ["std", "IOSurfaceRef", "objc2"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
 serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 slotmap = "1"

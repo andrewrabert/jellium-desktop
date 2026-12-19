@@ -26,14 +26,14 @@ jfn-linux-util = { path = "../linux_util" }
 jfn-platform-abi = { path = "../platform_abi" }
 jfn-playback = { path = "../playback" }
 cef.workspace = true
-error_reporter = "1.0.0"
+error_reporter = "1"
 libloading = "0.9"
 nix.workspace = true
-wl-proxy = { version = "0.1.5", features = ["all-protocols"] }
+wl-proxy = { version = "0.1", features = ["all-protocols"] }
 tracing.workspace = true
 url.workspace = true
 tempfile.workspace = true
-smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["xkbcommon"] }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["xkbcommon"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
