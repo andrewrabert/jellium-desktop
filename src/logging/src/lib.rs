@@ -518,6 +518,8 @@ fn emit(category: Category, level: Level, msg: &str) {
 }
 
 impl RunningLog {
+    /// # Errors
+    /// Fails if a global tracing dispatcher is already installed or cannot be installed.
     pub fn start() -> Result<Self, LogInitError> {
         if tracing::dispatcher::has_been_set() {
             return Err(LogInitError::AlreadyStarted);
