@@ -138,7 +138,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
                     .and_then(|args| args.RequestedPlaybackPosition());
                 match requested {
                     Ok(span) => {
-                        let pos_us = span.Duration / 10;
+                        let pos_us = span.duration / 10;
                         sink_core::seek_to_ms(pos_us / 1000, &playback);
                     }
                     Err(e) => playback.shutdown().fail(PlatformError::new("SMTC seek", e)),
@@ -287,11 +287,11 @@ fn update_timeline(state: &WinState, s: &Smtc) -> windows::core::Result<()> {
         return Ok(());
     }
     let tl = SystemMediaTransportControlsTimelineProperties::new()?;
-    let to_ticks = |us: i64| TimeSpan { Duration: us * 10 };
-    tl.SetStartTime(TimeSpan { Duration: 0 })?;
+    let to_ticks = |us: i64| TimeSpan { duration: us * 10 };
+    tl.SetStartTime(TimeSpan { duration: 0 })?;
     tl.SetEndTime(to_ticks(state.metadata.duration_us))?;
     tl.SetPosition(to_ticks(state.position_us))?;
-    tl.SetMinSeekTime(TimeSpan { Duration: 0 })?;
+    tl.SetMinSeekTime(TimeSpan { duration: 0 })?;
     tl.SetMaxSeekTime(to_ticks(state.metadata.duration_us))?;
     s.smtc.UpdateTimelineProperties(&tl)
 }
