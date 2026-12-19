@@ -103,7 +103,7 @@ impl X11Platform {
         .map_err(|e| PlatformInitError::backend("X11 input start", e))?;
         *self.input.lock() = Some(input);
         self.menu
-            .start(Arc::clone(host), paint, shutdown)
+            .start(Arc::clone(host), paint)
             .map_err(|e| PlatformInitError::backend("X11 menu start", e))?;
         tracing::info!("X11 platform initialized (toplevel=0x{:x})", host.toplevel);
         Ok(())
@@ -481,7 +481,7 @@ pub fn make_x11_platform(
 ) -> Box<dyn Platform> {
     let overlays = Arc::new(Overlays::new());
     let display = RealDisplay::from_env();
-    let dbus = Arc::new(jfn_linux_util::dbus::Dbus::new(playback.shutdown().clone()));
+    let dbus = Arc::new(jfn_linux_util::dbus::Dbus::default());
     Box::new(X11Platform {
         router,
         mpv_host: crate::mpv_host::X11MpvHost::new(
@@ -500,7 +500,7 @@ pub fn make_x11_platform(
         menu: crate::menu::X11MenuHost::default(),
         media_sink: jfn_linux_util::mpris::MprisSink::new(playback.clone(), Arc::clone(&dbus)),
         dbus,
-        xdg_open: jfn_linux_util::open_url::XdgOpen::new(playback.shutdown().clone()),
+        xdg_open: jfn_linux_util::open_url::XdgOpen,
         playback,
         gpu: OnceLock::new(),
         main_thread: jfn_platform_abi::MainThreadPark::default(),

@@ -10,7 +10,6 @@ use jfn_platform_abi::{
     MenuShutdownError, PhysicalSize, PopupSurface, Unrepresentable, WindowBasis, WindowExtent,
     WindowPoint, menu_has_selectable, menu_initial_row,
 };
-use jfn_playback::Shutdown;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -56,11 +55,8 @@ pub struct SoftwareMenu {
 impl SoftwareMenu {
     /// # Errors
     /// Fails when the menu render runtime or thread cannot be created.
-    pub fn spawn(
-        surface: Arc<dyn PopupSurface>,
-        shutdown: Shutdown,
-    ) -> Result<Self, MenuSpawnError> {
-        let emitter = Emitter::new(surface, shutdown);
+    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<Self, MenuSpawnError> {
+        let emitter = Emitter::new(surface);
         // Shaping and painting block, so they keep their own thread; its body
         // is one async loop on a runtime private to that thread.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -292,24 +288,22 @@ impl MenuHost for SoftwareMenu {
 /// under the state lock and drained in FIFO order by one leader at a time.
 struct Emitter {
     surface: Arc<dyn PopupSurface>,
-    shutdown: Shutdown,
     state: Mutex<MenuState>,
     /// Wakes the render thread after every [`Emitter::update`].
     wake: Notify,
 }
 
 impl Emitter {
-    fn new(surface: Arc<dyn PopupSurface>, shutdown: Shutdown) -> Arc<Self> {
+    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Self> {
         Arc::new(Self {
             surface,
-            shutdown,
             state: Mutex::new(MenuState::default()),
             wake: Notify::new(),
         })
     }
 
     /// Runs `f` under the state lock, wakes the render thread, then flushes
-    /// what `f` queued. A failure `f` recorded requests the app's shutdown.
+    /// what `f` queued.
     fn update(&self, f: impl FnOnce(&mut MenuState) -> Option<Resolve>) {
         let (resolve, failed) = {
             let mut state = self.state.lock();
@@ -317,7 +311,7 @@ impl Emitter {
             (resolve, state.failure.is_some())
         };
         if failed {
-            self.shutdown.request();
+            tracing::error!(error = ?self.state.lock().failure, "software menu failed");
         }
         self.wake.notify_waiters();
         self.flush(resolve);
@@ -831,7 +825,7 @@ mod tests {
     fn menu_on(surface: Arc<dyn PopupSurface>, alive: bool) -> SoftwareMenu {
         let thread = alive.then(|| std::thread::spawn(|| {}));
         SoftwareMenu {
-            emitter: Emitter::new(surface, Shutdown::new().0),
+            emitter: Emitter::new(surface),
             thread: Mutex::new(thread),
         }
     }
@@ -933,7 +927,6 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
-        assert!(menu.emitter.shutdown.is_requested());
         assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
@@ -1051,7 +1044,6 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
-        assert!(menu.emitter.shutdown.is_requested());
         assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 

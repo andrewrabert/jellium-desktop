@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use jfn_paths::Directories;
 use jfn_platform_abi::Instance;
-use jfn_playback::Shutdown;
 use jfn_rust::instance_ipc::{Listener, Start, Stream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -59,12 +58,7 @@ where
     Req: DeserializeOwned + Debug + Send + 'static,
     Resp: Serialize + Send + Sync + 'static,
 {
-    match rt.block_on(Listener::try_start(
-        directories,
-        instance,
-        handle,
-        Shutdown::new().0,
-    )) {
+    match rt.block_on(Listener::try_start(directories, instance, handle)) {
         Start::Started(listener) => listener,
         Start::AlreadyRunning => panic!("unexpected AlreadyRunning"),
         Start::Failed(e) => panic!("start failed: {e}"),
@@ -118,12 +112,7 @@ fn second_bind_reports_already_running() {
     let rt = rt();
     let (_dir, directories, instance) = scratch_instance();
     let _first = serving(&rt, &directories, &instance, echo_len);
-    match rt.block_on(Listener::try_start(
-        &directories,
-        &instance,
-        echo_len,
-        Shutdown::new().0,
-    )) {
+    match rt.block_on(Listener::try_start(&directories, &instance, echo_len)) {
         Start::AlreadyRunning => {}
         Start::Started(_) => panic!("expected AlreadyRunning, got Started"),
         Start::Failed(e) => panic!("expected AlreadyRunning, got Failed: {e}"),

@@ -197,7 +197,7 @@ impl State {
         }
     }
 
-    fn apply_cursor(&mut self, conn: &Connection) {
+    fn apply_cursor(&self, conn: &Connection) {
         let shape = *self.cursor.borrow();
         let Some(pointer) = &self.pointer else { return };
         // set_cursor/hide_cursor reuse the pointer's last enter serial, so they
@@ -211,7 +211,7 @@ impl State {
             pointer.set_cursor(conn, jfn_linux_util::cursor::icon_for(shape))
         };
         if let Err(e) = applied {
-            self.failed(e);
+            tracing::error!("cursor: {e}");
         }
     }
 

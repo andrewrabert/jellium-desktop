@@ -45,10 +45,7 @@ fn ns_key(s: &NSString) -> &ProtocolObject<dyn NSCopying> {
 
 pub(crate) fn start(playback: CoordinatorHandle) -> Result<RunningSink, PlatformError> {
     let events = playback.subscribe_events();
-    let shutdown = playback.shutdown().clone();
-    sink_core::run_sink("macos-sink", events, shutdown, move || {
-        MacosSink::open(playback)
-    })
+    sink_core::run_sink("macos-sink", events, move || MacosSink::open(playback))
 }
 
 // =====================================================================
