@@ -274,13 +274,7 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                     let err = get_err();
                     del_tex(1, &raw const tex);
                     let destroyed = destroy_image(display.as_ptr(), image);
-                    if err != GL_NO_ERROR {
-                        Err(format!("glEGLImageTargetTexture2DOES failed (0x{err:x})"))
-                    } else if destroyed == 0 {
-                        Err(format!("eglDestroyImageKHR failed ({:?})", egl.get_error()))
-                    } else {
-                        Ok(true)
-                    }
+                    bind_answer(egl, err, destroyed != 0)
                 }
             }
         },
@@ -292,6 +286,30 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
         (gbm.device_destroy)(device);
     }
     result
+}
+
+/// The probe's answer once the image has been bound and destroyed.
+///
+/// A driver that will not bind the image (NVIDIA rejects an implicit-modifier
+/// import with `GL_INVALID_OPERATION`) answers no, as `eglCreateImageKHR`
+/// refusing the buffer does; only a failed teardown after a bind is an error.
+fn bind_answer(egl: &egl::Egl, gl_error: c_uint, destroyed: bool) -> Result<bool, String> {
+    if gl_error != GL_NO_ERROR {
+        tracing::info!(
+            "dmabuf probe: glEGLImageTargetTexture2DOES refused the image (0x{gl_error:x})"
+        );
+        if !destroyed {
+            tracing::warn!(
+                "dmabuf probe: eglDestroyImageKHR failed ({:?})",
+                egl.get_error()
+            );
+        }
+        Ok(false)
+    } else if destroyed {
+        Ok(true)
+    } else {
+        Err(format!("eglDestroyImageKHR failed ({:?})", egl.get_error()))
+    }
 }
 
 struct GbmFns {

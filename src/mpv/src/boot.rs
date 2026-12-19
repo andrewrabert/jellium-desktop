@@ -82,6 +82,27 @@ fn set_option(handle: &Handle, name: &'static str, value: &str) -> Result<(), Bo
         })
 }
 
+/// Whether `path` is a directory that exists.
+///
+/// A path component that is not a directory (e.g. `/usr/bin/mpv/scripts`,
+/// where `/usr/bin/mpv` is the mpv executable) means the directory is absent,
+/// not that the lookup failed.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn dir_exists(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
     let exe = std::env::current_exe()?;
@@ -89,7 +110,7 @@ fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
         return Ok(None);
     };
     let scripts = exe_dir.join("mpv").join("scripts");
-    Ok(scripts.try_exists()?.then_some(scripts))
+    Ok(dir_exists(&scripts)?.then_some(scripts))
 }
 
 #[cfg(target_os = "macos")]
@@ -103,13 +124,13 @@ fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
         && let Some(contents) = exe_dir.parent()
     {
         let scripts = contents.join("Resources").join("mpv").join("scripts");
-        if scripts.try_exists()? {
+        if dir_exists(&scripts)? {
             return Ok(Some(scripts));
         }
     }
     // Dev: build/ → build/mpv/scripts/
     let scripts = exe_dir.join("mpv").join("scripts");
-    Ok(scripts.try_exists()?.then_some(scripts))
+    Ok(dir_exists(&scripts)?.then_some(scripts))
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
