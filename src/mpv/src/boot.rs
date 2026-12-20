@@ -3,11 +3,10 @@
 //! the started [`Handle`].
 
 use std::ffi::CString;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::{Error, check};
-use crate::handle::Handle;
+use crate::handle::{ClientError, Handle};
 use crate::sys;
 
 /// Display backend in use for this process.
@@ -32,10 +31,8 @@ pub enum BootError {
     Initialize(#[source] Error),
     #[error("mpv log level {level}: {source}")]
     LogLevel { level: String, source: Error },
-    #[error("bundled mpv scripts: {0}")]
-    Scripts(#[from] std::io::Error),
-    #[error("the bundled mpv script {} has no UTF-8 path", .0.display())]
-    ScriptPath(PathBuf),
+    #[error(transparent)]
+    Client(#[from] ClientError),
     #[error("the mpv handle is still referenced at its termination")]
     StillReferenced,
 }
@@ -80,67 +77,6 @@ fn set_option(handle: &Handle, name: &'static str, value: &str) -> Result<(), Bo
             value: value.to_owned(),
             source,
         })
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
-    let exe = std::env::current_exe()?;
-    let Some(exe_dir) = exe.parent() else {
-        return Ok(None);
-    };
-    let scripts = exe_dir.join("mpv").join("scripts");
-    Ok(scripts.try_exists()?.then_some(scripts))
-}
-
-#[cfg(target_os = "macos")]
-fn bundled_scripts_dir() -> std::io::Result<Option<PathBuf>> {
-    let exe = std::env::current_exe()?;
-    let Some(exe_dir) = exe.parent() else {
-        return Ok(None);
-    };
-    // Bundle: .app/Contents/MacOS/ → .app/Contents/Resources/mpv/scripts/
-    if exe_dir.file_name().is_some_and(|dir| dir == "MacOS")
-        && let Some(contents) = exe_dir.parent()
-    {
-        let scripts = contents.join("Resources").join("mpv").join("scripts");
-        if scripts.try_exists()? {
-            return Ok(Some(scripts));
-        }
-    }
-    // Dev: build/ → build/mpv/scripts/
-    let scripts = exe_dir.join("mpv").join("scripts");
-    Ok(scripts.try_exists()?.then_some(scripts))
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-fn load_bundled_scripts(handle: &Handle) -> Result<(), BootError> {
-    // Windows path lists use ';' (avoiding conflict with drive-letter colons).
-    const SEPARATOR: &str = if cfg!(target_os = "windows") {
-        ";"
-    } else {
-        ":"
-    };
-    let Some(dir) = bundled_scripts_dir()? else {
-        return Ok(());
-    };
-    let mut paths: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "lua") {
-            paths.push(
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|path| BootError::ScriptPath(path.into()))?,
-            );
-        }
-    }
-    paths.sort();
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let joined = paths.join(SEPARATOR);
-    tracing::info!(target: "mpv", "loading bundled scripts: {joined}");
-    set_option(handle, "scripts", &joined)
 }
 
 fn apply_defaults(handle: &Handle, display: DisplayBackend) -> Result<(), BootError> {
@@ -197,9 +133,6 @@ fn apply_defaults(handle: &Handle, display: DisplayBackend) -> Result<(), BootEr
     // while the main thread is blocked in init.
     set("force-window", "yes")?;
     set("idle", "yes")?;
-
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    load_bundled_scripts(handle)?;
 
     Ok(())
 }
@@ -276,6 +209,8 @@ impl MpvBoot<'_> {
                 level: self.mpv_log_level.to_owned(),
                 source,
             })?;
+
+        crate::extra::spawn(&handle)?;
 
         Ok(handle)
     }
