@@ -621,13 +621,10 @@ impl RunningLog {
                 })
         });
 
+        let mut layers = vec![console_layer.boxed()];
+        layers.extend(file_layer.map(Layer::boxed));
         self.output
-            .reload(
-                env_filter
-                    .and_then(console_layer)
-                    .and_then(file_layer)
-                    .boxed(),
-            )
+            .reload(env_filter.and_then(layers).boxed())
             .map_err(LogInitError::Reload)?;
         while let Ok(record) = self.buffered.try_recv() {
             let fields = record.metadata.fields();
