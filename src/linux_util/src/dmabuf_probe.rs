@@ -4,12 +4,16 @@
 //! Run once during platform init to decide
 //! whether CEF's shared-texture path will work.
 //!
+//! On X11 the import is not the whole answer: under `--ozone-platform=x11`
+//! CEF's producer paints nothing on NVIDIA's proprietary driver, though the
+//! driver imports the test buffer, so an NVIDIA X11 display answers no.
+//!
 //! libEGL, libX11, and libgbm are all dlopened so the binary keeps no link
 //! dependency on them (the X11 case only fires when CEF runs under
 //! `--ozone-platform=x11` over `XWayland`).
 
 use crate::egl;
-use drm_fourcc::DrmFourcc;
+use drm_fourcc::{DrmFourcc, DrmModifier};
 use libloading::Library;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
@@ -22,9 +26,12 @@ use std::ptr;
 // `eglGetProcAddress`; `glow` needs a loader context to give anything back.
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_NO_ERROR: c_uint = 0;
-const GBM_BO_USE_RENDERING: u32 = 0x0002;
+// gbm.h: `GBM_BO_USE_RENDERING = (1 << 2)`. `1 << 1` is `GBM_BO_USE_CURSOR`,
+// which NVIDIA allocates LINEAR, a layout it imports only as an external image.
+const GBM_BO_USE_RENDERING: u32 = 1 << 2;
 
 const DMA_BUF_IMPORT: &str = "EGL_EXT_image_dma_buf_import";
+const DMA_BUF_IMPORT_MODIFIERS: &str = "EGL_EXT_image_dma_buf_import_modifiers";
 const SURFACELESS_CONTEXT: &str = "EGL_KHR_surfaceless_context";
 
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
@@ -32,6 +39,8 @@ const EGL_LINUX_DRM_FOURCC_EXT: egl::Int = 0x3271;
 const EGL_DMA_BUF_PLANE0_FD_EXT: egl::Int = 0x3272;
 const EGL_DMA_BUF_PLANE0_OFFSET_EXT: egl::Int = 0x3273;
 const EGL_DMA_BUF_PLANE0_PITCH_EXT: egl::Int = 0x3274;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: egl::Int = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: egl::Int = 0x3444;
 
 type GbmDevice = c_void;
 type GbmBo = c_void;
@@ -42,6 +51,8 @@ type FnGbmBoCreate = unsafe extern "C" fn(*mut GbmDevice, u32, u32, u32, u32) ->
 type FnGbmBoDestroy = unsafe extern "C" fn(*mut GbmBo);
 type FnGbmBoGetFd = unsafe extern "C" fn(*mut GbmBo) -> c_int;
 type FnGbmBoGetStride = unsafe extern "C" fn(*mut GbmBo) -> u32;
+type FnGbmBoGetModifier = unsafe extern "C" fn(*mut GbmBo) -> u64;
+type FnGbmBoGetPlaneCount = unsafe extern "C" fn(*mut GbmBo) -> c_int;
 
 type FnGlGenTextures = unsafe extern "C" fn(c_int, *mut c_uint);
 type FnGlBindTexture = unsafe extern "C" fn(c_uint, c_uint);
@@ -66,7 +77,8 @@ type FnEglDestroyImageKhr = unsafe extern "C" fn(egl::EGLDisplay, *mut c_void) -
 /// passed `wayland_egl_dpy`; anything else opens an `XWayland` display).
 ///
 /// A display that advertises no dmabuf import, offers no config to test with or
-/// names no DRM render node answers no, as does one that refuses the image.
+/// names no DRM render node answers no, as does one that refuses the image or
+/// binds it to no `GL_TEXTURE_2D`, and an X11 display on NVIDIA.
 ///
 /// `wayland_egl_dpy` may be NULL when `ozone_platform != "wayland"`.
 ///
@@ -111,6 +123,10 @@ pub unsafe fn jfn_wl_dmabuf_probe(
             .to_str()
             .map_err(|e| format!("EGL extension list: {e}"))?;
         let advertised = |name: &str| extensions.split_ascii_whitespace().any(|e| e == name);
+        if x11.is_some() && is_nvidia(&egl, display)? {
+            tracing::info!("dmabuf probe: CEF's X11 producer paints nothing on NVIDIA");
+            return Ok(false);
+        }
         if !advertised(DMA_BUF_IMPORT) {
             tracing::info!("dmabuf probe: {DMA_BUF_IMPORT} is not advertised");
             return Ok(false);
@@ -158,7 +174,7 @@ pub unsafe fn jfn_wl_dmabuf_probe(
         egl.make_current(display, pbuf, pbuf, Some(ctx))
             .map_err(|e| format!("eglMakeCurrent failed: {e}"))?;
 
-        let gl_result = run_gl_test(&egl, display);
+        let gl_result = run_gl_test(&egl, display, advertised(DMA_BUF_IMPORT_MODIFIERS));
 
         let uncurrent = egl
             .make_current(display, None, None, None)
@@ -182,12 +198,28 @@ pub unsafe fn jfn_wl_dmabuf_probe(
     if importable {
         tracing::info!("dmabuf probe: GBM -> EGL -> GL import OK");
     } else {
-        tracing::info!("dmabuf probe: ARGB8888 dmabuf import is unsupported");
+        tracing::info!("dmabuf probe: CEF shared textures are unavailable");
     }
     Ok(importable)
 }
 
-fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
+/// Whether `display` is driven by NVIDIA's proprietary EGL, which names its
+/// vendor "NVIDIA" (Mesa, nouveau included, names "Mesa Project").
+fn is_nvidia(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
+    let vendor = egl
+        .query_string(Some(display), khronos_egl::VENDOR)
+        .map_err(|e| format!("eglQueryString(EGL_VENDOR) failed: {e}"))?;
+    Ok(vendor.to_bytes() == b"NVIDIA")
+}
+
+/// `import_modifiers`: the display takes a modifier with a dmabuf import, so
+/// the test buffer is imported with the layout GBM gave it, as CEF imports its
+/// own buffers.
+fn run_gl_test(
+    egl: &egl::Egl,
+    display: egl::Display,
+    import_modifiers: bool,
+) -> Result<bool, String> {
     let gen_tex = get_gl::<FnGlGenTextures>(egl, "glGenTextures")?;
     let bind_tex = get_gl::<FnGlBindTexture>(egl, "glBindTexture")?;
     let del_tex = get_gl::<FnGlDeleteTextures>(egl, "glDeleteTextures")?;
@@ -231,25 +263,21 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     let raw_dmabuf_fd = unsafe { (gbm.bo_get_fd)(bo) };
     let dmabuf_fd = (raw_dmabuf_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw_dmabuf_fd) });
     let stride = unsafe { (gbm.bo_get_stride)(bo) };
+    // Imported without its modifier, a buffer in a vendor tiled layout is taken
+    // as an implicit layout: NVIDIA then admits it only as an external image and
+    // GL_TEXTURE_2D refuses it, while the same buffer imported with its modifier
+    // binds, as CEF's do. The import names plane 0 alone, so a layout with more
+    // planes (Mesa's compressed ones) is imported implicitly, as before.
+    let modifier = unsafe { (gbm.bo_get_modifier)(bo) };
+    let planes = unsafe { (gbm.bo_get_plane_count)(bo) };
+    let explicit_modifier =
+        (import_modifiers && planes == 1 && modifier != u64::from(DrmModifier::Invalid))
+            .then_some(modifier);
 
     let result = dmabuf_fd.as_ref().map_or_else(
         || Err("gbm_bo_get_fd failed".to_string()),
         |dmabuf_fd| {
-            let img_attrs: [egl::Int; 13] = [
-                khronos_egl::WIDTH,
-                64,
-                khronos_egl::HEIGHT,
-                64,
-                EGL_LINUX_DRM_FOURCC_EXT,
-                DrmFourcc::Argb8888 as egl::Int,
-                EGL_DMA_BUF_PLANE0_FD_EXT,
-                dmabuf_fd.as_raw_fd() as egl::Int,
-                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-                0,
-                EGL_DMA_BUF_PLANE0_PITCH_EXT,
-                stride.cast_signed(),
-                khronos_egl::NONE,
-            ];
+            let img_attrs = import_attrs(dmabuf_fd.as_raw_fd(), stride, explicit_modifier)?;
             let image = unsafe {
                 create_image(
                     display.as_ptr(),
@@ -274,12 +302,19 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
                     let err = get_err();
                     del_tex(1, &raw const tex);
                     let destroyed = destroy_image(display.as_ptr(), image);
-                    if err != GL_NO_ERROR {
-                        Err(format!("glEGLImageTargetTexture2DOES failed (0x{err:x})"))
-                    } else if destroyed == 0 {
+                    if destroyed == 0 {
                         Err(format!("eglDestroyImageKHR failed ({:?})", egl.get_error()))
-                    } else {
+                    } else if err == GL_NO_ERROR {
                         Ok(true)
+                    } else {
+                        // GL refusing to bind the imported image is the
+                        // display refusing it (NVIDIA answers
+                        // GL_INVALID_OPERATION for an external-only image),
+                        // so the answer is no.
+                        tracing::info!(
+                            "dmabuf probe: glEGLImageTargetTexture2DOES refused the image (0x{err:x})"
+                        );
+                        Ok(false)
                     }
                 }
             }
@@ -294,6 +329,39 @@ fn run_gl_test(egl: &egl::Egl, display: egl::Display) -> Result<bool, String> {
     result
 }
 
+/// `eglCreateImageKHR` attributes importing the 64x64 ARGB8888 test buffer,
+/// with its modifier when one is given.
+fn import_attrs(fd: c_int, stride: u32, modifier: Option<u64>) -> Result<Vec<egl::Int>, String> {
+    let mut attrs: Vec<egl::Int> = vec![
+        khronos_egl::WIDTH,
+        64,
+        khronos_egl::HEIGHT,
+        64,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        DrmFourcc::Argb8888 as egl::Int,
+        EGL_DMA_BUF_PLANE0_FD_EXT,
+        fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+        0,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT,
+        stride.cast_signed(),
+    ];
+    if let Some(modifier) = modifier {
+        tracing::info!("dmabuf probe: importing with modifier 0x{modifier:x}");
+        let lo =
+            u32::try_from(modifier & 0xffff_ffff).map_err(|e| format!("modifier low half: {e}"))?;
+        let hi = u32::try_from(modifier >> 32).map_err(|e| format!("modifier high half: {e}"))?;
+        attrs.extend([
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            lo.cast_signed(),
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+            hi.cast_signed(),
+        ]);
+    }
+    attrs.push(khronos_egl::NONE);
+    Ok(attrs)
+}
+
 struct GbmFns {
     create_device: FnGbmCreateDevice,
     device_destroy: FnGbmDeviceDestroy,
@@ -301,6 +369,8 @@ struct GbmFns {
     bo_destroy: FnGbmBoDestroy,
     bo_get_fd: FnGbmBoGetFd,
     bo_get_stride: FnGbmBoGetStride,
+    bo_get_modifier: FnGbmBoGetModifier,
+    bo_get_plane_count: FnGbmBoGetPlaneCount,
 }
 
 impl GbmFns {
@@ -313,6 +383,9 @@ impl GbmFns {
                 bo_destroy: *lib.get::<FnGbmBoDestroy>(b"gbm_bo_destroy\0")?,
                 bo_get_fd: *lib.get::<FnGbmBoGetFd>(b"gbm_bo_get_fd\0")?,
                 bo_get_stride: *lib.get::<FnGbmBoGetStride>(b"gbm_bo_get_stride\0")?,
+                bo_get_modifier: *lib.get::<FnGbmBoGetModifier>(b"gbm_bo_get_modifier\0")?,
+                bo_get_plane_count: *lib
+                    .get::<FnGbmBoGetPlaneCount>(b"gbm_bo_get_plane_count\0")?,
             })
         }
     }
