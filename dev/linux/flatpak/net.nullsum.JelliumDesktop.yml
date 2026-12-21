@@ -189,7 +189,9 @@ modules:
       - mkdir -p /app/lib/x86_64-linux-gnu/codecs-extra
       - install -Dm644 resources/linux/net.nullsum.JelliumDesktop.desktop /app/share/applications/net.nullsum.JelliumDesktop.desktop
       - install -Dm644 resources/linux/net.nullsum.JelliumDesktop.svg /app/share/icons/hicolor/scalable/apps/net.nullsum.JelliumDesktop.svg
-      - install -Dm644 build/flatpak/generated.metainfo.xml /app/share/metainfo/net.nullsum.JelliumDesktop.metainfo.xml
+      - install -Dm644 generated.metainfo.xml /app/share/metainfo/net.nullsum.JelliumDesktop.metainfo.xml
     sources:
       - type: dir
-        path: ../../..
+        path: ../../../build/flatpak/src
+      - type: file
+        path: ../../../build/flatpak/generated.metainfo.xml
