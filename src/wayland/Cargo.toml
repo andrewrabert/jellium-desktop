@@ -13,12 +13,10 @@ crate-type = ["rlib"]
 default = ["kde-palette"]
 kde-palette = ["dep:wayland-protocols-plasma"]
 
-[dependencies]
-parking_lot.workspace = true
-
 # The whole crate is `#![cfg(target_os = "linux")]`, so it's an empty rlib
 # elsewhere and the workspace builds uniformly on every platform.
 [target.'cfg(target_os = "linux")'.dependencies]
+parking_lot.workspace = true
 jfn-color = { path = "../color" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }

@@ -107,6 +107,9 @@ impl Surfaces {
     /// wgpu's adapter and device requests are futures; the caller awaits
     /// them. `on_failure` takes every failure of the device that no call
     /// returns, on the thread wgpu reports it on.
+    ///
+    /// # Errors
+    /// Returns an error if adapter selection or device initialization fails.
     #[cfg(not(target_os = "linux"))]
     pub async fn open(
         refresh: DisplayRefresh,

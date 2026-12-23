@@ -25,6 +25,9 @@ pub fn scale_from_dpi(dpi: u32) -> Option<Scale> {
 ///
 /// The system DPI is per-process, not per-display, so every position names
 /// the same scale.
+///
+/// # Errors
+/// Fails when the system DPI cannot be read or converted to a scale.
 #[cfg(target_os = "windows")]
 pub fn display_scale(at: Option<WindowPos>) -> Result<Scale, WindowStateError> {
     tracing::trace!(

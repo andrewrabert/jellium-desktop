@@ -13,13 +13,13 @@ use windows_core::Interface;
 enum Presenter {
     /// No frame has come yet; the first one's size builds the painter.
     AwaitingFrame,
-    Painter(Painter),
+    Painter(Box<Painter>),
     /// The caller of [`Layer::window_target`] presents to the visual itself,
     /// so no painter is ever built and no frame is ever accepted here.
     WindowTargetHolder,
 }
 
-pub(crate) struct Layer {
+pub struct Layer {
     visual: IDCompositionVisual,
     /// The process's wgpu device, which the painter is built on.
     gpu: Arc<Surfaces>,
@@ -27,15 +27,15 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
-    pub(crate) fn new(visual: IDCompositionVisual, gpu: Arc<Surfaces>) -> Layer {
-        Layer {
+    pub(crate) const fn new(visual: IDCompositionVisual, gpu: Arc<Surfaces>) -> Self {
+        Self {
             visual,
             gpu,
             presenter: Presenter::AwaitingFrame,
         }
     }
 
-    pub(crate) fn visual(&self) -> &IDCompositionVisual {
+    pub(crate) const fn visual(&self) -> &IDCompositionVisual {
         &self.visual
     }
 
@@ -88,10 +88,10 @@ impl Layer {
             let Some(visual) = NonNull::new(self.visual.as_raw()) else {
                 return Ok(None);
             };
-            self.presenter = Presenter::Painter(
+            self.presenter = Presenter::Painter(Box::new(
                 self.gpu
                     .new_surface(WindowTarget::CompositionVisual { visual }, size)?,
-            );
+            ));
         }
         match &mut self.presenter {
             Presenter::Painter(painter) => Ok(Some(painter)),

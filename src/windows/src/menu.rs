@@ -33,13 +33,13 @@ const NO_COMMAND: c_int = 0;
 
 /// Which menu requests an end applies to.
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum EndedMenu {
+pub enum EndedMenu {
     Request(MenuHandle),
     Every,
 }
 
 /// A menu request on its way to, or parked on, the window thread.
-pub(crate) struct Pending {
+pub struct Pending {
     items: Vec<MenuItem>,
     /// Anchor in logical (view) coordinates.
     x: c_int,
@@ -48,8 +48,8 @@ pub(crate) struct Pending {
 }
 
 /// The window thread's menu state. A menu's tracking loop re-enters the
-/// WndProc, so each field is touched only briefly.
-pub(crate) struct MenuState {
+/// `WndProc`, so each field is touched only briefly.
+pub struct MenuState {
     current: Cell<Option<MenuHandle>>,
     pending: RefCell<Option<Pending>>,
     tracking: Cell<bool>,
@@ -57,8 +57,8 @@ pub(crate) struct MenuState {
 }
 
 impl MenuState {
-    pub(crate) fn new() -> MenuState {
-        MenuState {
+    pub(crate) const fn new() -> Self {
+        Self {
             current: Cell::new(None),
             pending: RefCell::new(None),
             tracking: Cell::new(false),
@@ -111,7 +111,7 @@ impl MenuHost for HostWindow {
 /// Window thread: makes `pending` the current request. While a menu is
 /// tracking, the request is parked and the tracked menu ended; the frame that
 /// is tracking picks the parked request up once its menu returns.
-pub(crate) fn open(
+pub fn open(
     window: &WindowThreadState,
     hwnd: HWND,
     handle: MenuHandle,
@@ -136,7 +136,7 @@ pub(crate) fn open(
 }
 
 /// Window thread: dismisses the requests `ended` names.
-pub(crate) fn end(window: &WindowThreadState, ended: EndedMenu) -> Result<(), MenuTrackError> {
+pub fn end(window: &WindowThreadState, ended: EndedMenu) -> Result<(), MenuTrackError> {
     let menu = &window.menu;
     if let EndedMenu::Request(handle) = ended {
         if menu.current.get() != Some(handle) {
@@ -162,7 +162,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum MenuTrackError {
+pub enum MenuTrackError {
     #[error(transparent)]
     Anchor(#[from] Unrepresentable),
     #[error(transparent)]
@@ -173,7 +173,7 @@ pub(crate) enum MenuTrackError {
     Foreground,
     #[error("{tracked}; DestroyMenu: {destroy}")]
     Unwound {
-        tracked: Box<MenuTrackError>,
+        tracked: Box<Self>,
         destroy: windows::core::Error,
     },
 }
@@ -245,7 +245,7 @@ fn track(
         x: scale.to_physical(pending.x)?,
         y: scale.to_physical(pending.y)?,
     };
-    unsafe { ClientToScreen(hwnd, &mut pt) }.ok()?;
+    unsafe { ClientToScreen(hwnd, &raw mut pt) }.ok()?;
 
     if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
         return Err(MenuTrackError::Foreground);

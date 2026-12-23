@@ -1,7 +1,7 @@
 //! Windows input: the host window's keyboard, mouse and focus messages,
 //! translated into the platform-agnostic [`jfn_input::Router`] dispatches.
 //!
-//! [`on_message`] runs inside the host window's WndProc on the window thread
+//! [`on_message`] runs inside the host window's `WndProc` on the window thread
 //! (`crate::host_window`). mpv's embedded VO child is disabled, so Win32
 //! routes its input here.
 
@@ -27,10 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, HTCLIENT, IDC_APPSTARTING, IDC_ARROW,
     IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KF_EXTENDED, LoadCursorW, SetCursor, WM_APPCOMMAND,
-    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2,
+    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2,
 };
 use windows::core::PCWSTR;
 
@@ -50,37 +50,37 @@ use jfn_input::key::{KeyReport, PhysicalKey};
 use crate::host_window::{WindowThreadError, WindowThreadState};
 
 #[inline]
-fn loword_u32(v: u32) -> u16 {
+const fn loword_u32(v: u32) -> u16 {
     (v & 0xFFFF) as u16
 }
 
 #[inline]
-fn hiword_i16(v: u32) -> i16 {
+const fn hiword_i16(v: u32) -> i16 {
     ((v >> 16) & 0xFFFF) as i16
 }
 
 #[inline]
 fn get_x_lparam(lp: LPARAM) -> i32 {
-    (lp.0 as i16) as i32
+    i32::from(lp.0 as i16)
 }
 #[inline]
 fn get_y_lparam(lp: LPARAM) -> i32 {
-    ((lp.0 >> 16) as i16) as i32
+    i32::from((lp.0 >> 16) as i16)
 }
 
 #[inline]
-fn get_xbutton_wparam(wp: WPARAM) -> u16 {
+const fn get_xbutton_wparam(wp: WPARAM) -> u16 {
     hiword_i16(wp.0 as u32) as u16
 }
 
 #[inline]
-fn get_appcommand_lparam(lp: LPARAM) -> u16 {
+const fn get_appcommand_lparam(lp: LPARAM) -> u16 {
     (hiword_i16(lp.0 as u32) as u16) & 0x7FFF
 }
 
 /// The physical key `lparam` names: the scancode, `0xE0`-prefixed when the
 /// extended bit is set.
-fn physical_key(lparam: LPARAM) -> PhysicalKey {
+const fn physical_key(lparam: LPARAM) -> PhysicalKey {
     let scancode = ((lparam.0 >> 16) as u32 & 0xff) as u16;
     let extended = ((lparam.0 >> 16) as u32 & KF_EXTENDED) != 0;
     PhysicalKey::Windows(if extended {
@@ -108,7 +108,7 @@ fn toplevel_active(hwnd: HWND) -> bool {
 
 #[inline]
 fn is_key_down(vk: u16) -> bool {
-    let s = unsafe { GetKeyState(vk as i32) };
+    let s = unsafe { GetKeyState(i32::from(vk)) };
     (s as u16 & 0x8000) != 0
 }
 
@@ -147,10 +147,10 @@ fn keyboard_modifiers(wp: WPARAM, lp: LPARAM) -> u32 {
     if is_key_down(VK_MENU.0) {
         m |= EVENTFLAG_ALT_DOWN;
     }
-    if (unsafe { GetKeyState(VK_NUMLOCK.0 as i32) } & 1) != 0 {
+    if (unsafe { GetKeyState(i32::from(VK_NUMLOCK.0)) } & 1) != 0 {
         m |= EVENTFLAG_NUM_LOCK_ON;
     }
-    if (unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1) != 0 {
+    if (unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1) != 0 {
         m |= EVENTFLAG_CAPS_LOCK_ON;
     }
 
@@ -222,8 +222,14 @@ fn keyboard_modifiers(wp: WPARAM, lp: LPARAM) -> u32 {
     m
 }
 
-fn cef_cursor_to_win(shape: CursorShape) -> PCWSTR {
-    use CursorShape::*;
+const fn cef_cursor_to_win(shape: CursorShape) -> PCWSTR {
+    use CursorShape::{
+        ColumnResize, Cross, EastResize, EastWestResize, Grab, Grabbing, Hand, Help, IBeam,
+        MiddlePanning, MiddlePanningHorizontal, MiddlePanningVertical, Move, NoDrop,
+        NorthEastResize, NorthEastSouthWestResize, NorthResize, NorthSouthResize, NorthWestResize,
+        NorthWestSouthEastResize, NotAllowed, Progress, RowResize, SouthEastResize, SouthResize,
+        SouthWestResize, Wait, WestResize,
+    };
     match shape {
         Cross => IDC_CROSS,
         Hand | Grab | Grabbing => IDC_HAND,
@@ -241,9 +247,8 @@ fn cef_cursor_to_win(shape: CursorShape) -> PCWSTR {
     }
 }
 
-fn msg_to_button_code(msg: u32) -> u32 {
+const fn msg_to_button_code(msg: u32) -> u32 {
     match msg {
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => BTN_LEFT,
         WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => BTN_RIGHT,
         WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => BTN_MIDDLE,
         _ => BTN_LEFT,
@@ -251,7 +256,7 @@ fn msg_to_button_code(msg: u32) -> u32 {
 }
 
 #[inline]
-fn is_button_down(msg: u32) -> bool {
+const fn is_button_down(msg: u32) -> bool {
     matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
 }
 
@@ -267,7 +272,7 @@ fn window_point(p: LogicalPoint) -> jfn_platform_abi::WindowPoint {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PointerError {
+pub enum PointerError {
     #[error(transparent)]
     Win32(#[from] windows::core::Error),
     #[error(transparent)]
@@ -278,8 +283,8 @@ pub(crate) enum PointerError {
 
 fn leave_point(state: &WindowThreadState, hwnd: HWND) -> Result<LogicalPoint, PointerError> {
     let mut pt = POINT::default();
-    unsafe { GetCursorPos(&mut pt) }?;
-    unsafe { ScreenToClient(hwnd, &mut pt) }.ok()?;
+    unsafe { GetCursorPos(&raw mut pt) }?;
+    unsafe { ScreenToClient(hwnd, &raw mut pt) }.ok()?;
     Ok(view_point(state, pt.x, pt.y)?)
 }
 
@@ -302,7 +307,7 @@ const PROCESSED_TRUE: LRESULT = LRESULT(1);
 
 /// Shows `shape` as the cursor. A shape whose cursor fails to load leaves
 /// the cursor as it was.
-pub(crate) fn set_cursor(shape: CursorShape) -> windows::core::Result<()> {
+pub fn set_cursor(shape: CursorShape) -> windows::core::Result<()> {
     let cursor = match shape {
         CursorShape::None => None,
         shape => Some(unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) }?),
@@ -313,7 +318,7 @@ pub(crate) fn set_cursor(shape: CursorShape) -> windows::core::Result<()> {
 
 /// Handles one input message for the host window; `None` leaves it to
 /// `DefWindowProcW`.
-pub(crate) fn on_message(
+pub fn on_message(
     state: &WindowThreadState,
     hwnd: HWND,
     msg: u32,
@@ -337,7 +342,7 @@ pub(crate) fn on_message(
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                match unsafe { TrackMouseEvent(&mut track) } {
+                match unsafe { TrackMouseEvent(&raw mut track) } {
                     Ok(()) => state.leave_tracked.set(true),
                     Err(e) => state.fail(WindowThreadError::MouseTracking(e)),
                 }
@@ -367,11 +372,26 @@ pub(crate) fn on_message(
                     }
                     Err(e) => state.fail(PointerError::from(e).into()),
                 },
-                Err(e) => state.fail(PointerError::from(e).into()),
+                Err(e) => state.fail(e.into()),
             }
             return Some(PROCESSED);
         }
 
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR
+        | WM_SETFOCUS | WM_KILLFOCUS => return keyboard_message(state, hwnd, msg, wp, lp),
+        _ => return button_message(state, hwnd, msg, wp, lp),
+    }
+    None
+}
+
+fn button_message(
+    state: &WindowThreadState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
         | WM_MBUTTONUP => {
             let down = is_button_down(msg);
@@ -398,7 +418,7 @@ pub(crate) fn on_message(
             }
             state.router.mouse_button(
                 msg_to_button_code(msg),
-                if down { 1 } else { 0 },
+                i32::from(down),
                 window_point(p),
                 mouse_modifiers(wp),
             );
@@ -417,7 +437,7 @@ pub(crate) fn on_message(
         }
 
         WM_APPCOMMAND => {
-            let cmd = get_appcommand_lparam(lp) as u32;
+            let cmd = u32::from(get_appcommand_lparam(lp));
             if cmd == APPCOMMAND_BROWSER_BACKWARD.0 {
                 state.router.history_nav(HistoryDirection::Back);
                 return Some(PROCESSED_TRUE);
@@ -428,44 +448,43 @@ pub(crate) fn on_message(
             }
         }
 
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let mut pt = POINT {
                 x: get_x_lparam(lp),
                 y: get_y_lparam(lp),
             };
-            if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
+            if let Err(e) = unsafe { ScreenToClient(hwnd, &raw mut pt) }.ok() {
                 state.fail(PointerError::from(e).into());
                 return Some(PROCESSED);
             }
-            let delta = hiword_i16(wp.0 as u32) as i32;
+            let delta = i32::from(hiword_i16(wp.0 as u32));
+            let (dx, dy) = if msg == WM_MOUSEWHEEL {
+                (0, delta)
+            } else {
+                (delta, 0)
+            };
             match view_point(state, pt.x, pt.y) {
                 Ok(p) => state
                     .router
-                    .scroll(window_point(p), 0, delta, mouse_modifiers(wp)),
+                    .scroll(window_point(p), dx, dy, mouse_modifiers(wp)),
                 Err(e) => state.fail(PointerError::from(e).into()),
             }
             return Some(PROCESSED);
         }
 
-        WM_MOUSEHWHEEL => {
-            let mut pt = POINT {
-                x: get_x_lparam(lp),
-                y: get_y_lparam(lp),
-            };
-            if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
-                state.fail(PointerError::from(e).into());
-                return Some(PROCESSED);
-            }
-            let delta = hiword_i16(wp.0 as u32) as i32;
-            match view_point(state, pt.x, pt.y) {
-                Ok(p) => state
-                    .router
-                    .scroll(window_point(p), delta, 0, mouse_modifiers(wp)),
-                Err(e) => state.fail(PointerError::from(e).into()),
-            }
-            return Some(PROCESSED);
-        }
+        _ => {}
+    }
+    None
+}
 
+fn keyboard_message(
+    state: &WindowThreadState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u16;
             if vk == VK_F4.0 && msg == WM_SYSKEYDOWN && is_key_down(VK_MENU.0) {
@@ -486,7 +505,7 @@ pub(crate) fn on_message(
             state.router.key(KeyReport {
                 pressed,
                 modifiers: keyboard_modifiers(wp, lp),
-                windows_key_code: vk as i32,
+                windows_key_code: i32::from(vk),
                 native_key_code: lp.0 as i32,
                 is_system_key: is_sys,
                 character: 0,

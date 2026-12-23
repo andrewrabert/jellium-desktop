@@ -9,12 +9,10 @@ publish.workspace = true
 name = "jfn_linux_util"
 crate-type = ["rlib"]
 
-[dependencies]
-parking_lot.workspace = true
-
 # The whole crate is `#![cfg(target_os = "linux")]`, so it's an empty rlib
 # elsewhere and the workspace builds uniformly on every platform.
 [target.'cfg(target_os = "linux")'.dependencies]
+parking_lot.workspace = true
 cursor-icon = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive"] }
 drm-fourcc = "2"

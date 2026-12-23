@@ -31,11 +31,8 @@ use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RoGetA
 use windows::core::HSTRING;
 
 /// Start the sink. `hwnd_raw` is the HWND of the app's top-level window —
-/// required to bind SMTC via ISystemMediaTransportControlsInterop::GetForWindow.
-pub(crate) fn start(
-    hwnd_raw: isize,
-    playback: CoordinatorHandle,
-) -> Result<RunningSink, PlatformError> {
+/// required to bind SMTC via `ISystemMediaTransportControlsInterop::GetForWindow`.
+pub fn start(hwnd_raw: isize, playback: CoordinatorHandle) -> Result<RunningSink, PlatformError> {
     let events = playback.subscribe_events();
     sink_core::run_sink("windows-sink", events, move || {
         Ok(WindowsSink {
@@ -71,7 +68,7 @@ impl QueuedSink for WindowsSink {
 }
 
 struct Smtc {
-    smtc: SystemMediaTransportControls,
+    controls: SystemMediaTransportControls,
     updater: windows::Media::SystemMediaTransportControlsDisplayUpdater,
     button_token: i64,
     seek_token: i64,
@@ -112,7 +109,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
                     let served = args
                         .as_ref()
                         .ok_or_else(|| windows::core::Error::from(E_POINTER))
-                        .and_then(|args| args.Button())
+                        .and_then(windows::Media::SystemMediaTransportControlsButtonPressedEventArgs::Button)
                         .map_err(|e| PlatformError::new("SMTC button", e))
                         .and_then(|button| on_button_pressed(button, &playback));
                     if let Err(e) = served {
@@ -134,7 +131,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
                 let requested = args
                     .as_ref()
                     .ok_or_else(|| windows::core::Error::from(E_POINTER))
-                    .and_then(|args| args.RequestedPlaybackPosition());
+                    .and_then(windows::Media::PlaybackPositionChangeRequestedEventArgs::RequestedPlaybackPosition);
                 match requested {
                     Ok(span) => {
                         let pos_us = span.duration / 10;
@@ -150,7 +147,7 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
 
     tracing::info!(target: "Media", "[SMTC] Initialized");
     Ok(Smtc {
-        smtc,
+        controls: smtc,
         updater,
         button_token,
         seek_token,
@@ -159,11 +156,12 @@ fn init_smtc(hwnd_raw: isize, playback: &CoordinatorHandle) -> windows::core::Re
 }
 
 fn teardown_smtc(s: &Smtc) -> windows::core::Result<()> {
-    s.smtc.RemoveButtonPressed(s.button_token)?;
-    s.smtc.RemovePlaybackPositionChangeRequested(s.seek_token)?;
+    s.controls.RemoveButtonPressed(s.button_token)?;
+    s.controls
+        .RemovePlaybackPositionChangeRequested(s.seek_token)?;
     s.updater.ClearAll()?;
     s.updater.Update()?;
-    s.smtc.SetIsEnabled(false)
+    s.controls.SetIsEnabled(false)
 }
 
 fn on_button_pressed(
@@ -203,8 +201,8 @@ fn deliver(state: &mut WinState, smtc: &mut Smtc, ev: &PlaybackEvent) -> windows
             smtc.cached_thumbnail = Some(ref_stream);
         }
         PlaybackEventKind::QueueCapsChanged => {
-            smtc.smtc.SetIsNextEnabled(ev.can_go_next)?;
-            smtc.smtc.SetIsPreviousEnabled(ev.can_go_prev)?;
+            smtc.controls.SetIsNextEnabled(ev.can_go_next)?;
+            smtc.controls.SetIsPreviousEnabled(ev.can_go_prev)?;
         }
         PlaybackEventKind::Started
         | PlaybackEventKind::Paused
@@ -216,11 +214,13 @@ fn deliver(state: &mut WinState, smtc: &mut Smtc, ev: &PlaybackEvent) -> windows
             state.phase = Some(p);
             match p {
                 Phase::Playing => {
-                    smtc.smtc.SetPlaybackStatus(MediaPlaybackStatus::Playing)?;
+                    smtc.controls
+                        .SetPlaybackStatus(MediaPlaybackStatus::Playing)?;
                     update_display_properties(state, smtc)?;
                 }
                 Phase::Paused => {
-                    smtc.smtc.SetPlaybackStatus(MediaPlaybackStatus::Paused)?;
+                    smtc.controls
+                        .SetPlaybackStatus(MediaPlaybackStatus::Paused)?;
                     update_timeline(state, smtc)?;
                 }
                 Phase::Stopped => {
@@ -229,7 +229,8 @@ fn deliver(state: &mut WinState, smtc: &mut Smtc, ev: &PlaybackEvent) -> windows
                     smtc.cached_thumbnail = None;
                     smtc.updater.ClearAll()?;
                     smtc.updater.Update()?;
-                    smtc.smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped)?;
+                    smtc.controls
+                        .SetPlaybackStatus(MediaPlaybackStatus::Stopped)?;
                     return Ok(());
                 }
             }
@@ -292,21 +293,28 @@ fn update_timeline(state: &WinState, s: &Smtc) -> windows::core::Result<()> {
     tl.SetPosition(to_ticks(state.position_us))?;
     tl.SetMinSeekTime(TimeSpan { duration: 0 })?;
     tl.SetMaxSeekTime(to_ticks(state.metadata.duration_us))?;
-    s.smtc.UpdateTimelineProperties(&tl)
+    s.controls.UpdateTimelineProperties(&tl)
 }
 
 fn decode_base64(s: &str) -> windows::core::Result<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut needed: u32 = 0;
     unsafe {
-        CryptStringToBinaryA(bytes, CRYPT_STRING_BASE64, None, &mut needed, None, None)?;
+        CryptStringToBinaryA(
+            bytes,
+            CRYPT_STRING_BASE64,
+            None,
+            &raw mut needed,
+            None,
+            None,
+        )?;
         let mut buf = vec![0u8; needed as usize];
         let mut got = needed;
         CryptStringToBinaryA(
             bytes,
             CRYPT_STRING_BASE64,
             Some(buf.as_mut_ptr()),
-            &mut got,
+            &raw mut got,
             None,
             None,
         )?;

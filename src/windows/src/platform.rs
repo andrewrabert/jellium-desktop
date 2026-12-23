@@ -14,11 +14,11 @@ use jfn_platform_abi::{Scale, WindowStateError};
 
 use crate::monitor::Monitor;
 
-pub(crate) fn win_display_scale() -> Result<Scale, WindowStateError> {
+pub fn win_display_scale() -> Result<Scale, WindowStateError> {
     crate::scale::scale_from_dpi(unsafe { GetDpiForSystem() }).ok_or(WindowStateError::ZeroDpi)
 }
 
-pub(crate) fn win_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
+pub fn win_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
     clamp_to_screen(g, Monitor::find, || primary_work_bounds().map(Some))
 }
 
