@@ -31,7 +31,7 @@ ash = "0.38"
 wgpu-hal = { version = "=30.0.2", features = ["dx12"] }
 # Match wgpu-hal's windows version: shared-texture import passes COM resources,
 # handles, adapter descriptions and errors directly across this boundary.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
