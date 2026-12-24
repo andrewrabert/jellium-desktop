@@ -299,12 +299,28 @@ impl HostWindow {
 
     /// Spawns the task on `rt` that notifies the playback's window-change
     /// subscribers of each published window change, starting with the value current now.
-    pub(crate) fn start_notifier(&self, rt: &tokio::runtime::Handle) -> Result<(), NoHostWindow> {
-        let mut changes = self.live.get().ok_or(NoHostWindow)?.state.clone();
+    pub(crate) fn start_notifier(
+        &self,
+        rt: &tokio::runtime::Handle,
+        display: jfn_gpu_paint::DisplayRefresh,
+    ) -> Result<(), NoHostWindow> {
+        let live = self.live.get().ok_or(NoHostWindow)?;
+        let hwnd_raw = live.hwnd;
+        let mut changes = live.state.clone();
         changes.mark_changed();
         let subscribers = self.playback.window_changes().clone();
         let task = rt.spawn(async move {
+            let mut last_monitor: Option<isize> = None;
             while changes.changed().await.is_ok() {
+                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let monitor_raw = monitor.0 as isize;
+                if last_monitor != Some(monitor_raw) {
+                    last_monitor = Some(monitor_raw);
+                    if let Some(rate) = Monitor::of(monitor).ok().and_then(|m| m.refresh_rate()) {
+                        display.report(jfn_gpu_paint::RefreshSource::OutputMode, rate);
+                    }
+                }
                 subscribers.notify();
             }
         });

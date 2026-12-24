@@ -305,9 +305,14 @@ impl Platform for WindowsPlatform {
                 .window
                 .hwnd()
                 .map_err(|e| Error::backend("Windows host window", e))?;
+            if let Some(rate) = crate::monitor::refresh_rate_for_window(hwnd) {
+                gpu.refresh()
+                    .report(jfn_gpu_paint::RefreshSource::OutputMode, rate);
+            }
+            let refresh = gpu.refresh().clone();
             self.window.renderer.init(hwnd, gpu)?;
             self.window
-                .start_notifier(rt)
+                .start_notifier(rt, refresh)
                 .map_err(|e| Error::backend("Windows window notifier", e))?;
             tracing::info!("Windows DirectComposition compositor initialized");
             Ok(())
