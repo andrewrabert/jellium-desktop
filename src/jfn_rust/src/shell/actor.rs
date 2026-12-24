@@ -1195,6 +1195,12 @@ async fn paint(
     cursor: Cursor,
     redraw: &Redraw,
 ) -> Result<Painted, jfn_gpu_paint::SurfaceLost> {
+    // Hidden shell overlays never present. Resizing their DXGI buffers on each
+    // window change strands unpresented allocations in System, so defer the
+    // resize until right before the visibility commit for the next shown frame.
+    if cfg!(windows) && model.visibility().is_shown() {
+        painter.sync_swapchain();
+    }
     Ok(match apply_visibility(surface, model).await {
         Visibility::Hidden => Painted::Hidden,
         Visibility::Shown => match painter.acquire()? {

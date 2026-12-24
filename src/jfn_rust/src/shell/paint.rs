@@ -19,6 +19,7 @@ pub struct Painter {
     swapchain: Swapchain,
     renderer: Renderer,
     viewport: Viewport,
+    size: FrameSize,
     cache: Cache,
 }
 
@@ -48,7 +49,8 @@ impl Painter {
         extent: WindowExtent,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, SurfaceLost> {
-        let swapchain = gpu.new_swapchain(target, frame_size(extent))?;
+        let size = frame_size(extent);
+        let swapchain = gpu.new_swapchain(target, size)?;
         let engine = Engine::new(
             gpu.adapter(),
             gpu.device().clone(),
@@ -69,6 +71,7 @@ impl Painter {
             swapchain,
             renderer,
             viewport: viewport(extent),
+            size,
             cache: Cache::new(),
         })
     }
@@ -90,8 +93,15 @@ impl Painter {
         self.cache = ui.into_cache();
     }
 
+    pub fn sync_swapchain(&mut self) {
+        self.swapchain.resize(self.size);
+    }
+
     pub fn resize(&mut self, extent: WindowExtent) {
-        self.swapchain.resize(frame_size(extent));
+        self.size = frame_size(extent);
+        if !cfg!(windows) {
+            self.swapchain.resize(self.size);
+        }
         self.viewport = viewport(extent);
         hint_scale(&mut self.renderer, extent);
     }

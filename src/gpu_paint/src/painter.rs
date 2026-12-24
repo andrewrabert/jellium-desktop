@@ -457,7 +457,9 @@ impl Surface {
         upload.write(&self.ctx.queue, frame, cw, ch);
         let bind_group = upload.bind_group.clone();
         self.upload = Some(upload);
-        self.draw_and_present(&bind_group, None, Viewport::Swapchain, on_present)
+        let (presented, _submission) =
+            self.draw_and_present(&bind_group, None, Viewport::Swapchain, on_present)?;
+        Ok(presented)
     }
 
     /// Present a shared texture, latching the shared kind on this surface's
@@ -502,9 +504,25 @@ impl Surface {
             SharedBinding::LastFrame(bind_group) if imported.reused => bind_group,
             _ => bind_texture(&self.ctx, "jfn_gpu_paint shared bg", &imported.texture),
         };
-        let result = self.draw_and_present(&bind_group, imported.acquire, viewport, on_present);
-        self.shared_binding = SharedBinding::LastFrame(bind_group);
-        result
+        let (presented, submission) =
+            self.draw_and_present(&bind_group, imported.acquire, viewport, on_present)?;
+        // DX12 never reuses an import. The CEF shared texture belongs to the
+        // current callback, so release our opened ID3D12Resource before
+        // returning to CEF rather than leaving it pinned in wgpu's in-flight
+        // submission tracker.
+        if cfg!(windows) {
+            drop(bind_group);
+            drop(imported);
+            if let Err(error) = self.ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            }) {
+                return Err(SurfaceLost::from(error).into());
+            }
+        } else {
+            self.shared_binding = SharedBinding::LastFrame(bind_group);
+        }
+        Ok(presented)
     }
 
     // ----- internals -----
@@ -601,7 +619,7 @@ impl Surface {
         external_image: Option<u64>,
         viewport: Viewport,
         on_present: impl FnOnce(),
-    ) -> Result<Presented, PresentFailed> {
+    ) -> Result<(Presented, wgpu::SubmissionIndex), PresentFailed> {
         let AcquiredFrame { frame, suboptimal } = self.acquire_frame()?;
         let view = frame
             .texture
@@ -656,7 +674,7 @@ impl Surface {
             }
             pass.draw(0..3, 0..1);
         }
-        self.ctx.queue.submit(std::iter::once(encoder.finish()));
+        let submission = self.ctx.queue.submit(std::iter::once(encoder.finish()));
         // The gate covers the submits alone: a FIFO present blocks until the
         // compositor releases the previous frame, and nothing may be forced to
         // wait behind it.
@@ -670,7 +688,7 @@ impl Surface {
         if suboptimal {
             self.configure_now();
         }
-        Ok(Presented::issued())
+        Ok((Presented::issued(), submission))
     }
 }
 

@@ -1110,10 +1110,11 @@ fn boot_display_hz(
 ) -> jfn_mpv::Result<(f64, Option<jfn_gpu_paint::RefreshRate>)> {
     playback.seed_display_hz(mpv)?;
     let hz = playback.display_hz();
-    let rate = jfn_gpu_paint::RefreshRate::from_hz(hz);
-    if let Some(rate) = rate {
+    if let Some(rate) = jfn_gpu_paint::RefreshRate::from_hz(hz) {
         display.report(jfn_gpu_paint::RefreshSource::MpvDisplayFps, rate);
     }
+    let rate = display.rate();
+    let hz = rate.map_or(hz, jfn_gpu_paint::RefreshRate::hz);
     Ok((hz, rate))
 }
 
