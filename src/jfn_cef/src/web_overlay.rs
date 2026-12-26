@@ -140,6 +140,19 @@ pub enum CloseDeliveryError {
     PostRejected,
     #[error("the accepted TID_UI browser-close task was canceled")]
     TaskCanceled,
+    #[cfg(any(windows, test))]
+    #[error("timed out waiting for CEF browser drain")]
+    DrainTimedOut,
+}
+
+#[cfg(any(windows, test))]
+async fn bounded_close(
+    close: impl Future<Output = Result<(), CloseDeliveryError>>,
+    budget: std::time::Duration,
+) -> Result<(), CloseDeliveryError> {
+    tokio::time::timeout(budget, close)
+        .await
+        .map_err(|_| CloseDeliveryError::DrainTimedOut)?
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -447,8 +460,8 @@ impl WebOverlay {
     /// Awaited from a task, never from `TID_UI`.
     ///
     /// # Errors
-    /// Fails when called on the CEF UI thread, or when the close task is rejected
-    /// or canceled.
+    /// Fails on the CEF UI thread, on rejected or canceled delivery, or when
+    /// browser drain exceeds the Windows shutdown deadline.
     pub async fn close(&self) -> Result<(), CloseDeliveryError> {
         // Retained overlay handles remain harmless after CefShutdown.
         if self.inner.session.is_drained() {
@@ -465,7 +478,15 @@ impl WebOverlay {
         self.inner
             .session
             .drain(async {
-                self.drain_browser().await?;
+                // The Windows main loop waits for this task. A lost close
+                // callback or retained client must not strand the window.
+                // Timeout leaves the session Closing so native shutdown
+                // follows the same abandonment path as canceled delivery.
+                let close = self.drain_browser();
+                #[cfg(windows)]
+                // Match the measured Windows SPI_GETWAITTOKILLTIMEOUT (5000 ms).
+                let close = bounded_close(close, std::time::Duration::from_secs(5));
+                close.await?;
                 let released =
                     std::mem::replace(&mut *self.inner.phase.lock(), OverlayPhase::Released);
                 drop(released);
@@ -714,5 +735,27 @@ impl cef::ImplTask for SetRefreshTask {
 
     fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
         self.cef.raw()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloseDeliveryError, bounded_close};
+    use crate::runtime::Session;
+    use std::time::Duration;
+
+    #[test]
+    fn stalled_browser_close_never_confirms_drain() -> std::io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let session = Session::new(rt.handle());
+        assert!(session.register_overlay());
+        let result =
+            rt.block_on(session.drain(bounded_close(std::future::pending(), Duration::ZERO)));
+        assert_eq!(result, Err(CloseDeliveryError::DrainTimedOut));
+        assert!(!session.is_active());
+        assert!(!session.is_drained());
+        Ok(())
     }
 }
