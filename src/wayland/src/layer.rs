@@ -10,7 +10,8 @@ use jfn_gpu_paint::WindowTarget;
 
 use smithay_client_toolkit::shm::slot::ActivateSlotError;
 
-use crate::wl_state::{Acked, Callbacks, DispatchState, FrameBuffer};
+use crate::client::ClientState;
+use crate::overlays::{Acked, Callbacks, DrawError, FrameBuffer};
 
 /// Proof that the layer's surface was committed, minted at the commit.
 pub struct Committed(());
@@ -30,7 +31,7 @@ pub enum PresentError {
     #[error("the frame is not of the layer's paint tier")]
     WrongBackend,
     #[error(transparent)]
-    ShmDraw(#[from] crate::wl_state::DrawError),
+    ShmDraw(#[from] DrawError),
     #[error("shm buffer attach: {0}")]
     Attach(#[from] ActivateSlotError),
     #[error("a shared frame arrived, but the compositor has no zwp_linux_dmabuf_v1")]
@@ -54,7 +55,7 @@ impl ViewportState {
     /// extent: no source and no destination.
     ///
     /// [`LayerSurface::set_viewport`] sends neither for a non-positive axis,
-    /// and `wl_ops::accepts` refuses every frame until the first publish, so
+    /// and `overlays::accepts` refuses every frame until the first publish, so
     /// nothing is presented against it.
     pub(crate) const UNPUBLISHED: Self = Self {
         lw: 0,
@@ -120,7 +121,7 @@ impl LayerSurface {
     pub(crate) fn commit_acked(
         &self,
         callbacks: &'static Callbacks,
-        qh: &QueueHandle<DispatchState>,
+        qh: &QueueHandle<ClientState>,
         carries_buffer: bool,
     ) -> Acked {
         if carries_buffer {
@@ -204,7 +205,7 @@ impl SurfaceRef {
         }
     }
 
-    pub(crate) fn destroy(self) {
+    pub(crate) fn destroy_in_place(&self) {
         self.viewport.destroy();
         self.surface.destroy();
     }

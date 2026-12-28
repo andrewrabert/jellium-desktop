@@ -637,7 +637,7 @@ impl WlCallbackHandler for RoundtripCb {
 
 /// Installed on mpv's video surface: mpv's commit caches its (synchronized)
 /// buffer, then a present is requested from the single root-commit owner
-/// (`root_window`), which applies it atomically with the window geometry. mpv
+/// (`client`), which applies it atomically with the window geometry. mpv
 /// never commits the root itself — the owner is the sole root committer.
 struct ChildPresentH {
     rt: &'static WlRuntime,
@@ -647,6 +647,6 @@ impl WlSurfaceHandler for ChildPresentH {
     fn handle_commit(&mut self, receiver: &Rc<WlSurface>) {
         self.relay
             .sent("wl_surface.commit", receiver.try_send_commit());
-        self.rt.root().request_present();
+        self.rt.client().request_present();
     }
 }

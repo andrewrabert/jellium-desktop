@@ -2685,6 +2685,7 @@ dependencies = [
  "libloading 0.9.1",
  "nix",
  "parking_lot 0.13.0",
+ "slotmap",
  "smithay-client-toolkit",
  "tempfile",
  "thiserror 2.0.27",

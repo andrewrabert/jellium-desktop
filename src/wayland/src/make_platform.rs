@@ -14,9 +14,9 @@
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::overlays;
 use crate::paint_override::WlPaintOverride;
 use crate::runtime::WlRuntime;
-use crate::wl_ops;
 
 use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
@@ -37,21 +37,19 @@ pub struct WaylandTitlebar {
 
 impl TitlebarControls for WaylandTitlebar {
     fn minimize(&self) {
-        self.rt.root().set_minimized();
+        self.rt.client().set_minimized();
     }
 
     fn toggle_maximize(&self) {
-        self.rt.root().toggle_maximize();
+        self.rt.client().toggle_maximize();
     }
 
     fn start_move(&self) {
-        self.rt.root().start_move(self.rt.seat());
+        self.rt.client().start_move();
     }
 
     fn start_resize(&self, edge: c_int) {
-        self.rt
-            .root()
-            .start_resize(self.rt.seat(), edge.cast_unsigned());
+        self.rt.client().start_resize(edge.cast_unsigned());
     }
 }
 
@@ -173,20 +171,15 @@ impl Platform for WaylandPlatform {
     }
 
     fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
-        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Web)
-            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
+        overlays::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Web)
     }
 
     fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
-        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Shell)
-            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
+        overlays::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Shell)
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
-        wl_ops::free_surface(
-            self.rt(),
-            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
-        )
+        overlays::free_surface(self.rt(), s)
     }
 
     fn surface_present<'a>(
@@ -194,28 +187,17 @@ impl Platform for WaylandPlatform {
         s: SurfaceHandle,
         frame: PaintFrame<'a>,
     ) -> Result<Presented, PaintFrame<'a>> {
-        wl_ops::present(
-            self.rt(),
-            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
-            frame,
-        )
+        overlays::present(self.rt(), s, frame)
     }
 
     fn surface_resize(&self, _s: SurfaceHandle, _size: SurfaceSize) {}
 
     fn surface_window_target(&self, s: SurfaceHandle) -> Option<jfn_platform_abi::WindowTarget> {
-        wl_ops::window_target(
-            self.rt(),
-            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
-        )
+        overlays::window_target(self.rt(), s)
     }
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
-        wl_ops::set_visibility(
-            self.rt(),
-            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
-            visibility,
-        )
+        overlays::set_visibility(self.rt(), s, visibility)
     }
 
     fn menu_delivery(
@@ -279,12 +261,12 @@ impl Platform for WaylandPlatform {
     }
 
     fn set_fullscreen(&self, v: bool) -> Result<(), PlatformError> {
-        self.rt().root().set_fullscreen(v);
+        self.rt().client().set_fullscreen(v);
         Ok(())
     }
 
     fn toggle_fullscreen(&self) -> Result<(), PlatformError> {
-        self.rt().root().toggle_fullscreen();
+        self.rt().client().toggle_fullscreen();
         Ok(())
     }
 
@@ -296,7 +278,7 @@ impl Platform for WaylandPlatform {
         &self,
         at: Option<jfn_platform_abi::WindowPos>,
     ) -> Result<jfn_platform_abi::Scale, PlatformError> {
-        crate::scale_probe::probe_scale(crate::scale_probe::ProbeTarget::at(at))
+        crate::probe::probe_scale(crate::probe::ProbeTarget::at(at))
             .map(crate::scale::Scale120::scale)
             .map_err(|e| PlatformError::new("output scale probe", e))
     }
@@ -310,9 +292,10 @@ impl Platform for WaylandPlatform {
 
     fn set_cursor(&self, shape: CursorShape) -> Result<(), PlatformError> {
         self.rt()
-            .input()
-            .map(|input| input.set_cursor(shape))
-            .ok_or_else(|| PlatformError::new("cursor", "the input thread is not running"))
+            .client()
+            .set_cursor(shape)
+            .then_some(())
+            .ok_or_else(|| PlatformError::new("cursor", "the Wayland client is not running"))
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError> {
@@ -327,7 +310,7 @@ impl Platform for WaylandPlatform {
         mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
     ) -> Result<(), PlatformError> {
         theme_color.mark_changed();
-        self.rt().root().follow_theme_color(theme_color);
+        self.rt().client().follow_theme_color(theme_color);
         Ok(())
     }
 
@@ -336,7 +319,7 @@ impl Platform for WaylandPlatform {
     }
 
     fn effective_decorations(&self) -> jfn_platform_abi::EffectiveDecorations {
-        self.rt().root().effective_decorations()
+        self.rt().client().effective_decorations()
     }
 
     fn set_titlebar_present(&self, present: bool) -> Result<(), PlatformError> {

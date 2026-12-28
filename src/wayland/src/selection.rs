@@ -40,8 +40,8 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use jfn_platform_abi::{OnText, PlatformError};
 
-use crate::input::State;
-use crate::wl_state::{InitError, advertised};
+use crate::client::ClientState;
+use crate::overlays::{InitError, advertised};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SelectionError {
@@ -223,17 +223,15 @@ impl SelectionState {
     pub(crate) fn bind(
         selections: &'static Selections,
         globals: &GlobalList,
-        qh: &QueueHandle<State>,
-        seat: &WlSeat,
+        qh: &QueueHandle<ClientState>,
+        seat: Option<&WlSeat>,
     ) -> Result<Self, InitError> {
         selections.note_globals(globals);
         let manager = advertised(
             DataDeviceManagerState::bind(globals, qh),
             "wl_data_device_manager",
         )?;
-        let device = manager
-            .as_ref()
-            .map(|manager| manager.get_data_device(qh, seat));
+        let device = seat.and_then(|seat| manager.as_ref().map(|m| m.get_data_device(qh, seat)));
         let primary_manager = advertised(
             PrimarySelectionManagerState::bind(globals, qh),
             "zwp_primary_selection_device_manager_v1",
@@ -241,9 +239,11 @@ impl SelectionState {
         selections
             .primary_available
             .store(primary_manager.is_some(), Ordering::Release);
-        let primary_device = primary_manager
-            .as_ref()
-            .map(|manager| manager.get_selection_device(qh, seat));
+        let primary_device = seat.and_then(|seat| {
+            primary_manager
+                .as_ref()
+                .map(|m| m.get_selection_device(qh, seat))
+        });
         Ok(Self {
             manager,
             device,
@@ -258,6 +258,19 @@ impl SelectionState {
             writes: Vec::new(),
             next_write: 0,
         })
+    }
+
+    pub(crate) fn attach_seat(&mut self, qh: &QueueHandle<ClientState>, seat: &WlSeat) {
+        if self.device.is_none()
+            && let Some(manager) = self.manager.as_ref()
+        {
+            self.device = Some(manager.get_data_device(qh, seat));
+        }
+        if self.primary_device.is_none()
+            && let Some(manager) = self.primary_manager.as_ref()
+        {
+            self.primary_device = Some(manager.get_selection_device(qh, seat));
+        }
     }
 
     fn offered(&self, source: &WlDataSource) -> Option<&str> {
@@ -290,7 +303,7 @@ impl SelectionState {
     }
 }
 
-impl State {
+impl ClientState {
     /// Serves the pipe [`SelectionState::pipe_ready`] reported. Runs on the
     /// input thread.
     pub(crate) fn serve_pipe(&mut self, ready: PipeReady) -> Result<(), SelectionError> {
@@ -320,7 +333,7 @@ impl State {
         kind: Kind,
         text: &str,
     ) -> Result<(), SelectionError> {
-        let serial = self.rt.seat().last_input_serial();
+        let serial = self.rt.client().last_input_serial();
         match kind {
             Kind::Clipboard => {
                 let (Some(manager), Some(device)) = (
@@ -517,7 +530,7 @@ fn preferred_mime(offered: &[String]) -> Option<String> {
         .map(str::to_owned)
 }
 
-impl DataDeviceHandler for State {
+impl DataDeviceHandler for ClientState {
     fn enter(
         &mut self,
         _: &Connection,
@@ -538,7 +551,7 @@ impl DataDeviceHandler for State {
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 }
 
-impl DataOfferHandler for State {
+impl DataOfferHandler for ClientState {
     fn source_actions(
         &mut self,
         _: &Connection,
@@ -558,7 +571,7 @@ impl DataOfferHandler for State {
     }
 }
 
-impl DataSourceHandler for State {
+impl DataSourceHandler for ClientState {
     fn accept_mime(
         &mut self,
         _: &Connection,
@@ -605,7 +618,7 @@ impl DataSourceHandler for State {
     }
 }
 
-impl PrimarySelectionDeviceHandler for State {
+impl PrimarySelectionDeviceHandler for ClientState {
     fn selection(
         &mut self,
         _: &Connection,
@@ -615,7 +628,7 @@ impl PrimarySelectionDeviceHandler for State {
     }
 }
 
-impl PrimarySelectionSourceHandler for State {
+impl PrimarySelectionSourceHandler for ClientState {
     fn send_request(
         &mut self,
         _: &Connection,

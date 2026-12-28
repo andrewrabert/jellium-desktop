@@ -39,9 +39,9 @@ impl MpvHost for WaylandMpvHost {
 
     fn ensure_host_window(&self) -> LocalBoxFuture<'_, Result<(), PlatformInitError>> {
         Box::pin(async {
-            crate::root_window::ensure_started(self.rt)
+            crate::client::ensure_started(self.rt)
                 .await
-                .map_err(|e| PlatformInitError::backend("Wayland root window", e))
+                .map_err(|e| PlatformInitError::backend("Wayland client", e))
         })
     }
 
@@ -60,7 +60,7 @@ async fn start_proxy(
         .map_err(|e| PlatformInitError::backend("Wayland mpv proxy start", e))?;
     let socket_name = OsStr::from_bytes(proxy.display_name().to_bytes());
     tracing::info!(target: "Main", "proxy listening on {}", socket_name.display());
-    rt.root().set_decorations(configured);
+    rt.client().set_decorations(configured);
     unsafe { std::env::set_var("WAYLAND_DISPLAY", socket_name) };
     Ok(())
 }

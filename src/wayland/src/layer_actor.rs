@@ -16,18 +16,19 @@ use jfn_platform_abi::{
     VisibilityCommit,
 };
 
+use crate::client::ClientState;
 use crate::layer::{Committed, FrameCommit, LayerSurface, PresentError, ViewportState};
-use crate::runtime::WlRuntime;
-use crate::wl_state::{
-    Acked, DispatchState, DmabufBuf, DmabufPlane, DrawError, FrameBuffer, ShmGlobal,
-    create_dmabuf_buffer, draw_from_pixels, new_slot_pool,
+use crate::overlays::{
+    Acked, DmabufBuf, DmabufPlane, DrawError, FrameBuffer, ShmGlobal, create_dmabuf_buffer,
+    draw_from_pixels, new_slot_pool,
 };
+use crate::runtime::WlRuntime;
 
 const DMABUF_POOL_CAP: usize = 16;
 
 pub struct LayerDeps {
     pub(crate) rt: &'static WlRuntime,
-    pub(crate) qh: QueueHandle<DispatchState>,
+    pub(crate) qh: QueueHandle<ClientState>,
     pub(crate) shm: ShmGlobal,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
 }
@@ -515,7 +516,7 @@ enum Backend {
 
 struct Runner {
     rt: &'static WlRuntime,
-    qh: QueueHandle<DispatchState>,
+    qh: QueueHandle<ClientState>,
     shm_pool: SlotPool,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     backend: Backend,
@@ -704,7 +705,7 @@ impl Runner {
         }
 
         if layer_committed {
-            self.rt.root().request_present();
+            self.rt.client().request_present();
         }
         Ok(acked)
     }
