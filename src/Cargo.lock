@@ -2611,7 +2611,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
- "tracing",
  "url",
  "uuid",
 ]
@@ -2668,7 +2667,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "wgpu",
  "windows-sys 0.101.0",
 ]
 

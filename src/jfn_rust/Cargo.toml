@@ -27,7 +27,6 @@ iced_runtime.workspace = true
 iced_widget.workspace = true
 iced_wgpu.workspace = true
 jfn-input = { path = "../input" }
-wgpu.workspace = true
 keycode = "1"
 tracing.workspace = true
 url.workspace = true
