@@ -17,6 +17,11 @@ list:
 outdated:
     cargo outdated --manifest-path src/Cargo.toml --workspace --root-deps-only
 
+# Find unused dependencies
+[group('maintenance')]
+machete:
+    cargo machete src
+
 # Remove build artifacts
 [group('maintenance')]
 [macos]

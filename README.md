@@ -36,6 +36,7 @@ Available recipes:
 
     [maintenance]
     outdated      # List outdated dependencies
+    machete       # Find unused dependencies
     clean         # Remove build artifacts
 
     [test]
