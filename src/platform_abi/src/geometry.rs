@@ -727,8 +727,8 @@ fn clamp_to_bounds(
     let w = g.w.min(vw);
     let h = g.h.min(vh);
     // Center an unset position; otherwise start from the requested one.
-    let mut position = g.placement.as_ref().map_or_else(
-        || WindowPos {
+    let mut position = g.placement.as_ref().map_or(
+        WindowPos {
             x: (vw - w) / 2,
             y: (vh - h) / 2,
         },
