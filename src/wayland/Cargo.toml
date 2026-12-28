@@ -17,6 +17,7 @@ kde-palette = ["dep:wayland-protocols-plasma"]
 # elsewhere and the workspace builds uniformly on every platform.
 [target.'cfg(target_os = "linux")'.dependencies]
 parking_lot.workspace = true
+slotmap.workspace = true
 jfn-color = { path = "../color" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }

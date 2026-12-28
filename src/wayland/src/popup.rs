@@ -3,12 +3,11 @@ use jfn_platform_abi::{
     Generation, LogicalSize, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
     MenuOutcome, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
 };
+use wayland_client::protocol::wl_surface::WlSurface;
 
-use crate::popup_protocol::{PopupCommand, PopupParent};
+use crate::popup_protocol::PopupCommand;
 use crate::protocol::SurfacePoint;
 use crate::runtime::WlRuntime;
-use smithay_client_toolkit::shell::{WaylandSurface, xdg::XdgSurface as _};
-use wayland_client::protocol::wl_surface::WlSurface;
 
 pub struct WlPopupSurface {
     pub(crate) rt: &'static WlRuntime,
@@ -28,55 +27,43 @@ impl PopupSurface for WlPopupSurface {
     }
 
     fn create(&self, generation: Generation, place: MenuPlacement) {
-        let Some(window) = self.rt.root().window() else {
+        if !self.rt.client().is_running() {
             if let Some(menu) = self.rt.menu() {
                 menu.on_done(generation);
             }
             return;
-        };
-        send(
-            self.rt,
-            PopupCommand::Create {
+        }
+        self.rt.client().popup(PopupCommand::Create {
+            generation,
+            place,
+            input: std::sync::Arc::new(MenuInput {
+                rt: self.rt,
                 generation,
-                place,
-                parent: PopupParent {
-                    surface: window.wl_surface().clone(),
-                    xdg_surface: window.xdg_surface().clone(),
-                },
-                input: std::sync::Arc::new(MenuInput {
-                    rt: self.rt,
-                    generation,
-                    popup: std::sync::OnceLock::new(),
-                }),
-            },
-        );
+                popup: std::sync::OnceLock::new(),
+            }),
+        });
     }
 
     fn present(&self, paint: MenuPaint) {
-        send(self.rt, PopupCommand::Paint(paint));
+        self.rt.client().popup(PopupCommand::Paint(paint));
     }
 
     fn destroy(&self, generation: Generation, _reason: MenuClose) {
-        send(self.rt, PopupCommand::Destroy { generation });
-    }
-}
-
-fn send(rt: &WlRuntime, command: PopupCommand) {
-    if let Some(input) = rt.input() {
-        input.popup(command);
+        self.rt.client().popup(PopupCommand::Destroy { generation });
     }
 }
 
 pub struct WlMenuHost {
     pub(crate) rt: &'static WlRuntime,
 }
+
 impl MenuHost for WlMenuHost {
     fn open(&self, request: jfn_platform_abi::MenuRequest) -> Result<MenuHandle, MenuOpenError> {
         let Some(menu) = self.rt.menu() else {
             request.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::EngineUnavailable);
         };
-        menu.open_triggered(request, self.rt.seat().last_input_serial())
+        menu.open_triggered(request, self.rt.client().last_input_serial())
     }
     fn hide(&self, handle: MenuHandle) -> Result<(), jfn_platform_abi::MenuHideError> {
         self.rt.menu().map_or(Ok(()), |menu| menu.hide(handle))
@@ -86,13 +73,12 @@ impl MenuHost for WlMenuHost {
     }
 }
 
-/// Content adapter. Protocol routing invokes the registered destination;
-/// only this adapter knows the destination contains a software menu.
 pub struct MenuInput {
     rt: &'static WlRuntime,
     generation: Generation,
     popup: std::sync::OnceLock<WlSurface>,
 }
+
 impl crate::protocol::InputTarget for MenuInput {
     fn registered(&self, surface: &WlSurface) {
         let _ = self.popup.set(surface.clone());
@@ -124,6 +110,7 @@ impl crate::protocol::InputTarget for MenuInput {
         }
     }
 }
+
 impl MenuInput {
     fn pointer(&self, at: &SurfacePoint, press: bool) {
         let Some(at) = self.popup.get().and_then(|popup| at.menu_point(popup)) else {

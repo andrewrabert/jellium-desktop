@@ -1,46 +1,30 @@
-//! Popup protocol objects share the seat's event queue and dispatch owner.
-use crate::input::State;
-use crate::protocol::InputTarget;
-use crate::window_state::Superseded;
-use crate::wl_state::{DrawError, draw_from_pixels};
-use jfn_platform_abi::{Generation, LogicalSize, MenuPaint, MenuPlacement, WindowPoint};
+//! Popup protocol objects on the unified [`ClientState`] event queue.
+
+use std::sync::Arc;
+
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::error::GlobalError;
+use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
-use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell};
-use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface as _};
 use smithay_client_toolkit::shm::slot::{ActivateSlotError, Buffer as SlotBuffer};
-use std::sync::Arc;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::wp::viewporter::client::{
-    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
-};
+use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_positioner::{
     Anchor, ConstraintAdjustment, Gravity,
 };
 
-pub struct PopupParent {
-    pub(crate) surface: wayland_client::protocol::wl_surface::WlSurface,
-    pub(crate) xdg_surface: wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
-}
+use jfn_platform_abi::{Generation, LogicalSize, MenuPaint, MenuPlacement, WindowPoint};
 
+use crate::client::ClientState;
+use crate::overlays::{DrawError, draw_from_pixels};
+use crate::protocol::InputTarget;
+use crate::window_state::Superseded;
+
+#[derive(Default)]
 pub struct Popups {
-    xdg_shell: XdgShell,
-    viewporter: WpViewporter,
-    pool: SlotPool,
     current: PopupMapping,
     latest_generation: u64,
-}
-impl Popups {
-    pub(crate) const fn new(xdg_shell: XdgShell, viewporter: WpViewporter, pool: SlotPool) -> Self {
-        Self {
-            xdg_shell,
-            viewporter,
-            pool,
-            current: PopupMapping::None,
-            latest_generation: 0,
-        }
-    }
 }
 
 pub enum PopupCommand {
@@ -48,7 +32,6 @@ pub enum PopupCommand {
         generation: Generation,
         place: MenuPlacement,
         input: Arc<dyn InputTarget>,
-        parent: PopupParent,
     },
     Paint(MenuPaint),
     Destroy {
@@ -56,7 +39,6 @@ pub enum PopupCommand {
     },
 }
 
-/// One live menu popup and everything that names its `wl_surface`.
 struct LivePopup {
     generation: Generation,
     popup: Popup,
@@ -65,8 +47,6 @@ struct LivePopup {
 }
 
 impl LivePopup {
-    /// Crop, attach, damage and commit the menu buffer; the first one maps the
-    /// popup.
     fn attach(&self, buffer: &SlotBuffer, paint: &MenuPaint) -> Result<(), ActivateSlotError> {
         let surface = self.popup.wl_surface();
         self.viewport.set_source(
@@ -140,8 +120,6 @@ impl PopupMapping {
     }
 }
 
-/// The positioner for a surface of `size` logical px whose top-left sits at
-/// `anchor`. The anchor rect is one pixel because the anchor is a point.
 fn positioner(
     xdg_shell: &XdgShell,
     anchor: WindowPoint,
@@ -162,29 +140,41 @@ fn positioner(
     Ok(p)
 }
 
-impl State {
-    pub(crate) fn create_popup(
+impl ClientState {
+    pub(crate) fn apply_popup_command(&mut self, command: PopupCommand) {
+        match command {
+            PopupCommand::Create {
+                generation,
+                place,
+                input,
+            } => self.create_popup(generation, place, &input),
+            PopupCommand::Paint(paint) => self.paint_popup(&paint),
+            PopupCommand::Destroy { generation } => self.destroy_popup(generation),
+        }
+    }
+
+    fn create_popup(
         &mut self,
         generation: Generation,
         place: MenuPlacement,
         input: &Arc<dyn InputTarget>,
-        parent: &PopupParent,
     ) {
-        // Each generation drives exactly one create, so `<=` (not `<`) also
-        // blocks resurrecting a just-destroyed popup: teardown leaves latest_generation
-        // at its peak.
         if generation.get() <= self.popups.latest_generation || place.serial == 0 {
             input.dismissed();
             return;
         }
+        let Some(seat) = self.input.seat.clone() else {
+            input.dismissed();
+            return;
+        };
         self.popups.latest_generation = generation.get();
         if let Some(live) = self.popups.current.live() {
-            self.protocol.retire(&live.popup.wl_surface().id());
+            self.input.protocol.retire(&live.popup.wl_surface().id());
         }
         self.popups.current = PopupMapping::None;
         let rt = self.rt;
         let created = rt.window().with_basis(place.basis, || {
-            self.open_popup(generation, place, input.clone(), parent)
+            self.open_popup(generation, place, input.clone(), &seat)
         });
         match created {
             Ok(Ok(())) => {}
@@ -201,22 +191,21 @@ impl State {
         generation: Generation,
         place: MenuPlacement,
         input: Arc<dyn InputTarget>,
-        parent: &PopupParent,
+        seat: &wayland_client::protocol::wl_seat::WlSeat,
     ) -> Result<(), GlobalError> {
-        let positioner = positioner(&self.popups.xdg_shell, place.anchor, place.view.logical())?;
+        let positioner = positioner(&self.xdg_shell, place.anchor, place.view.logical())?;
         let surface = Surface::new(&self.compositor, &self.qh)?;
         let viewport = self
-            .popups
             .viewporter
             .get_viewport(surface.wl_surface(), &self.qh, ());
         // xdg_popup.grab is only honored before the popup's first commit, so
         // the grab and the commit below must stay in that order.
         let popup = match Popup::from_surface(
-            Some(&parent.xdg_surface),
+            Some(self.window.xdg_surface()),
             &positioner,
             &self.qh,
             surface,
-            &self.popups.xdg_shell,
+            &self.xdg_shell,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -224,11 +213,11 @@ impl State {
                 return Err(e);
             }
         };
-        popup.xdg_popup().grab(&self.seat, place.serial);
+        popup.xdg_popup().grab(seat, place.serial);
         popup.wl_surface().commit();
-        self.protocol.register_popup(
+        self.input.protocol.register_popup(
             popup.wl_surface().clone(),
-            parent.surface.id(),
+            self.window.wl_surface().id(),
             generation,
             input.clone(),
         );
@@ -243,7 +232,7 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn paint_popup(&mut self, paint: &MenuPaint) {
+    fn paint_popup(&mut self, paint: &MenuPaint) {
         let generation = paint.generation;
         if self.popups.current.generation() != Some(generation) {
             return;
@@ -264,20 +253,17 @@ impl State {
 
     fn attach_popup(&mut self, paint: &MenuPaint) -> Result<(), PopupPaintError> {
         let (w, h) = (paint.buffer.w, paint.buffer.h);
-        let buffer = draw_from_pixels(&mut self.popups.pool, &paint.pixels, w, h)?;
+        let buffer = draw_from_pixels(&mut self.shm_pool, &paint.pixels, w, h)?;
         self.popups.current.paint(buffer, paint)?;
         Ok(())
     }
 
-    /// Tear the popup down, but only if `generation` still owns it — a newer
-    /// menu may have taken the role in the gap between a stale teardown being
-    /// decided and this call, and must not be torn down by it.
-    pub(crate) fn destroy_popup(&mut self, generation: Generation) {
+    fn destroy_popup(&mut self, generation: Generation) {
         if self.popups.current.generation() != Some(generation) {
             return;
         }
         if let Some(live) = self.popups.current.live() {
-            self.protocol.retire(&live.popup.wl_surface().id());
+            self.input.protocol.retire(&live.popup.wl_surface().id());
         }
         self.popups.current = PopupMapping::None;
     }
@@ -301,7 +287,7 @@ impl State {
     }
 }
 
-impl PopupHandler for State {
+impl PopupHandler for ClientState {
     fn configure(
         &mut self,
         _: &Connection,
@@ -326,52 +312,6 @@ impl PopupHandler for State {
         let Some(generation) = self.popup_generation(popup) else {
             return;
         };
-        // The role and its input destination retire together on this queue.
-        // SCTK releases its callback handle when this method returns.
         self.dismiss_popup(generation);
-    }
-}
-
-impl Dispatch<WpViewporter, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WpViewporter,
-        _: <WpViewporter as Proxy>::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WpViewport, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WpViewport,
-        _: <WpViewport as Proxy>::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-// SCTK's XdgShell binding includes toplevel-decoration dispatch bounds. This
-// queue creates popup roles only; root-window roles retain their own handler.
-impl smithay_client_toolkit::shell::xdg::window::WindowHandler for State {
-    fn request_close(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &smithay_client_toolkit::shell::xdg::window::Window,
-    ) {
-    }
-    fn configure(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &smithay_client_toolkit::shell::xdg::window::Window,
-        _: smithay_client_toolkit::shell::xdg::window::WindowConfigure,
-        _: u32,
-    ) {
     }
 }

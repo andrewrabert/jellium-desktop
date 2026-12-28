@@ -44,7 +44,7 @@ impl AppCreatedWindow for WaylandWindowSource {
     /// committed window geometry and never the boot guess.
     fn seed_boot_geometry(&self, g: &BootGeometry) {
         self.rt
-            .root()
+            .client()
             .set_boot_geometry(g.logical().w, g.logical().h, g.maximized());
     }
 }
