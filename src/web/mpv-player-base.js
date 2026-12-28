@@ -198,7 +198,8 @@
             }
         }
 
-        getVolume() { return this._volume; }
+        // The server only accepts a whole number, and 0.56 * 100 is 56.00000000000001.
+        getVolume() { return Math.round(this._volume); }
         volumeUp() { this.setVolume(Math.min(this._volume + 2, 100)); }
         volumeDown() { this.setVolume(Math.max(this._volume - 2, 0)); }
 
