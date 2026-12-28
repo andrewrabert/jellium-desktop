@@ -215,7 +215,7 @@ fn digest_property<C: IngestCtx>(
             state.fullscreen.store(f, Ordering::Relaxed);
             vec![IngestOut::Input(Input::Fullscreen {
                 fullscreen: f,
-                was_maximized: if f { state.window_maximized() } else { false },
+                was_maximized: f && state.window_maximized(),
             })]
         }),
         SPEED => {
