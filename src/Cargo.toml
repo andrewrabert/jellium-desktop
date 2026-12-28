@@ -60,7 +60,7 @@ thiserror = "2"
 tokio = { version = "1" }
 tracing = "0.1"
 url = "2"
-wgpu = "=30.0.2"
+wgpu = "=31.0.1"
 windows = "0.101"
 windows-core = "0.101"
 windows-sys = "0.101"
