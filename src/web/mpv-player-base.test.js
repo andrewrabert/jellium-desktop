@@ -7,7 +7,23 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 global.console.debug = () => {};
-global.window = { api: { player: { setVolume() {}, setPlaybackRate() {} } } };
+const signal = { connect() {}, disconnect() {} };
+global.window = {
+    api: {
+        player: {
+            setVolume() {},
+            setPlaybackRate() {},
+            load() {},
+            playing: signal,
+            positionUpdate: signal,
+            seeking: signal,
+            finished: signal,
+            updateDuration: signal,
+            error: signal,
+            paused: signal
+        }
+    }
+};
 require('./mpv-player-base.js');
 require('./mpv-audio-player.js');
 
@@ -41,6 +57,7 @@ test('a fraction set by a remote control is reported as a whole number', () => {
 test('starting audio at the saved volume does not save it again', () => {
     for (let volume = 1; volume <= 100; volume++) {
         const { player, calls } = restart(window._mpvAudioPlayer, volume);
+        player.play({ url: 'https://example/song', mediaSource: {} });
         player.handlers.onPlaying();
         assert.deepStrictEqual(calls, ['playing']);
         assert.strictEqual(player.getVolume(), volume);
