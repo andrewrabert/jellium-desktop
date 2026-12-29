@@ -588,10 +588,10 @@ impl MpvRuntime {
         };
         jfn_playback::ingest_driver::observe_mpv_properties(mpv, self.backend.display())?;
 
-        // force-window=yes keeps VO creation on mpv's core thread. The user's
-        // mpv.conf color is only known after mpv_initialize parsed the config, so
-        // the capture is async: the reply lands in the boot pump, which writes the
-        // override and gates boot readiness on it.
+        // Where mpv runs with force-window=yes, VO creation stays on mpv's core
+        // thread. The user's mpv.conf color is only known after mpv_initialize
+        // parsed the config, so the capture is async: the reply lands in the
+        // boot pump, which writes the override and gates boot readiness on it.
         mpv.request_background_color()?;
 
         // input-default-bindings=no drops the builtin CLOSE_WIN -> quit binding;
