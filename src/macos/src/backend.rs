@@ -350,17 +350,20 @@ pub fn macos_run_blocking(
 
 // =====================================================================
 // Clipboard (NSPasteboard). Reads and writes are synchronous, so the read
-// callback fires inline on the calling thread.
+// resolves its oneshot immediately on the calling thread.
 // =====================================================================
 
 /// `None` when the pasteboard holds no string.
-pub fn macos_clipboard_read_text_async(on_done: OnText) {
+#[must_use]
+pub fn macos_clipboard_read_text_async() -> tokio::sync::oneshot::Receiver<Option<String>> {
     let pb = NSPasteboard::generalPasteboard();
     // SAFETY: reading the framework's pasteboard-type constant.
     let text = pb
         .stringForType(unsafe { NSPasteboardTypeString })
         .map(|s| s.to_string());
-    on_done(text.as_deref());
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let _ = reply.send(text);
+    rx
 }
 
 /// Clears the general pasteboard and writes `text` as
@@ -418,8 +421,8 @@ use crate::compositor::Compositor;
 // =====================================================================
 
 use jfn_platform_abi::{
-    IdleInhibitLevel, LocalBoxFuture, MenuDelivery, MenuKind, OnText, Scale, SurfaceHandle,
-    SurfaceSize, WindowGeometry, WindowPos,
+    IdleInhibitLevel, LocalBoxFuture, MenuDelivery, MenuKind, Scale, SurfaceHandle, SurfaceSize,
+    WindowGeometry, WindowPos,
 };
 
 /// MPNowPlaying-backed [`jfn_platform_abi::MediaSink`].
@@ -743,9 +746,10 @@ impl Platform for MacosPlatform {
         Ok(())
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
-        macos_clipboard_read_text_async(on_done);
-        Ok(())
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
+        Ok(macos_clipboard_read_text_async())
     }
 
     fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError> {

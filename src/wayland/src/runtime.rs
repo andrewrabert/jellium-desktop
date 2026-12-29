@@ -18,6 +18,7 @@ use crate::selection::Selections;
 use crate::window_state::WindowState;
 
 pub struct WlRuntime {
+    tokio: tokio::runtime::Handle,
     paint_request: Option<WlPaintOverride>,
     router: Arc<jfn_input::Router>,
     playback: CoordinatorHandle,
@@ -40,12 +41,14 @@ pub struct WlRuntime {
 
 impl WlRuntime {
     pub(crate) fn install(
+        tokio: tokio::runtime::Handle,
         paint_request: Option<WlPaintOverride>,
         router: Arc<jfn_input::Router>,
         playback: CoordinatorHandle,
         refresh: DisplayRefresh,
     ) -> &'static Self {
         Box::leak(Box::new(Self {
+            tokio,
             paint_request,
             router,
             refresh,
@@ -65,6 +68,10 @@ impl WlRuntime {
             #[cfg(feature = "kde-palette")]
             palette: crate::kde_palette::Palette::new(),
         }))
+    }
+
+    pub(crate) const fn tokio(&self) -> &tokio::runtime::Handle {
+        &self.tokio
     }
 
     pub(crate) const fn router(&self) -> &Arc<jfn_input::Router> {

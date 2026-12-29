@@ -21,7 +21,7 @@ use crate::runtime::WlRuntime;
 use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
 pub use jfn_platform_abi::{
-    DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, PlatformError,
+    DisplayBackend, IdleInhibitLevel, JfnRect, PaintFrame, Platform, PlatformError,
     PlatformInitError, Presented, ResizeGate, SurfaceHandle, SurfaceSize, TitlebarControls,
     Visibility, VisibilityCommit, WindowDecorations, WindowOwner,
 };
@@ -77,7 +77,8 @@ impl WaylandPlatform {
         router: std::sync::Arc<jfn_input::Router>,
         refresh: jfn_gpu_paint::DisplayRefresh,
     ) -> Self {
-        let runtime = WlRuntime::install(paint_request, router, playback.clone(), refresh);
+        let runtime =
+            WlRuntime::install(rt.clone(), paint_request, router, playback.clone(), refresh);
         let dbus = std::sync::Arc::new(jfn_linux_util::dbus::Dbus::default());
         Self {
             runtime,
@@ -347,17 +348,19 @@ impl Platform for WaylandPlatform {
         self.shared_texture.store(false, Ordering::Release);
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
         self.rt()
             .selections()
-            .read_text_async(crate::selection::Kind::Clipboard, on_done)
+            .read_text_async(self.rt(), crate::selection::Kind::Clipboard)
             .map_err(|e| PlatformError::new("clipboard read", e))
     }
 
     fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError> {
         self.rt()
             .selections()
-            .write_text(crate::selection::Kind::Clipboard, text)
+            .write_text(self.rt(), crate::selection::Kind::Clipboard, text)
             .map_err(|e| PlatformError::new("clipboard write", e))
     }
 
