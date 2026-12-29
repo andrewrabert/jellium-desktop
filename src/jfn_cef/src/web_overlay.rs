@@ -45,6 +45,7 @@ pub struct WebOverlayConfig {
 
 struct Attachment {
     _window_subscription: WindowSubscription,
+    _refresh_subscription: jfn_gpu_paint::refresh::Subscription,
     application_menu: crate::ApplicationMenu,
     platform: PlatformLease,
 }
@@ -100,7 +101,7 @@ impl Overlay {
             .flatten()
     }
 
-    pub(crate) fn set_refresh_rate(self: &Arc<Self>, rate: RefreshRate) {
+    fn set_refresh_rate(self: &Arc<Self>, rate: RefreshRate) {
         let Some(platform) = self.platform() else {
             return;
         };
@@ -193,9 +194,19 @@ impl WebOverlay {
                         observer.failed(PlatformError::new("web overlay sync", e));
                     }
                 });
+                let refresh_overlay = overlay.clone();
+                let refresh_subscription = config.display.subscribe(move || {
+                    if let Some(inner) = refresh_overlay.upgrade()
+                        && let Some(rate) = inner.display.rate()
+                    {
+                        inner.set_refresh_rate(rate);
+                    }
+                });
+                let initial_rate = config.display.rate().or(config.frame_rate);
                 Overlay {
                     phase: Mutex::new(OverlayPhase::Attached(Attachment {
                         _window_subscription: window_subscription,
+                        _refresh_subscription: refresh_subscription,
                         application_menu: config.application_menu,
                         platform: platform.clone(),
                     })),
@@ -212,11 +223,17 @@ impl WebOverlay {
                     deferred_navigation: DeferredNavigation::new(config.on_event),
                     paint_mode: PaintMode::new(config.shared_textures),
                     device_profile_json: config.device_profile_json.into(),
-                    frame_rate: Mutex::new(config.frame_rate.map(FrameRate::from)),
+                    frame_rate: Mutex::new(initial_rate.map(FrameRate::from)),
                     probe: Mutex::new(None),
                 }
             }),
         };
+        if let Some(rate) = overlay.inner.display.rate() {
+            let current = *overlay.inner.frame_rate.lock();
+            if current != Some(FrameRate::from(rate)) {
+                overlay.inner.set_refresh_rate(rate);
+            }
+        }
         config
             .input
             .install_web(Box::new(crate::web_input::WebSink::new(Arc::downgrade(
