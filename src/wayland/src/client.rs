@@ -143,12 +143,19 @@ pub enum ClientError {
 // =====================================================================
 
 enum ClientCommand {
-    Move { serial: u32 },
-    Resize { serial: u32, edge: u32 },
+    Move {
+        serial: u32,
+    },
+    Resize {
+        serial: u32,
+        edge: u32,
+    },
     Fullscreen(ModeRequest),
     Maximized(ModeRequest),
     Minimize,
     FollowThemeColor(watch::Receiver<Rgb>),
+    #[cfg(feature = "kde-palette")]
+    SetTitlebarPalette(String),
     Popup(PopupCommand),
     Stop,
 }
@@ -292,6 +299,11 @@ impl ClientShared {
         self.send(ClientCommand::FollowThemeColor(theme_color));
     }
 
+    #[cfg(feature = "kde-palette")]
+    pub(crate) fn set_titlebar_palette(&self, path: String) {
+        self.send(ClientCommand::SetTitlebarPalette(path));
+    }
+
     pub(crate) fn request_present(&self) {
         self.pending_present.store(true, Ordering::Release);
         self.wake();
@@ -374,6 +386,8 @@ impl ClientState {
             ClientCommand::FollowThemeColor(theme_color) => {
                 self.toplevel.theme_color = theme_color;
             }
+            #[cfg(feature = "kde-palette")]
+            ClientCommand::SetTitlebarPalette(path) => self.set_titlebar_palette(path),
             ClientCommand::Popup(popup) => self.apply_popup_command(popup),
             ClientCommand::Stop => self.stopped = true,
         }

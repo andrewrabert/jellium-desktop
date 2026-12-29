@@ -352,11 +352,14 @@ impl ClientState {
                 self.rt.client().request_present();
             }
         }
-        #[cfg(feature = "kde-palette")]
-        if let Some(titlebar) = &self.toplevel.palette {
-            crate::kde_palette::set_color(self.rt, titlebar, color)?;
-        }
         Ok(())
+    }
+
+    #[cfg(feature = "kde-palette")]
+    pub(crate) fn set_titlebar_palette(&self, path: String) {
+        if let Some(titlebar) = &self.toplevel.palette {
+            titlebar.set_palette(path);
+        }
     }
 
     fn resolve_logical(&self) -> Option<WindowSize> {
