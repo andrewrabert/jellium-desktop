@@ -11,9 +11,9 @@ impl MpvHost for HostWindow {
     fn prepare<'a>(
         &'a self,
         _configured: Option<WindowDecorations>,
-        _gpu: &'a jfn_gpu_paint::Surfaces,
+        gpu: &'a jfn_gpu_paint::Surfaces,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
-        Box::pin(self.create())
+        Box::pin(self.create(gpu.refresh().clone()))
     }
 
     fn host_ready(&self) -> bool {

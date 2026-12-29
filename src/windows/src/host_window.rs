@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jfn_color::Rgb;
+use jfn_gpu_paint::{DisplayRefresh, RefreshSource};
 use jfn_input::{PointerFocus, Router};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
@@ -28,9 +29,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
-};
+use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH, HMONITOR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_STYLECHANGED, WNDCLASSEXW,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_STYLECHANGED,
+    WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -194,7 +193,7 @@ impl HostWindow {
     }
 
     /// Spawns the window thread and waits for it to create the window.
-    pub(crate) async fn create(&self) -> Result<(), PlatformInitError> {
+    pub(crate) async fn create(&self, display: DisplayRefresh) -> Result<(), PlatformInitError> {
         let boot = self.boot.lock().take().ok_or_else(|| {
             PlatformInitError::backend("Windows host window", "no boot geometry was seeded")
         })?;
@@ -206,7 +205,9 @@ impl HostWindow {
         let thread = std::thread::Builder::new()
             .name("jfn-window".into())
             .spawn(move || {
-                run_window_thread(&boot, router, playback, ready_tx, command_rx, state_tx)
+                run_window_thread(
+                    &boot, router, playback, display, ready_tx, command_rx, state_tx,
+                )
             })
             .map_err(|e| PlatformInitError::backend("Windows window thread spawn", e))?;
         *self.thread.lock() = Some(thread);
@@ -300,28 +301,12 @@ impl HostWindow {
 
     /// Spawns the task on `rt` that notifies the playback's window-change
     /// subscribers of each published window change, starting with the value current now.
-    pub(crate) fn start_notifier(
-        &self,
-        rt: &tokio::runtime::Handle,
-        display: jfn_gpu_paint::DisplayRefresh,
-    ) -> Result<(), NoHostWindow> {
-        let live = self.live.get().ok_or(NoHostWindow)?;
-        let hwnd_raw = live.hwnd;
-        let mut changes = live.state.clone();
+    pub(crate) fn start_notifier(&self, rt: &tokio::runtime::Handle) -> Result<(), NoHostWindow> {
+        let mut changes = self.live.get().ok_or(NoHostWindow)?.state.clone();
         changes.mark_changed();
         let subscribers = self.playback.window_changes().clone();
         let task = rt.spawn(async move {
-            let mut last_monitor: Option<isize> = None;
             while changes.changed().await.is_ok() {
-                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                let monitor_raw = monitor.0 as isize;
-                if last_monitor != Some(monitor_raw) {
-                    last_monitor = Some(monitor_raw);
-                    if let Some(rate) = Monitor::of(monitor).ok().and_then(|m| m.refresh_rate()) {
-                        display.report(jfn_gpu_paint::RefreshSource::OutputMode, rate);
-                    }
-                }
                 subscribers.notify();
             }
         });
@@ -372,6 +357,8 @@ pub struct WindowThreadState {
     pub(crate) leave_tracked: Cell<bool>,
     commands: RefCell<mpsc::UnboundedReceiver<Command>>,
     published: watch::Sender<Option<Sample>>,
+    display: DisplayRefresh,
+    last_monitor: Cell<Option<HMONITOR>>,
     minimized: Cell<bool>,
     /// The windowed placement fullscreen replaced, maximized state included.
     placement: Cell<Option<WINDOWPLACEMENT>>,
@@ -403,8 +390,35 @@ impl WindowThreadState {
         }
     }
 
+    fn report_refresh(&self, monitor: &Monitor) {
+        if let Some(rate) = monitor.refresh_rate() {
+            self.last_monitor.set(Some(monitor.handle()));
+            self.display.report(RefreshSource::OutputMode, rate);
+        }
+    }
+
+    fn report_refresh_if_moved(&self, monitor: &Monitor) {
+        if self.last_monitor.get() != Some(monitor.handle()) {
+            self.report_refresh(monitor);
+        }
+    }
+
+    fn refresh_display(&self, hwnd: HWND) {
+        match Monitor::for_window(hwnd) {
+            Ok(monitor) => self.report_refresh(&monitor),
+            Err(error) => {
+                tracing::warn!(
+                    target: "platform",
+                    "monitor query for refresh rate failed: {error}"
+                );
+            }
+        }
+    }
+
     fn publish(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
-        if let Some(sample) = crate::window::sample(hwnd)? {
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        if let Some(sample) = crate::window::sample(hwnd, &monitor)? {
+            self.report_refresh_if_moved(&monitor);
             let extent = sample.state.extent;
             let previous = self.published.send_replace(Some(sample));
             if previous.is_none_or(|p| p.state.extent != extent) {
@@ -487,8 +501,7 @@ impl WindowThreadState {
             self.placement.set(Some(placement));
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
             set_style(hwnd, style & !frame)?;
-            let m = Monitor::of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?
-                .monitor_rect();
+            let m = Monitor::for_window(hwnd)?.monitor_rect();
             return unsafe {
                 SetWindowPos(
                     hwnd,
@@ -640,6 +653,7 @@ fn run_window_thread(
     boot: &BootGeometry,
     router: Arc<Router>,
     playback: CoordinatorHandle,
+    display: DisplayRefresh,
     ready: oneshot::Sender<Result<isize, PlatformInitError>>,
     commands: mpsc::UnboundedReceiver<Command>,
     published: watch::Sender<Option<Sample>>,
@@ -652,6 +666,8 @@ fn run_window_thread(
         leave_tracked: Cell::new(false),
         commands: RefCell::new(commands),
         published,
+        display,
+        last_monitor: Cell::new(None),
         minimized: Cell::new(false),
         placement: Cell::new(None),
         menu: MenuState::new(),
@@ -676,6 +692,9 @@ fn run_window_thread(
     let _ = unsafe { ShowWindow(hwnd, show) };
     if let Err(e) = state.publish(hwnd) {
         state.fail(e);
+    }
+    if state.last_monitor.get().is_none() {
+        state.refresh_display(hwnd);
     }
     if ready.send(Ok(hwnd.0 as isize)).is_err() {
         unsafe { DestroyWindow(hwnd) }.map_err(WindowThreadError::Destroy)?;
@@ -762,6 +781,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return PROCESSED;
         }
         WM_MOVE | WM_STYLECHANGED => {
+            if let Err(e) = state.publish(hwnd) {
+                state.fail(e);
+            }
+            return PROCESSED;
+        }
+        WM_DISPLAYCHANGE => {
+            state.refresh_display(hwnd);
             if let Err(e) = state.publish(hwnd) {
                 state.fail(e);
             }

@@ -23,6 +23,11 @@ impl Monitor {
         Ok(Self { handle, info })
     }
 
+    pub(crate) fn for_window(hwnd: HWND) -> windows::core::Result<Self> {
+        let handle = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        Self::of(handle)
+    }
+
     pub(crate) const fn handle(&self) -> HMONITOR {
         self.handle
     }
@@ -138,11 +143,6 @@ fn enumerate() -> Result<Vec<HMONITOR>, ClampError> {
         .ok()
         .map_err(|_| ClampError::Monitors)?;
     Ok(found)
-}
-
-pub fn refresh_rate_for_window(hwnd: HWND) -> Option<RefreshRate> {
-    let handle = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    Monitor::of(handle).ok()?.refresh_rate()
 }
 
 fn dwm_refresh_rate() -> Option<RefreshRate> {

@@ -6,7 +6,7 @@ use jfn_platform_abi::{
     WindowSource, WindowState, WindowStateError,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
     GetWindowDpiAwarenessContext,
@@ -36,7 +36,7 @@ pub fn is_fullscreen(hwnd: HWND) -> bool {
 
 /// The window's current state, or `None` while its client area is empty
 /// (minimized, or not yet sized).
-pub fn sample(hwnd: HWND) -> Result<Option<Sample>, WindowStateError> {
+pub fn sample(hwnd: HWND, monitor: &Monitor) -> Result<Option<Sample>, WindowStateError> {
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &raw mut rc) }.map_err(|_| ClientExtentError::ClientRect)?;
     let client = PhysicalSize {
@@ -49,7 +49,7 @@ pub fn sample(hwnd: HWND) -> Result<Option<Sample>, WindowStateError> {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let extent = crate::scale::extent(client, dpi)?;
     let fullscreen = is_fullscreen(hwnd);
-    let placement = window_placement(hwnd)?;
+    let placement = window_placement(hwnd, monitor)?;
     let state = WindowState {
         extent,
         position: Some(placement.position()),
@@ -61,14 +61,12 @@ pub fn sample(hwnd: HWND) -> Result<Option<Sample>, WindowStateError> {
     Ok(Some(Sample { state, placement }))
 }
 
-/// Window position relative to the monitor's working area (excludes the
+/// Window position relative to `monitor`'s working area (excludes the
 /// taskbar), in physical pixels: the coordinate system the boot geometry's
 /// position uses.
-fn window_placement(hwnd: HWND) -> Result<WindowPlacement, WindowStateError> {
+fn window_placement(hwnd: HWND, monitor: &Monitor) -> Result<WindowPlacement, WindowStateError> {
     let mut wr = RECT::default();
     unsafe { GetWindowRect(hwnd, &raw mut wr) }.map_err(|_| WindowStateError::WindowRect)?;
-    let monitor = Monitor::of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
-        .map_err(|_| WindowStateError::MonitorInfo)?;
     let work = monitor.work_area();
     Ok(WindowPlacement::new(
         monitor.name().map_err(|_| WindowStateError::MonitorInfo)?,
