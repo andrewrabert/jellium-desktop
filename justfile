@@ -53,7 +53,7 @@ test: build
 # Run the JS unit tests (node only; not part of `just test`, which is cargo)
 [group('test')]
 test-js:
-    node --test src/web/input-plugin.test.js src/web/mpv-player-base.test.js
+    node --test src/web/input-plugin.test.js src/web/mpv-player-base.test.js src/web/native-shim.test.js
 
 # Format workspace
 [group('lint')]
