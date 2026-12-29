@@ -1,4 +1,4 @@
-//! DirectComposition presenter.
+//! `DirectComposition` presenter.
 //!
 //! Every frame CEF produces is presented 1:1 under a composition visual whose
 //! target is the app's top-level HWND, composed above its child windows (mpv's
@@ -31,7 +31,7 @@ use crate::render::layer::Layer;
 
 /// Which of a surface's two visuals a call addresses.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Part {
+pub enum Part {
     /// The browser view, filling the window.
     Content,
     /// The OSR dropdown, nested under the content visual.
@@ -42,7 +42,7 @@ pub(crate) enum Part {
 /// and never dereferenced; ids start at 1 and are never reused, so a stale
 /// handle resolves to nothing.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) struct SurfaceId(u64);
+pub struct SurfaceId(u64);
 
 /// One CEF surface: a content visual parented to the root, with the popup
 /// visual nested under it.
@@ -57,7 +57,7 @@ impl Entry {
         devices: &Devices,
         id: SurfaceId,
         overlay: jfn_platform_abi::Overlay,
-    ) -> windows_core::Result<Entry> {
+    ) -> windows_core::Result<Self> {
         let content = devices.new_visual()?;
         let popup = devices.new_visual()?;
         unsafe {
@@ -68,14 +68,14 @@ impl Entry {
                 None::<&IDCompositionVisual>,
             )?;
         }
-        Ok(Entry {
+        Ok(Self {
             id,
             content: Layer::new(content, Arc::clone(devices.paint_device())),
             popup: Layer::new(popup, Arc::clone(devices.paint_device())),
         })
     }
 
-    fn layer_mut(&mut self, part: Part) -> &mut Layer {
+    const fn layer_mut(&mut self, part: Part) -> &mut Layer {
         match part {
             Part::Content => &mut self.content,
             Part::Popup => &mut self.popup,
@@ -130,12 +130,12 @@ impl Registry {
 // mutex serializes every use.
 unsafe impl Send for Registry {}
 
-/// The overlay surfaces and the DirectComposition objects they are shown with.
-pub(crate) struct Renderer(Mutex<Registry>);
+/// The overlay surfaces and the `DirectComposition` objects they are shown with.
+pub struct Renderer(Mutex<Registry>);
 
 impl Renderer {
-    pub(crate) const fn new(shutdown: Shutdown) -> Renderer {
-        Renderer(Mutex::new(Registry {
+    pub(crate) const fn new(shutdown: Shutdown) -> Self {
+        Self(Mutex::new(Registry {
             devices: None,
             surfaces: Vec::new(),
             next_id: 1,
@@ -143,7 +143,7 @@ impl Renderer {
         }))
     }
 
-    /// Build the DComp device, the target for the top-level `hwnd` (composed
+    /// Build the `DComp` device, the target for the top-level `hwnd` (composed
     /// above its child windows), and root visual, and take the
     /// process's wgpu device `gpu` for every layer's swapchain. Partial device
     /// state is dropped on failure; errors retain the native operation's cause.
@@ -164,6 +164,7 @@ impl Renderer {
             Devices::create(hwnd, gpu)
                 .map_err(|e| Error::backend("DirectComposition device creation", e))?,
         );
+        drop(st);
         Ok(())
     }
 
@@ -177,6 +178,7 @@ impl Renderer {
         st.surfaces.clear();
         let committed = st.commit();
         st.devices = None;
+        drop(st);
         DetachError::first([
             removed.map_err(|e| DetachError::new("DirectComposition visuals", e)),
             committed.map_err(|e| DetachError::new("DirectComposition commit", e)),
@@ -217,14 +219,17 @@ impl Renderer {
         let Some(devices) = st.devices.as_ref() else {
             return Ok(());
         };
-        DetachError::first([
+        let result = DetachError::first([
             entry
                 .unparent(devices.root())
                 .map_err(|e| DetachError::new("DirectComposition surface", e)),
             devices
                 .commit()
                 .map_err(|e| DetachError::new("DirectComposition commit", e)),
-        ])
+        ]);
+        drop(entry);
+        drop(st);
+        result
     }
 
     /// Set a surface's content visual to `visibility`, publish it, and wait for
@@ -245,6 +250,7 @@ impl Renderer {
         if let Err(e) = applied {
             st.fail(e.into());
         }
+        drop(st);
         VisibilityCommit::issued(visibility, Ack::immediate())
     }
 
@@ -258,7 +264,7 @@ impl Renderer {
         frame: PaintFrame<'a>,
     ) -> Result<Presented, PaintFrame<'a>> {
         let mut st = self.0.lock();
-        match present_content(&mut st, h, part, frame.content()) {
+        let result = match present_content(&mut st, h, part, frame.content()) {
             Ok(Some(())) => Ok(frame.present(|_content| Presented::issued())),
             // The surface is fine and the frame never entered a commit stream, so
             // its producer owes the successor.
@@ -267,7 +273,9 @@ impl Renderer {
                 st.fail(e);
                 Err(frame)
             }
-        }
+        };
+        drop(st);
+        result
     }
 
     pub(crate) fn resize(&self, h: SurfaceHandle, _size: SurfaceSize) {
@@ -388,7 +396,7 @@ fn present_content(
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, thiserror::Error)]
-pub(crate) enum PopupPlaceError {
+pub enum PopupPlaceError {
     #[error(transparent)]
     Scale(#[from] WindowStateError),
     #[error(transparent)]

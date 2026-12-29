@@ -835,9 +835,9 @@ pub fn start(
     let cursor_join = std::thread::Builder::new()
         .name("jfn-x11-cursor".into())
         .spawn({
-            let shutdown = shutdown.clone();
             move || {
-                cursor_thread_body(host, &paint, cursor_shapes).inspect_err(|_| shutdown.request())
+                cursor_thread_body(host, &paint, cursor_shapes)
+                    .inspect_err(|error| tracing::error!(%error, "X11 cursor worker failed"))
             }
         })?;
 

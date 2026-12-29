@@ -26,7 +26,10 @@ use jfn_playback::sink_core::RunningSink;
 use crate::host_window::{Command, HostWindow};
 use crate::platform::win_clamp_window_geometry;
 
-fn win_pump() {}
+const CEF_REFUSED: c_int = 0;
+const EXECUTION_STATE_REFUSED: EXECUTION_STATE = EXECUTION_STATE(0);
+
+const fn win_pump() {}
 
 /// The `CF_UNICODETEXT` on the already-open clipboard; `None` when it holds
 /// none.
@@ -89,7 +92,8 @@ unsafe fn win_clipboard_offer(text: &str) -> windows::core::Result<()> {
     }
 }
 
-fn win_clipboard_read_text_async(on_done: OnText) -> windows::core::Result<()> {
+fn win_clipboard_read_text_async()
+-> windows::core::Result<tokio::sync::oneshot::Receiver<Option<String>>> {
     let text = unsafe {
         OpenClipboard(None)?;
         let text = win_clipboard_text();
@@ -104,8 +108,9 @@ fn win_clipboard_read_text_async(on_done: OnText) -> windows::core::Result<()> {
             }
         }
     };
-    on_done(text.as_deref());
-    Ok(())
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let _ = reply.send(text);
+    Ok(rx)
 }
 
 /// Places `text` on the clipboard as `CF_UNICODETEXT`. A hand-off the OS
@@ -157,12 +162,12 @@ fn win_shell_open(target: &OsStr) -> windows::core::Result<()> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }
+    unsafe { ShellExecuteExW(&raw mut info) }
 }
 
 use jfn_platform_abi::{
-    IdleInhibitLevel, MenuDelivery, MenuKind, OnText, PlacedGeometry, SurfaceHandle,
-    WindowGeometry, WindowPlacement, WindowPos,
+    IdleInhibitLevel, MenuDelivery, MenuKind, PlacedGeometry, SurfaceHandle, WindowGeometry,
+    WindowPlacement, WindowPos,
 };
 
 /// SMTC-backed [`jfn_platform_abi::MediaSink`], bound to the host window.
@@ -433,8 +438,10 @@ impl Platform for WindowsPlatform {
             .map_err(|e| PlatformError::new("titlebar color", e))
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
-        win_clipboard_read_text_async(on_done).map_err(|e| PlatformError::new("clipboard read", e))
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
+        win_clipboard_read_text_async().map_err(|e| PlatformError::new("clipboard read", e))
     }
 
     fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError> {

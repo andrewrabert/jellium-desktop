@@ -1,4 +1,4 @@
-use crate::{BuildArgs, cef, fs as xfs, mpv, paths};
+use crate::{BuildArgs, cef, fs as xfs, mpv};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -9,15 +9,6 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
     xfs::copy_glob(&cef.dir, out, &["*.so*", "*.bin"])?;
     xfs::copy_glob(&cef.dir, out, &["*.pak", "*.dat"])?;
     xfs::copy_dir_recursive(&cef.dir.join("locales"), &out.join("locales"))?;
-    Ok(())
-}
-
-pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = paths::repo_root()?
-        .join("resources")
-        .join("mpv")
-        .join("scripts");
-    xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
     Ok(())
 }
 
@@ -50,10 +41,5 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         )?;
     }
 
-    let scripts_src = paths::repo_root()?
-        .join("resources")
-        .join("mpv")
-        .join("scripts");
-    xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
     Ok(prefix.to_path_buf())
 }

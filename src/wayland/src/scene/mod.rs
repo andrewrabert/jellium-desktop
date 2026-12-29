@@ -1,18 +1,13 @@
 //! Pure model of the Wayland surface tree's layer stacking order.
 //!
 //! Wayland subsurface placement is parent-double-buffered: every stacking
-//! change must be followed by a [`Effect::CommitParent`] or the new z-order
+//! change must be followed by an [`Effect::CommitParent`] or the new z-order
 //! silently never applies.
 
-pub mod sink;
-
-use crate::wl_state::WlState;
-use sink::SceneSink;
-
-/// Opaque layer identity; in production a `*mut PlatformSurface` address, only
-/// ever compared, never dereferenced by the reducer.
+/// Opaque layer identity (a `SurfaceKey`'s FFI bits in production), only ever
+/// compared by the reducer.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub struct LayerId(pub usize);
+pub struct LayerId(pub u64);
 
 #[derive(Default)]
 pub struct Scene {
@@ -23,7 +18,7 @@ pub struct Scene {
 pub enum SceneEvent {
     LayerAdded(LayerId),
     LayerRemoved(LayerId),
-    /// whole order, bottom first
+    /// Whole order, bottom first.
     Order(Vec<LayerId>),
 }
 
@@ -80,8 +75,6 @@ pub fn reduce(scene: &mut Scene, ev: SceneEvent) -> Vec<Effect> {
         }
         SceneEvent::Order(order) => {
             let mut next: Vec<LayerId> = order.into_iter().filter(|id| scene.has(*id)).collect();
-            // A layer the owner did not name keeps its place above the named ones, so
-            // one created between two applications is never deordered.
             for id in &scene.order {
                 if !next.contains(id) {
                     next.push(*id);
@@ -91,15 +84,6 @@ pub fn reduce(scene: &mut Scene, ev: SceneEvent) -> Vec<Effect> {
         }
     }
     scene.restack_effects()
-}
-
-pub fn dispatch(rt: &'static crate::runtime::WlRuntime, st: &mut WlState, ev: SceneEvent) {
-    let effects = reduce(&mut st.scene, ev);
-    let mut s = sink::WlSink::new(rt);
-    for e in &effects {
-        s.apply(e);
-    }
-    rt.root().wake();
 }
 
 #[cfg(test)]
@@ -138,8 +122,6 @@ mod tests {
         );
     }
 
-    /// Any event that changes the order must end in exactly one `CommitParent`,
-    /// else the new z-order never applies (parent-double-buffered placement).
     #[test]
     fn every_order_change_ends_in_single_commit_parent() {
         let mut s = Scene::default();

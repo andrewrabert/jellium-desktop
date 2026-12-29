@@ -4,8 +4,8 @@ use crate::runtime::WlRuntime;
 use jfn_platform_abi::{Scale, Unrepresentable, WindowBasis};
 use std::ffi::c_int;
 
+use crate::overlays;
 use crate::scale::Scale120;
-use crate::wl_ops;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSize {
@@ -70,7 +70,7 @@ pub enum PublishError {
         source: BuildError,
     },
     #[error("window state placement: {0}")]
-    Placement(#[from] wl_ops::PlacementError),
+    Placement(#[from] Unrepresentable),
 }
 
 impl WindowExtent {
@@ -259,7 +259,7 @@ impl WindowState {
         logical: WindowSize,
         mode: WindowMode,
     ) -> Result<(), PublishError> {
-        let decorations = rt.root().effective_decorations();
+        let decorations = rt.client().effective_decorations();
         let fullscreen = mode == WindowMode::Fullscreen;
         let built = {
             let mut st = self.inner.write();
@@ -299,16 +299,16 @@ impl WindowState {
             extent.generation, extent.logical.w, extent.logical.h,
             extent.physical.w, extent.physical.h, extent.scale
         );
-        Ok(Self::published(rt, fullscreen, changed)?)
+        Ok(Self::published(rt, changed)?)
     }
 
     pub(crate) fn set_titlebar_present(
         &self,
         rt: &'static WlRuntime,
         present: bool,
-    ) -> Result<(), wl_ops::PlacementError> {
-        let decorations = rt.root().effective_decorations();
-        let (fullscreen, changed) = {
+    ) -> Result<(), Unrepresentable> {
+        let decorations = rt.client().effective_decorations();
+        let changed = {
             let mut st = self.inner.write();
             let titlebar = if present {
                 Titlebar::Present
@@ -324,18 +324,14 @@ impl WindowState {
             };
             let fullscreen = extent.mode == WindowMode::Fullscreen;
             let web_top = Some(jfn_platform_abi::web_top(decorations, fullscreen, present));
-            (fullscreen, st.set_web_top(web_top))
+            st.set_web_top(web_top)
         };
-        Self::published(rt, fullscreen, changed)
+        Self::published(rt, changed)
     }
 
-    fn published(
-        rt: &'static WlRuntime,
-        fullscreen: bool,
-        changed: bool,
-    ) -> Result<(), wl_ops::PlacementError> {
-        let placed = if rt.try_core().is_some() {
-            wl_ops::on_configure(rt, fullscreen)
+    fn published(rt: &'static WlRuntime, changed: bool) -> Result<(), Unrepresentable> {
+        let placed = if rt.try_overlays().is_some() {
+            overlays::on_configure(rt)
         } else {
             Ok(())
         };

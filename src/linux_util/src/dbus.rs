@@ -1,5 +1,5 @@
 use jfn_platform_abi::{DetachError, IdleInhibitLevel};
-use jfn_playback::{PlaybackEvent, Shutdown};
+use jfn_playback::PlaybackEvent;
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -28,18 +28,17 @@ enum Phase {
 /// them.
 pub struct Dbus {
     phase: Mutex<Phase>,
-    shutdown: Shutdown,
+}
+
+impl Default for Dbus {
+    fn default() -> Self {
+        Self {
+            phase: Mutex::new(Phase::NotStarted),
+        }
+    }
 }
 
 impl Dbus {
-    #[must_use]
-    pub const fn new(shutdown: Shutdown) -> Self {
-        Self {
-            phase: Mutex::new(Phase::NotStarted),
-            shutdown,
-        }
-    }
-
     /// # Errors
     /// Fails when they were started before.
     pub fn start(&self, rt: &Handle) -> Result<(), DbusError> {
@@ -58,13 +57,10 @@ impl Dbus {
                     .await
                     .inspect_err(|error| tracing::error!("MPRIS service: {error}"))
             }),
-            inhibit_task: rt.spawn({
-                let shutdown = self.shutdown.clone();
-                async move {
-                    idle_inhibit::run(inhibit_levels)
-                        .await
-                        .inspect_err(|_| shutdown.request())
-                }
+            inhibit_task: rt.spawn(async move {
+                idle_inhibit::run(inhibit_levels)
+                    .await
+                    .inspect_err(|error| tracing::error!("idle inhibitor: {error}"))
             }),
         });
         drop(phase);
@@ -103,13 +99,13 @@ impl Dbus {
     }
 
     /// # Errors
-    /// Fails when the idle inhibitor is not running.
+    /// Fails when the D-Bus services are not running.
     pub fn inhibit(&self, level: IdleInhibitLevel) -> Result<(), DbusError> {
         match &*self.phase.lock() {
-            Phase::Running(running) => running
-                .inhibit
-                .send(level)
-                .map_err(|_| DbusError::InhibitConsumerGone),
+            Phase::Running(running) => {
+                let _ended = running.inhibit.send(level);
+                Ok(())
+            }
             Phase::NotStarted | Phase::Ended => Err(DbusError::NotRunning),
         }
     }
@@ -147,6 +143,4 @@ pub enum DbusError {
     NotRunning,
     #[error("the MPRIS service has ended")]
     MprisEnded,
-    #[error("the idle-inhibit consumer is gone")]
-    InhibitConsumerGone,
 }

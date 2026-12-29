@@ -11,7 +11,7 @@ note: the lint level is defined here
 1 | #![deny(warnings)]
   |         ^^^^^^^^
   = note: `#[deny(unused_must_use)]` implied by `#[deny(warnings)]`
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _unused = ...` to ignore the resulting value without dropping it immediately
   |
-4 |     let _ = swapchain.acquire();
-  |     +++++++
+4 |     let _unused = swapchain.acquire();
+  |     +++++++++++++

@@ -1,4 +1,4 @@
-//! The DirectComposition objects and the process's wgpu device.
+//! The `DirectComposition` objects and the process's wgpu device.
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
-/// The DComp device, the composition target for the app's top-level HWND
+/// The `DComp` device, the composition target for the app's top-level HWND
 /// (topmost, so it composes above mpv's embedded child window), the root
 /// visual every surface parents into, and the process's wgpu device.
 ///
@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 /// `E_NOINTERFACE` from `DCompositionCreateDevice3`, so
 /// `IDCompositionVisual3::SetVisible` is unreachable and `Layer::set_visible`
 /// clips instead.
-pub(crate) struct Devices {
+pub struct Devices {
     device: IDCompositionDevice,
     // Keep-alive, never read: dropping the target unbinds the visual tree from
     // the HWND.
@@ -27,14 +27,14 @@ pub(crate) struct Devices {
 }
 
 impl Devices {
-    pub(crate) fn create(hwnd: HWND, gpu: Arc<Surfaces>) -> windows_core::Result<Devices> {
+    pub(crate) fn create(hwnd: HWND, gpu: Arc<Surfaces>) -> windows_core::Result<Self> {
         unsafe {
             let device: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
             device.Commit()?;
-            Ok(Devices {
+            Ok(Self {
                 device,
                 _target: target,
                 root,
@@ -43,13 +43,13 @@ impl Devices {
         }
     }
 
-    pub(crate) fn root(&self) -> &IDCompositionVisual {
+    pub(crate) const fn root(&self) -> &IDCompositionVisual {
         &self.root
     }
 
     /// The process's wgpu device. Chromium's GPU process is pinned to its
     /// adapter on the command line, so no frame ever has to name it.
-    pub(crate) fn paint_device(&self) -> &Arc<Surfaces> {
+    pub(crate) const fn paint_device(&self) -> &Arc<Surfaces> {
         &self.gpu
     }
 

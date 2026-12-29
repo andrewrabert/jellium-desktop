@@ -10,9 +10,8 @@ use jfn_platform_abi::{
     MenuShutdownError, PhysicalSize, PopupSurface, Unrepresentable, WindowBasis, WindowExtent,
     WindowPoint, menu_has_selectable, menu_initial_row,
 };
-use jfn_playback::Shutdown;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::menu::interaction_fsm::{self, MenuEffect, MenuEvent, MenuState as FsmState};
 use crate::menu::render::{self, Fonts, Layout, blit_bgra};
@@ -56,11 +55,8 @@ pub struct SoftwareMenu {
 impl SoftwareMenu {
     /// # Errors
     /// Fails when the menu render runtime or thread cannot be created.
-    pub fn spawn(
-        surface: Arc<dyn PopupSurface>,
-        shutdown: Shutdown,
-    ) -> Result<Self, MenuSpawnError> {
-        let emitter = Emitter::new(surface, shutdown);
+    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<Self, MenuSpawnError> {
+        let emitter = Emitter::new(surface);
         // Shaping and painting block, so they keep their own thread; its body
         // is one async loop on a runtime private to that thread.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -177,15 +173,6 @@ impl SoftwareMenu {
         });
     }
 
-    pub fn on_done(&self, generation: Generation) {
-        self.emitter.update(|s| {
-            if s.session.generation() != Some(generation) {
-                return None;
-            }
-            close_current(s, MenuClose::External)
-        });
-    }
-
     pub fn window_changed(&self) {
         let surface = &self.emitter.surface;
         self.emitter.update(|s| {
@@ -292,24 +279,22 @@ impl MenuHost for SoftwareMenu {
 /// under the state lock and drained in FIFO order by one leader at a time.
 struct Emitter {
     surface: Arc<dyn PopupSurface>,
-    shutdown: Shutdown,
     state: Mutex<MenuState>,
     /// Wakes the render thread after every [`Emitter::update`].
     wake: Notify,
 }
 
 impl Emitter {
-    fn new(surface: Arc<dyn PopupSurface>, shutdown: Shutdown) -> Arc<Self> {
+    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Self> {
         Arc::new(Self {
             surface,
-            shutdown,
             state: Mutex::new(MenuState::default()),
             wake: Notify::new(),
         })
     }
 
     /// Runs `f` under the state lock, wakes the render thread, then flushes
-    /// what `f` queued. A failure `f` recorded requests the app's shutdown.
+    /// what `f` queued.
     fn update(&self, f: impl FnOnce(&mut MenuState) -> Option<Resolve>) {
         let (resolve, failed) = {
             let mut state = self.state.lock();
@@ -317,27 +302,58 @@ impl Emitter {
             (resolve, state.failure.is_some())
         };
         if failed {
-            self.shutdown.request();
+            tracing::error!(error = ?self.state.lock().failure, "software menu failed");
         }
         self.wake.notify_waiters();
         self.flush(resolve);
     }
 
-    /// Waits until a render job is queued or shutdown is asked for, then takes
-    /// the job under the same lock that saw it.
-    async fn next_job(&self) -> (Option<Job>, bool) {
+    fn on_done(&self, generation: Generation) {
+        self.update(|s| {
+            if s.session.generation() != Some(generation) {
+                return None;
+            }
+            close_current(s, MenuClose::External)
+        });
+    }
+
+    /// Waits until a render job is queued, the active popup closes, or shutdown
+    /// is asked for.
+    async fn next_event(
+        &self,
+        active_done: &mut Option<(Generation, oneshot::Receiver<()>)>,
+    ) -> NextEvent {
         loop {
             // Registered before the state is read, so an update landing
             // between the read and the await still wakes this wait.
             let mut notified = std::pin::pin!(self.wake.notified());
             notified.as_mut().enable();
-            {
+            let event = {
                 let mut state = self.state.lock();
-                if state.job.is_some() || state.shutdown {
-                    return (take_job(&mut state), state.shutdown);
+                if let Some(done) = state.popup_done.take() {
+                    *active_done = Some(done);
+                }
+                if state.shutdown {
+                    Some(NextEvent::Shutdown)
+                } else if let Some((generation, rx)) = active_done.as_mut()
+                    && !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                {
+                    let generation = *generation;
+                    *active_done = None;
+                    Some(NextEvent::PopupDone(generation))
+                } else {
+                    take_job(&mut state).map(NextEvent::Job)
+                }
+            };
+            if let Some(event) = event {
+                return event;
+            }
+            tokio::select! {
+                () = notified.as_mut() => {}
+                generation = popup_closed(active_done) => {
+                    return NextEvent::PopupDone(generation);
                 }
             }
-            notified.await;
         }
     }
 
@@ -451,6 +467,7 @@ struct MenuState {
     next_session: u64,
     next_generation: u64,
     job: Option<RenderJob>,
+    popup_done: Option<(Generation, oneshot::Receiver<()>)>,
     pending: VecDeque<SurfaceOp>,
     /// A flush owns `pending`; cleared only when the queue is observed empty
     /// under the same lock.
@@ -470,6 +487,7 @@ enum SurfaceOp {
     Create {
         generation: Generation,
         place: MenuPlacement,
+        done: oneshot::Sender<()>,
     },
     Present(MenuPaint),
     Destroy {
@@ -481,7 +499,11 @@ enum SurfaceOp {
 impl SurfaceOp {
     fn emit(self, surface: &dyn PopupSurface) {
         match self {
-            Self::Create { generation, place } => surface.create(generation, place),
+            Self::Create {
+                generation,
+                place,
+                done,
+            } => surface.create(generation, place, done),
             Self::Present(paint) => surface.present(paint),
             Self::Destroy { generation, reason } => surface.destroy(generation, reason),
         }
@@ -626,12 +648,21 @@ fn on_layout(
         serial: menu.serial,
         basis: menu.basis,
     };
+    let (done_tx, done_rx) = oneshot::channel();
     state.session = Session::Created(Live {
         menu,
         laid,
         generation,
     });
-    queue(state, SurfaceOp::Create { generation, place });
+    state.popup_done = Some((generation, done_rx));
+    queue(
+        state,
+        SurfaceOp::Create {
+            generation,
+            place,
+            done: done_tx,
+        },
+    );
     None
 }
 
@@ -700,6 +731,7 @@ fn close_current(state: &mut MenuState, reason: MenuClose) -> Option<Resolve> {
 
 fn close(state: &mut MenuState, reason: MenuClose) -> Option<MenuSelection> {
     state.job = None;
+    state.popup_done = None;
     let (mut menu, generation) = match std::mem::take(&mut state.session) {
         Session::Idle => return None,
         Session::Laying(menu) => (menu, None),
@@ -716,16 +748,32 @@ fn next_id(counter: &mut u64) -> NonZeroU64 {
     NonZeroU64::new(*counter).unwrap_or(NonZeroU64::MIN)
 }
 
+enum NextEvent {
+    Shutdown,
+    Job(Job),
+    PopupDone(Generation),
+}
+
+async fn popup_closed(active: &mut Option<(Generation, oneshot::Receiver<()>)>) -> Generation {
+    match active {
+        Some((generation, rx)) => {
+            let _ = rx.await;
+            let generation = *generation;
+            *active = None;
+            generation
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn run(emitter: &Emitter) {
     let mut fonts = Fonts::new();
+    let mut active_done = None;
     loop {
-        let (job, shutdown) = emitter.next_job().await;
-        if shutdown {
-            return;
-        }
-        let Some(job) = job else { continue };
-        match job {
-            Job::Shape { id, items, width } => {
+        match emitter.next_event(&mut active_done).await {
+            NextEvent::Shutdown => return,
+            NextEvent::PopupDone(generation) => emitter.on_done(generation),
+            NextEvent::Job(Job::Shape { id, items, width }) => {
                 let metrics = emitter.surface.metrics();
                 let layout = render::layout(&items, metrics.scale).and_then(|mut layout| {
                     if width > 0 {
@@ -735,12 +783,12 @@ async fn run(emitter: &Emitter) {
                 });
                 emitter.update(|s| on_layout(s, &*emitter.surface, id, layout, metrics));
             }
-            Job::Paint {
+            NextEvent::Job(Job::Paint {
                 generation,
                 items,
                 layout,
                 active,
-            } => {
+            }) => {
                 let Some(pm) = render::paint(&mut fonts, &layout, &items, active) else {
                     emitter.update(|s| s.fail(MenuShutdownError::Paint));
                     continue;
@@ -778,7 +826,12 @@ mod tests {
         fn window_basis(&self) -> WindowBasis {
             *self.basis.lock()
         }
-        fn create(&self, _generation: Generation, _place: MenuPlacement) {
+        fn create(
+            &self,
+            _generation: Generation,
+            _place: MenuPlacement,
+            _done: oneshot::Sender<()>,
+        ) {
             self.seen.lock().push("create");
         }
         fn present(&self, _paint: MenuPaint) {
@@ -805,7 +858,12 @@ mod tests {
         fn window_basis(&self) -> WindowBasis {
             WindowBasis::FIXED
         }
-        fn create(&self, generation: Generation, _place: MenuPlacement) {
+        fn create(
+            &self,
+            generation: Generation,
+            _place: MenuPlacement,
+            _done: oneshot::Sender<()>,
+        ) {
             self.seen.lock().push("create");
             if let Some(emitter) = self.emitter.get() {
                 emitter.update(|s| {
@@ -831,7 +889,7 @@ mod tests {
     fn menu_on(surface: Arc<dyn PopupSurface>, alive: bool) -> SoftwareMenu {
         let thread = alive.then(|| std::thread::spawn(|| {}));
         SoftwareMenu {
-            emitter: Emitter::new(surface, Shutdown::new().0),
+            emitter: Emitter::new(surface),
             thread: Mutex::new(thread),
         }
     }
@@ -933,7 +991,6 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
-        assert!(menu.emitter.shutdown.is_requested());
         assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
@@ -1051,7 +1108,6 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
-        assert!(menu.emitter.shutdown.is_requested());
         assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
@@ -1108,10 +1164,20 @@ mod tests {
         deliver_layout(&menu);
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
         if let Some(retired) = retired {
-            menu.on_done(retired);
+            menu.emitter.on_done(retired);
         }
         assert!(second_rx.try_recv().is_err());
         assert!(menu.is_engaged());
+    }
+
+    #[test]
+    fn dropping_popup_done_sender_dismisses_the_menu() {
+        let surface = Arc::new(RecordingSurface::default());
+        let menu = SoftwareMenu::spawn(surface).unwrap();
+        let (req, mut rx) = request(vec![selectable_item()]);
+        assert!(menu.open(req).is_ok());
+        assert_eq!(rx.blocking_recv(), Some(MenuOutcome::Dismissed));
+        menu.shutdown().unwrap();
     }
 
     #[test]

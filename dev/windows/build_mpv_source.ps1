@@ -297,6 +297,7 @@ $DepScript = @"
 #!/bin/bash
 MSYS_BIN=/$MsysEnvLower/bin
 OUT_DIR='$MsysLibDir'
+shopt -s lastpipe
 declare -A seen
 
 resolve_deps() {

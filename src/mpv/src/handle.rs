@@ -12,7 +12,9 @@ use crate::node::{DecodeError, Node, text_from_raw};
 use crate::property::{Flag, Format};
 use crate::sys;
 use parking_lot::Mutex;
-use std::ffi::CString;
+use std::ffi::{CString, NulError};
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 
@@ -210,6 +212,32 @@ impl Handle {
         Ok(s.map_err(DecodeError::from)?)
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property write.
+    pub fn set_property_flag(&self, name: &str, value: bool) -> Result<()> {
+        let mut v: i32 = i32::from(value);
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe {
+            sys::mpv_set_property(
+                self.raw,
+                n.as_ptr(),
+                Flag::MPV_FORMAT,
+                (&raw mut v).cast::<c_void>(),
+            )
+        })
+    }
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` or `value` contains a NUL byte, or the libmpv error for the property write.
+    pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        let v = CString::new(value)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe { sys::mpv_set_property_string(self.raw, n.as_ptr(), v.as_ptr()) })
+    }
+
     // -----------------------------------------------------------------
     // Properties (async)
     // -----------------------------------------------------------------
@@ -333,6 +361,26 @@ impl Handle {
     }
 
     // -----------------------------------------------------------------
+    // Hooks
+    // -----------------------------------------------------------------
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for registering the hook.
+    pub fn hook_add(&self, reply: u64, name: &str, priority: i32) -> Result<()> {
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe { sys::mpv_hook_add(self.raw, reply, n.as_ptr(), priority) })
+    }
+
+    /// Let mpv go on past the hook an [`Event::Hook`] announced.
+    ///
+    /// # Errors
+    /// The libmpv error for continuing the hook.
+    pub fn hook_continue(&self, hook: u64) -> Result<()> {
+        check(unsafe { sys::mpv_hook_continue(self.raw, hook) })
+    }
+
+    // -----------------------------------------------------------------
     // Events
     // -----------------------------------------------------------------
 
@@ -389,5 +437,43 @@ impl Drop for Handle {
             unsafe { sys::mpv_terminate_destroy(self.raw) };
             self.raw = ptr::null_mut();
         }
+    }
+}
+
+pub struct WeakClient(ManuallyDrop<Handle>);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("client name: {0}")]
+    Name(#[from] NulError),
+    #[error("mpv created no client named {0}")]
+    NotCreated(String),
+}
+
+impl Handle {
+    pub(crate) fn weak_client(&self, name: &str) -> std::result::Result<WeakClient, ClientError> {
+        let c_name = CString::new(name)?;
+        let raw = unsafe { sys::mpv_create_weak_client(self.raw, c_name.as_ptr()) };
+        if raw.is_null() {
+            return Err(ClientError::NotCreated(name.to_owned()));
+        }
+        Ok(WeakClient(ManuallyDrop::new(Self {
+            raw,
+            wakeup: Mutex::new(None),
+        })))
+    }
+}
+
+impl Deref for WeakClient {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.0
+    }
+}
+
+impl Drop for WeakClient {
+    fn drop(&mut self) {
+        unsafe { sys::mpv_destroy(self.0.raw) };
     }
 }

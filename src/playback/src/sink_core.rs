@@ -105,7 +105,6 @@ mod harness {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
 
-    use crate::shutdown::Shutdown;
     use crate::types::{PlaybackEvent, PlaybackEventKind};
 
     /// Coarse playback phase the OS transports care about. mpv's richer
@@ -157,15 +156,13 @@ mod harness {
     /// `build` sets up the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
     /// created there). `events` is the sink's own coordinator subscription.
-    /// A sink that fails while running requests `shutdown`, and
-    /// [`RunningSink::stop`] returns why.
+    /// [`RunningSink::stop`] returns why a sink failed while running.
     ///
     /// # Errors
     /// Fails when the sink's runtime or thread cannot be created.
     pub fn run_sink<S, F>(
         thread_name: &str,
         events: UnboundedReceiver<PlaybackEvent>,
-        shutdown: Shutdown,
         build: F,
     ) -> Result<RunningSink, PlatformError>
     where
@@ -180,8 +177,8 @@ mod harness {
             .name(thread_name.to_owned())
             .spawn(move || {
                 let ended = consumer_thread(&runtime, events, stopped, build);
-                if ended.is_err() {
-                    shutdown.request();
+                if let Err(error) = &ended {
+                    tracing::error!(?error, "media session failed");
                 }
                 ended
             })

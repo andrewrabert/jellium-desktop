@@ -1631,7 +1631,6 @@ async fn run_process(
         &startup.directories,
         &instance,
         crate::instance_ipc::jfn::handle,
-        startup.shutdown.clone(),
     )
     .await;
     match listening {
@@ -1902,9 +1901,8 @@ async fn start_initialized(
         router,
         shell: channel,
     } = startup;
-    let writer = SettingsWriter::start(settings, {
-        let shutdown = shutdown.clone();
-        move |error| shutdown.fail(PlatformError::new("settings", error))
+    let writer = SettingsWriter::start(settings, |error| {
+        tracing::error!(?error, "settings save failed");
     })?;
     let settings = writer.current();
     resources.services.settings = Some(writer);

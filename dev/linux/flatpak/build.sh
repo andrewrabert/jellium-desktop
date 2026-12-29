@@ -44,6 +44,15 @@ fi
 
 (cd "$REPO_ROOT" && cargo xtask fetch-cef)
 
+# Avoids copying repo-ignored and global-ignored files into the builder.
+# Uncommitted changes needed for dirty detection.
+SRC_DIR="${BUILD_OUT}/src"
+rm -rf "$SRC_DIR"
+git clone --depth 1 --no-checkout "file://${REPO_ROOT}" "$SRC_DIR"
+git -C "$SRC_DIR" read-tree HEAD
+git --git-dir="${SRC_DIR}/.git" --work-tree="$REPO_ROOT" add -A
+git -C "$SRC_DIR" checkout-index -a
+
 # Generate metainfo.xml with the current version injected.
 python3 "${SCRIPT_DIR}/generate_metainfo.py" \
     --template "${REPO_ROOT}/resources/linux/net.nullsum.JelliumDesktop.metainfo.xml" \

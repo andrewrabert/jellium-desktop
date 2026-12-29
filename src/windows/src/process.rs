@@ -16,7 +16,7 @@ unsafe extern "system" fn console_ctrl_handler(_t: u32) -> BOOL {
 /// The console control handler runs on a thread the OS creates for it and
 /// calls `on_shutdown` there directly; `on_shutdown` only signals. The
 /// runtime has no part in it.
-pub(crate) fn install_shutdown(
+pub fn install_shutdown(
     _rt: &tokio::runtime::Handle,
     on_shutdown: Box<dyn Fn() + Send + Sync>,
 ) -> std::io::Result<()> {

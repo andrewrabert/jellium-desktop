@@ -642,6 +642,8 @@ pub fn default_device_name() -> Result<String, DeviceNameError> {
     Ok(s)
 }
 
+/// # Errors
+/// Fails when `COMPUTERNAME` is unset or not Unicode.
 #[cfg(windows)]
 pub fn default_device_name() -> Result<String, DeviceNameError> {
     let mut s = std::env::var("COMPUTERNAME")?;

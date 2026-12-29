@@ -19,10 +19,12 @@ use crate::x11_state::{AlreadyInitialized, PaintServices, RealDisplay};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{AllocError, DetachError, LocalBoxFuture, PlatformError, PlatformInitError};
 pub use jfn_platform_abi::{
-    DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
+    DisplayBackend, IdleInhibitLevel, JfnRect, PaintFrame, Platform, Presented, ResizeGate,
     SurfaceHandle, SurfaceSize, TitlebarControls, Visibility, VisibilityCommit, WindowDecorations,
     WindowGeometry, WindowOwner, WindowPos,
 };
+
+use jfn_linux_util::open_url::WaylandDisplay;
 
 pub struct X11Platform {
     playback: jfn_playback::CoordinatorHandle,
@@ -103,7 +105,7 @@ impl X11Platform {
         .map_err(|e| PlatformInitError::backend("X11 input start", e))?;
         *self.input.lock() = Some(input);
         self.menu
-            .start(Arc::clone(host), paint, shutdown)
+            .start(Arc::clone(host), paint)
             .map_err(|e| PlatformInitError::backend("X11 menu start", e))?;
         tracing::info!("X11 platform initialized (toplevel=0x{:x})", host.toplevel);
         Ok(())
@@ -429,11 +431,13 @@ impl Platform for X11Platform {
         false
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
         self.selections
             .get()
             .ok_or(SelectionError::NotInstalled)
-            .and_then(|selections| selections.read_text_async(Kind::Clipboard, on_done))
+            .and_then(|selections| selections.read_text_async(Kind::Clipboard))
             .map_err(|e| PlatformError::new("X11 clipboard read", e))
     }
 
@@ -457,15 +461,13 @@ impl Platform for X11Platform {
     }
 
     fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open(url.as_str())
-            .map_err(|e| PlatformError::new("X11 URL opening", e))
+        self.xdg_open.open(url.as_str(), WaylandDisplay::Inherit);
+        Ok(())
     }
 
     fn open_path(&self, path: &std::path::Path) -> Result<(), PlatformError> {
-        self.xdg_open
-            .open(path)
-            .map_err(|e| PlatformError::new("X11 path opening", e))
+        self.xdg_open.open(path, WaylandDisplay::Inherit);
+        Ok(())
     }
 }
 
@@ -481,7 +483,7 @@ pub fn make_x11_platform(
 ) -> Box<dyn Platform> {
     let overlays = Arc::new(Overlays::new());
     let display = RealDisplay::from_env();
-    let dbus = Arc::new(jfn_linux_util::dbus::Dbus::new(playback.shutdown().clone()));
+    let dbus = Arc::new(jfn_linux_util::dbus::Dbus::default());
     Box::new(X11Platform {
         router,
         mpv_host: crate::mpv_host::X11MpvHost::new(
@@ -500,7 +502,7 @@ pub fn make_x11_platform(
         menu: crate::menu::X11MenuHost::default(),
         media_sink: jfn_linux_util::mpris::MprisSink::new(playback.clone(), Arc::clone(&dbus)),
         dbus,
-        xdg_open: jfn_linux_util::open_url::XdgOpen::new(playback.shutdown().clone()),
+        xdg_open: jfn_linux_util::open_url::XdgOpen::new(rt.clone()),
         playback,
         gpu: OnceLock::new(),
         main_thread: jfn_platform_abi::MainThreadPark::default(),

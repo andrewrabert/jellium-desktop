@@ -4,36 +4,33 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
-use crate::app_conn::AppConn;
-use crate::decoration_probe::{DecorationGlobals, DecorationProbeError};
-use crate::selection::Selections;
 use jfn_gpu_paint::DisplayRefresh;
 use jfn_linux_util::menu::{MenuSpawnError, SoftwareMenu};
 use jfn_playback::CoordinatorHandle;
 
-use crate::input::{InputThread, SeatShared};
+use crate::app_conn::AppConn;
+use crate::client::ClientShared;
 use crate::mpv_proxy::ProxyShared;
+use crate::overlays::{Callbacks, DmabufRegistry, Overlays};
 use crate::paint_override::WlPaintOverride;
-use crate::root_window::RootShared;
+use crate::probe::{DecorationGlobals, DecorationProbeError, PendingDecorations};
+use crate::selection::Selections;
 use crate::window_state::WindowState;
-use crate::wl_state::{Callbacks, DmabufRegistry, WlState};
 
 pub struct WlRuntime {
+    tokio: tokio::runtime::Handle,
     paint_request: Option<WlPaintOverride>,
     router: Arc<jfn_input::Router>,
     playback: CoordinatorHandle,
     refresh: DisplayRefresh,
     decorations: OnceLock<DecorationGlobals>,
-    /// The probe `early_init` started, until startup has waited for it.
-    decoration_probe: Mutex<Option<crate::decoration_probe::Pending>>,
+    decoration_probe: Mutex<Option<PendingDecorations>>,
     window: WindowState,
-    core: OnceLock<Mutex<WlState>>,
+    overlays: OnceLock<Mutex<Overlays>>,
     buffers: DmabufRegistry,
     callbacks: Callbacks,
-    root: RootShared,
+    client: ClientShared,
     proxy: ProxyShared,
-    seat: SeatShared,
-    input: OnceLock<InputThread>,
     menu: OnceLock<SoftwareMenu>,
     menu_host: OnceLock<crate::popup::WlMenuHost>,
     selections: Selections,
@@ -44,26 +41,26 @@ pub struct WlRuntime {
 
 impl WlRuntime {
     pub(crate) fn install(
+        tokio: tokio::runtime::Handle,
         paint_request: Option<WlPaintOverride>,
         router: Arc<jfn_input::Router>,
         playback: CoordinatorHandle,
         refresh: DisplayRefresh,
     ) -> &'static Self {
         Box::leak(Box::new(Self {
+            tokio,
             paint_request,
             router,
             refresh,
             decorations: OnceLock::new(),
             decoration_probe: Mutex::new(None),
             window: WindowState::new(),
-            core: OnceLock::new(),
+            overlays: OnceLock::new(),
             buffers: DmabufRegistry::new(playback.shutdown().clone()),
             callbacks: Callbacks::new(),
-            root: RootShared::new(playback.shutdown().clone()),
+            client: ClientShared::new(playback.shutdown().clone()),
             playback,
             proxy: ProxyShared::new(),
-            seat: SeatShared::new(),
-            input: OnceLock::new(),
             menu: OnceLock::new(),
             menu_host: OnceLock::new(),
             selections: Selections::new(),
@@ -71,6 +68,10 @@ impl WlRuntime {
             #[cfg(feature = "kde-palette")]
             palette: crate::kde_palette::Palette::new(),
         }))
+    }
+
+    pub(crate) const fn tokio(&self) -> &tokio::runtime::Handle {
+        &self.tokio
     }
 
     pub(crate) const fn router(&self) -> &Arc<jfn_input::Router> {
@@ -89,12 +90,12 @@ impl WlRuntime {
         &self.window
     }
 
-    pub(crate) fn try_core(&self) -> Option<&Mutex<WlState>> {
-        self.core.get()
+    pub(crate) fn try_overlays(&self) -> Option<&Mutex<Overlays>> {
+        self.overlays.get()
     }
 
-    pub(crate) fn set_core(&self, state: WlState) -> Result<(), ()> {
-        self.core.set(Mutex::new(state)).map_err(|_| ())
+    pub(crate) fn set_overlays(&self, overlays: Overlays) -> Result<(), ()> {
+        self.overlays.set(Mutex::new(overlays)).map_err(|_| ())
     }
 
     pub(crate) const fn buffers(&self) -> &DmabufRegistry {
@@ -105,34 +106,19 @@ impl WlRuntime {
         &self.callbacks
     }
 
-    pub(crate) const fn root(&self) -> &RootShared {
-        &self.root
+    pub(crate) const fn client(&self) -> &ClientShared {
+        &self.client
     }
 
     pub(crate) const fn proxy(&self) -> &ProxyShared {
         &self.proxy
     }
 
-    pub(crate) const fn seat(&self) -> &SeatShared {
-        &self.seat
-    }
-
-    pub(crate) fn input(&self) -> Option<&InputThread> {
-        self.input.get()
-    }
-
-    pub(crate) fn set_input(&self, thread: InputThread) -> Result<(), ()> {
-        self.input.set(thread).map_err(|_| ())
-    }
-
     pub(crate) fn start_menu(&'static self) -> Result<&'static SoftwareMenu, MenuSpawnError> {
         if let Some(menu) = self.menu.get() {
             return Ok(menu);
         }
-        let menu = SoftwareMenu::spawn(
-            Arc::new(crate::popup::WlPopupSurface { rt: self }),
-            self.playback.shutdown().clone(),
-        )?;
+        let menu = SoftwareMenu::spawn(Arc::new(crate::popup::WlPopupSurface { rt: self }))?;
         Ok(self.menu.get_or_init(|| menu))
     }
 
@@ -162,12 +148,8 @@ impl WlRuntime {
         self.paint_request
     }
 
-    /// Probe for decoration globals. Must run before the mpv proxy rewrites
-    /// `WAYLAND_DISPLAY`, or the probe connects to the proxy socket instead of
-    /// the real compositor. This starts the probe; the caller that can wait
-    /// awaits [`Self::decorations_probed`] before startup goes on.
     pub(crate) fn probe_decorations(&self) -> Result<(), DecorationProbeError> {
-        let pending = crate::decoration_probe::start()?;
+        let pending = crate::probe::start_decoration_probe()?;
         *self.decoration_probe.lock() = Some(pending);
         Ok(())
     }
@@ -175,7 +157,7 @@ impl WlRuntime {
     pub(crate) async fn decorations_probed(&self) -> Result<(), DecorationProbeError> {
         let pending = self.decoration_probe.lock().take();
         let globals =
-            crate::decoration_probe::answer(pending.ok_or(DecorationProbeError::NotStarted)?)
+            crate::probe::finish_decoration_probe(pending.ok_or(DecorationProbeError::NotStarted)?)
                 .await?;
         self.decorations
             .set(globals)

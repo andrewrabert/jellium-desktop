@@ -57,7 +57,7 @@ pub use menu::{
 pub use mpv_host::{DefaultMpvHost, MpvHost, VoPump, VoWait};
 pub use osr_popup::{NoOsrPopup, OsrPopupSurface};
 pub use paint::{Content, FrameRetry, FrameSource, PaintFrame, Presented, Superseded};
-pub use selection::{OnText, PrimarySelection};
+pub use selection::PrimarySelection;
 pub use visibility::{Ack, Visibility, VisibilityCommit};
 pub use window_owner::{AppCreatedWindow, MpvBootWindow, MpvCreatedWindow, WindowOwner};
 pub use window_source::{
@@ -643,7 +643,9 @@ pub trait Platform: Send + Sync {
     ///
     /// # Errors
     /// Fails when the clipboard read cannot be started.
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError>;
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError>;
 
     /// Places `text` on the OS clipboard.
     /// A backend that cannot take the selection leaves the previous contents.

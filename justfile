@@ -17,6 +17,11 @@ list:
 outdated:
     cargo outdated --manifest-path src/Cargo.toml --workspace --root-deps-only
 
+# Find unused dependencies
+[group('maintenance')]
+machete:
+    cargo machete src
+
 # Remove build artifacts
 [group('maintenance')]
 [macos]
@@ -48,7 +53,7 @@ test: build
 # Run the JS unit tests (node only; not part of `just test`, which is cargo)
 [group('test')]
 test-js:
-    node --test src/web/input-plugin.test.js
+    node --test src/web/input-plugin.test.js src/web/mpv-player-base.test.js
 
 # Format workspace
 [group('lint')]

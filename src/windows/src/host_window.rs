@@ -73,7 +73,7 @@ const GET_MESSAGE_FAILED: i32 = -1;
 const EXECUTION_STATE_REFUSED: EXECUTION_STATE = EXECUTION_STATE(0);
 
 /// A request carried to the window thread.
-pub(crate) enum Command {
+pub enum Command {
     SetFullscreen(bool),
     ToggleFullscreen,
     SetCursor(CursorShape),
@@ -108,7 +108,7 @@ impl Live {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum WindowCommandError {
+pub enum WindowCommandError {
     #[error(transparent)]
     NotCreated(#[from] NoHostWindow),
     #[error("the window thread has ended")]
@@ -118,7 +118,7 @@ pub(crate) enum WindowCommandError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum WindowThreadError {
+pub enum WindowThreadError {
     #[error("fullscreen {on}: {source}")]
     Fullscreen {
         on: bool,
@@ -159,10 +159,10 @@ pub(crate) enum WindowThreadError {
 
 #[derive(Debug, thiserror::Error)]
 #[error("the host window has not been created")]
-pub(crate) struct NoHostWindow;
+pub struct NoHostWindow;
 
 /// The app's top-level window.
-pub(crate) struct HostWindow {
+pub struct HostWindow {
     /// Seeded by `AppCreatedWindow::seed_boot_geometry`, taken by [`Self::create`].
     boot: Mutex<Option<BootGeometry>>,
     live: OnceLock<Live>,
@@ -178,8 +178,8 @@ pub(crate) struct HostWindow {
 }
 
 impl HostWindow {
-    pub(crate) fn new(playback: CoordinatorHandle, router: Arc<Router>) -> HostWindow {
-        HostWindow {
+    pub(crate) fn new(playback: CoordinatorHandle, router: Arc<Router>) -> Self {
+        Self {
             renderer: Renderer::new(playback.shutdown().clone()),
             sink: Mutex::new(None),
             playback,
@@ -261,7 +261,8 @@ impl HostWindow {
             }
             Ok(())
         });
-        if let Some(previous) = self.caption.lock().replace(task) {
+        let previous = self.caption.lock().replace(task);
+        if let Some(previous) = previous {
             previous.abort();
         }
         Ok(())
@@ -316,14 +317,16 @@ impl HostWindow {
                 subscribers.notify();
             }
         });
-        if let Some(previous) = self.notifier.lock().replace(task) {
+        let previous = self.notifier.lock().replace(task);
+        if let Some(previous) = previous {
             previous.abort();
         }
         Ok(())
     }
 
     pub(crate) fn stop_notifier(&self) {
-        if let Some(task) = self.notifier.lock().take() {
+        let task = self.notifier.lock().take();
+        if let Some(task) = task {
             task.abort();
         }
     }
@@ -349,10 +352,10 @@ impl HostWindow {
     }
 }
 
-/// Everything the WndProc needs. Owned by the window thread and reached
+/// Everything the `WndProc` needs. Owned by the window thread and reached
 /// through `GWLP_USERDATA`; every field is borrowed only briefly, because a
-/// menu's tracking loop re-enters the WndProc.
-pub(crate) struct WindowThreadState {
+/// menu's tracking loop re-enters the `WndProc`.
+pub struct WindowThreadState {
     pub(crate) router: Arc<Router>,
     pub(crate) playback: CoordinatorHandle,
     pub(crate) pointer: RefCell<PointerFocus>,
@@ -465,13 +468,14 @@ impl WindowThreadState {
     /// Leave: restore the frame, then the saved placement, which re-maximizes
     /// a window that was maximized.
     fn set_fullscreen(&self, hwnd: HWND, on: bool) -> windows::core::Result<()> {
-        let frame = (WS_CAPTION | WS_THICKFRAME).0 as isize;
+        let frame = isize::try_from((WS_CAPTION | WS_THICKFRAME).0)
+            .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
         if on {
             let mut placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
-            unsafe { GetWindowPlacement(hwnd, &mut placement) }?;
+            unsafe { GetWindowPlacement(hwnd, &raw mut placement) }?;
             let maximized = unsafe { IsZoomed(hwnd) }.as_bool()
                 || placement.flags.contains(WPF_RESTORETOMAXIMIZED);
             placement.showCmd = if maximized {
@@ -507,7 +511,7 @@ impl WindowThreadState {
         let Some(placement) = self.placement.take() else {
             return Ok(());
         };
-        unsafe { SetWindowPlacement(hwnd, &placement) }
+        unsafe { SetWindowPlacement(hwnd, &raw const placement) }
     }
 }
 
@@ -544,8 +548,15 @@ fn boot_rect(boot: &BootGeometry) -> Result<RECT, PlatformInitError> {
         .map_err(|e| PlatformInitError::backend("Windows boot monitor", e))?;
     let work = monitor.work_area();
     let (mut dpi, mut dpi_y) = (0u32, 0u32);
-    unsafe { GetDpiForMonitor(monitor.handle(), MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }
-        .map_err(|e| PlatformInitError::backend("GetDpiForMonitor", e))?;
+    unsafe {
+        GetDpiForMonitor(
+            monitor.handle(),
+            MDT_EFFECTIVE_DPI,
+            &raw mut dpi,
+            &raw mut dpi_y,
+        )
+    }
+    .map_err(|e| PlatformInitError::backend("GetDpiForMonitor", e))?;
     let client = boot.physical();
     let mut outer = RECT {
         left: 0,
@@ -555,7 +566,7 @@ fn boot_rect(boot: &BootGeometry) -> Result<RECT, PlatformInitError> {
     };
     unsafe {
         AdjustWindowRectExForDpi(
-            &mut outer,
+            &raw mut outer,
             WS_OVERLAPPEDWINDOW,
             false,
             WINDOW_EX_STYLE(0),
@@ -565,13 +576,15 @@ fn boot_rect(boot: &BootGeometry) -> Result<RECT, PlatformInitError> {
     .map_err(|e| PlatformInitError::backend("AdjustWindowRectExForDpi", e))?;
     let w = outer.right - outer.left;
     let h = outer.bottom - outer.top;
-    let (left, top) = match boot.position() {
-        Some(p) => (work.left + p.x, work.top + p.y),
-        None => (
-            work.left + (work.right - work.left - w) / 2,
-            work.top + (work.bottom - work.top - h) / 2,
-        ),
-    };
+    let (left, top) = boot.position().map_or_else(
+        || {
+            (
+                work.left + (work.right - work.left - w) / 2,
+                work.top + (work.bottom - work.top - h) / 2,
+            )
+        },
+        |p| (work.left + p.x, work.top + p.y),
+    );
     Ok(RECT {
         left,
         top,
@@ -601,7 +614,7 @@ fn create_window(
         lpszClassName: CLASS_NAME,
         ..Default::default()
     };
-    if unsafe { RegisterClassExW(&wc) } == 0 {
+    if unsafe { RegisterClassExW(&raw const wc) } == 0 {
         return Err(PlatformInitError::backend(
             "RegisterClassExW",
             windows::core::Error::from_thread(),
@@ -675,7 +688,7 @@ fn run_window_thread(
 
     let mut m = MSG::default();
     loop {
-        match unsafe { GetMessageW(&mut m, None, 0, 0) }.0 {
+        match unsafe { GetMessageW(&raw mut m, None, 0, 0) }.0 {
             GET_MESSAGE_QUIT => break,
             GET_MESSAGE_FAILED => {
                 state.fail(WindowThreadError::MessageLoop(
@@ -684,8 +697,8 @@ fn run_window_thread(
                 break;
             }
             _ => unsafe {
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
+                let _ = TranslateMessage(&raw const m);
+                DispatchMessageW(&raw const m);
             },
         }
     }

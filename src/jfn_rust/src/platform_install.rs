@@ -78,6 +78,7 @@ pub async fn prepare_from_cli(
                 jfn_linux_util::cli::Paint::Shm => jfn_wayland::WlPaintOverride::Shm,
             });
             let (p, decorations_probed) = jfn_wayland::make_platform::make_wayland_platform(
+                rt,
                 paint,
                 playback,
                 router,

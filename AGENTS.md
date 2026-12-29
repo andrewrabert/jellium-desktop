@@ -82,6 +82,10 @@ Discrete events, each of which must arrive exactly once, travel on one
 unbounded `mpsc` per subscriber. `broadcast` is not used: it drops events for
 a slow subscriber and its capacity is a constant no requirements note records.
 
+A queued request that owes a reply carries a `tokio::sync::oneshot::Sender`, so
+a failed send, early rejection, or dropped queue resolves the waiter
+automatically instead of hanging.
+
 Where work runs follows three rules:
 
 1. **Shared by default.** One multi-thread runtime runs every task that has no

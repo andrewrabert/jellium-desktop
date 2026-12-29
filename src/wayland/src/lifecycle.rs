@@ -2,17 +2,8 @@
 
 use std::ffi::c_void;
 
-use jfn_linux_util::egl;
-
-// =====================================================================
-// FFI declarations consumed during init/cleanup.
-// =====================================================================
-
 use jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe;
-
-// =====================================================================
-// Helpers
-// =====================================================================
+use jfn_linux_util::egl;
 
 fn dmabuf_available(native_display: *mut c_void) -> Result<bool, String> {
     let egl = egl::load()?;
@@ -27,10 +18,6 @@ fn dmabuf_available(native_display: *mut c_void) -> Result<bool, String> {
     available.and_then(|available| terminated.map(|()| available))
 }
 
-// =====================================================================
-// init / cleanup
-// =====================================================================
-
 pub fn init(
     rt: &'static crate::runtime::WlRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
@@ -40,14 +27,6 @@ pub fn init(
     let display = crate::app_conn::app_display(rt)
         .map_err(|e| Error::backend("Wayland display acquisition", e))?
         .as_ptr();
-
-    // Prepare the input layer first so its xkb context is ready before
-    // any seat_caps wires up keyboard listeners that need xkb.
-    crate::input_lifecycle::lifecycle_init(rt, display)
-        .map_err(|e| Error::backend("Wayland input", e))?;
-
-    let mut core = unsafe { crate::wl_state::init(rt, display) }
-        .map_err(|e| Error::backend("Wayland core initialization", e))?;
 
     let resolved = match rt.paint_request() {
         Some(Req::Shm) => {
@@ -75,11 +54,11 @@ pub fn init(
     };
 
     if resolved == Req::Gpu {
-        core.install_gpu_paint(gpu);
+        let overlays = rt
+            .try_overlays()
+            .ok_or_else(|| Error::backend("Wayland overlays", "client not started"))?;
+        overlays.lock().install_gpu_paint(gpu);
     }
-
-    rt.set_core(core)
-        .map_err(|()| Error::backend("Wayland core installation", "already initialized"))?;
 
     let menu = rt
         .start_menu()
@@ -93,23 +72,15 @@ pub fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::DetachError> {
     use jfn_platform_abi::DetachError;
-    // KDE palette: KWin atomically drops the palette object with the
-    // window. The scheme file is unlinked separately via
-    // kde_palette::post_window_cleanup after mpv tears down the surface.
     rt.selections().cleanup();
-    // Must precede root_window::cleanup: the menu's teardown ops go through
-    // the root thread's queue.
+    // Must precede client shutdown: the menu's teardown ops go through the
+    // client thread's queue.
     let menu = rt
         .menu()
         .map_or(Ok(()), jfn_platform_abi::MenuHost::shutdown)
         .map_err(|e| DetachError::new("Wayland menu shutdown", e));
-    // Stop the app-owned toplevel thread before mpv's VO-teardown roundtrip;
-    // otherwise it holds a wl_display read barrier and the roundtrip hangs when
-    // no video ever played (a quiet display never wakes its poll).
-    let root = crate::root_window::cleanup(rt);
-    let input = rt
-        .input()
-        .map_or(Ok(()), crate::input::InputThread::shutdown);
-    // WlState lives until process exit.
-    DetachError::first([menu, root, input])
+    // Stop the unified client thread before mpv's VO-teardown roundtrip so its
+    // wl_display read barrier is released.
+    let client = rt.client().shutdown();
+    DetachError::first([menu, client])
 }

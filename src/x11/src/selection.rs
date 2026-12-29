@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use xcb::{Xid, XidNew, x};
 
-use jfn_platform_abi::{OnText, PlatformError};
+use jfn_platform_abi::PlatformError;
 
 use crate::x11_state::{Atoms, HostServices};
 
@@ -58,10 +59,6 @@ impl Kind {
     }
 }
 
-struct Pending {
-    on_done: OnText,
-}
-
 /// The `CLIPBOARD` and `PRIMARY` selections this client owns and serves.
 pub struct Selections {
     conn: Arc<xcb::Connection>,
@@ -70,7 +67,7 @@ pub struct Selections {
     /// The text this client offers for each selection, indexed by
     /// [`Kind::slot`]; `None` once another client took the selection.
     stored: Mutex<[Option<String>; 2]>,
-    pending: Mutex<Option<Pending>>,
+    pending: Mutex<Option<oneshot::Sender<Option<String>>>>,
 }
 
 impl Selections {
@@ -129,24 +126,20 @@ impl Selections {
 
     /// Converts the selection to `UTF8_STRING`.
     ///
-    /// `on_done` fires with `None` for an unowned selection and a refused
-    /// conversion.
-    /// A second read supersedes the first, resolving it with `None`.
+    /// Resolves with `None` for an unowned selection and a refused conversion.
+    /// A second read supersedes the first, dropping its sender.
     pub(crate) fn read_text_async(
         &self,
         kind: Kind,
-        on_done: OnText,
-    ) -> Result<(), SelectionError> {
+    ) -> Result<oneshot::Receiver<Option<String>>, SelectionError> {
+        let (reply, rx) = oneshot::channel();
         let selection = kind.atom(&self.atoms);
         let cookie = self.conn.send_request(&x::GetSelectionOwner { selection });
         if self.conn.wait_for_reply(cookie)?.owner() == x::Window::none() {
-            on_done(None);
-            return Ok(());
+            let _ = reply.send(None);
+            return Ok(rx);
         }
-        let superseded = self.pending.lock().replace(Pending { on_done });
-        if let Some(superseded) = superseded {
-            (superseded.on_done)(None);
-        }
+        let _superseded = self.pending.lock().replace(reply);
         self.conn.send_request(&x::ConvertSelection {
             requestor: self.owner,
             selection,
@@ -155,7 +148,7 @@ impl Selections {
             time: x::CURRENT_TIME,
         });
         self.conn.flush()?;
-        Ok(())
+        Ok(rx)
     }
 
     /// Answers `TARGETS`, `TIMESTAMP`, `UTF8_STRING`, `STRING`, `TEXT` and
@@ -262,7 +255,7 @@ impl Selections {
         &self,
         ev: &x::SelectionNotifyEvent,
     ) -> Result<(), SelectionError> {
-        let Some(pending) = self.pending.lock().take() else {
+        let Some(reply) = self.pending.lock().take() else {
             return Ok(());
         };
         let text = if ev.property() == x::ATOM_NONE {
@@ -270,7 +263,7 @@ impl Selections {
         } else {
             self.take_property(ev.property())?
         };
-        (pending.on_done)(text.as_deref());
+        let _ = reply.send(text);
         Ok(())
     }
 
@@ -300,12 +293,9 @@ impl Selections {
         self.stored.lock()[kind.slot()] = None;
     }
 
-    /// Resolves every pending read with no text.
+    /// Drops any pending read sender so its waiter resolves immediately.
     pub(crate) fn cleanup(&self) {
-        let pending = self.pending.lock().take();
-        if let Some(pending) = pending {
-            (pending.on_done)(None);
-        }
+        self.pending.lock().take();
     }
 
     fn kind_of(&self, selection: x::Atom) -> Option<Kind> {
@@ -321,8 +311,8 @@ impl Selections {
 }
 
 impl jfn_platform_abi::PrimarySelection for Selections {
-    fn read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
-        self.read_text_async(Kind::Primary, on_done)
+    fn read_text_async(&self) -> Result<oneshot::Receiver<Option<String>>, PlatformError> {
+        self.read_text_async(Kind::Primary)
             .map_err(|e| PlatformError::new("X11 primary selection read", e))
     }
 

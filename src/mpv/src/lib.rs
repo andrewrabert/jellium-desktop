@@ -14,6 +14,7 @@ mod command;
 mod error;
 mod event;
 mod event_loop;
+mod extra;
 mod handle;
 mod log;
 mod node;
@@ -32,7 +33,7 @@ pub use event::{
     ReplyUserdata,
 };
 pub use event_loop::{EventLoop, EventLoopError};
-pub use handle::{Handle, ReadError, WakeupCallback};
+pub use handle::{ClientError, Handle, ReadError, WakeupCallback};
 pub use log::{LogLevel, forward_to_tracing as forward_log_to_tracing};
 pub use node::{DecodeError, Node, NodeArray, NodeMap};
 pub use property::Format;

@@ -75,7 +75,7 @@ impl Router {
         if let Some(lease) = self.platform.lease()
             && let Err(error) = lease.platform().set_cursor(shape)
         {
-            lease.failed(error);
+            tracing::error!("cursor: {error}");
         }
     }
 }
