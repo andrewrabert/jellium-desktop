@@ -4,6 +4,8 @@
 //! until the next `mpv_wait_event` call on the same handle. `Event::from_raw`
 //! copies the data out so the caller can drop the loan immediately.
 
+use std::ops::Range;
+
 use crate::log::LogLevel;
 use crate::node::{DecodeError, Node, text_from_raw};
 use crate::sys;
@@ -115,9 +117,16 @@ pub enum Event {
     CommandReply {
         reply: ReplyUserdata,
         error: i32,
+        result: Node,
     },
-    StartFile,
-    EndFile(EndFileReason),
+    StartFile {
+        playlist_entry_id: Option<i64>,
+    },
+    EndFile {
+        reason: EndFileReason,
+        playlist_entry_id: Option<i64>,
+        inserted_entries: Option<Range<i64>>,
+    },
     FileLoaded,
     ClientMessage(Vec<String>),
     VideoReconfig,
@@ -166,41 +175,37 @@ impl Event {
             },
             sys::mpv_event_id::MPV_EVENT_GET_PROPERTY_REPLY => unsafe {
                 let p = ev.data as *const sys::mpv_event_property;
-                let name = if p.is_null() {
-                    String::new()
-                } else {
-                    text_from_raw((*p).name)?
-                };
                 Self::GetPropertyReply {
                     reply: ev.reply_userdata,
                     error: ev.error,
                     value: PropertyValue::from_raw(p)?,
-                    name,
+                    name: decode_property_name(p)?,
                 }
             },
             sys::mpv_event_id::MPV_EVENT_SET_PROPERTY_REPLY => Self::SetPropertyReply {
                 reply: ev.reply_userdata,
                 error: ev.error,
             },
-            sys::mpv_event_id::MPV_EVENT_COMMAND_REPLY => Self::CommandReply {
-                reply: ev.reply_userdata,
-                error: ev.error,
+            sys::mpv_event_id::MPV_EVENT_COMMAND_REPLY => unsafe {
+                Self::CommandReply {
+                    reply: ev.reply_userdata,
+                    error: ev.error,
+                    result: decode_command_result(ev.data)?,
+                }
             },
-            sys::mpv_event_id::MPV_EVENT_START_FILE => Self::StartFile,
+            sys::mpv_event_id::MPV_EVENT_START_FILE => unsafe {
+                Self::StartFile {
+                    playlist_entry_id: decode_start_file_entry(ev.data),
+                }
+            },
             sys::mpv_event_id::MPV_EVENT_END_FILE => unsafe {
-                let d = &*(ev.data as *const sys::mpv_event_end_file);
-                Self::EndFile(EndFileReason::from_raw(d.reason, d.error))
+                decode_end_file(&*(ev.data as *const sys::mpv_event_end_file))
             },
             sys::mpv_event_id::MPV_EVENT_FILE_LOADED => Self::FileLoaded,
             sys::mpv_event_id::MPV_EVENT_CLIENT_MESSAGE => unsafe {
-                let m = &*(ev.data as *const sys::mpv_event_client_message);
-                let len = usize::try_from(m.num_args)?;
-                let mut args = Vec::with_capacity(len);
-                for i in 0..len {
-                    let p = *m.args.add(i);
-                    args.push(text_from_raw(p)?);
-                }
-                Self::ClientMessage(args)
+                Self::ClientMessage(decode_client_message(
+                    &*(ev.data as *const sys::mpv_event_client_message),
+                )?)
             },
             sys::mpv_event_id::MPV_EVENT_VIDEO_RECONFIG => Self::VideoReconfig,
             sys::mpv_event_id::MPV_EVENT_AUDIO_RECONFIG => Self::AudioReconfig,
@@ -208,14 +213,9 @@ impl Event {
             sys::mpv_event_id::MPV_EVENT_PLAYBACK_RESTART => Self::PlaybackRestart,
             sys::mpv_event_id::MPV_EVENT_PROPERTY_CHANGE => unsafe {
                 let p = ev.data as *const sys::mpv_event_property;
-                let name = if p.is_null() {
-                    String::new()
-                } else {
-                    text_from_raw((*p).name)?
-                };
                 Self::PropertyChange {
                     id: ev.reply_userdata,
-                    name,
+                    name: decode_property_name(p)?,
                     value: PropertyValue::from_raw(p)?,
                 }
             },
@@ -230,4 +230,54 @@ impl Event {
             other => Self::Other(other as u32),
         })
     }
+}
+
+unsafe fn decode_property_name(p: *const sys::mpv_event_property) -> Result<String, DecodeError> {
+    if p.is_null() {
+        return Ok(String::new());
+    }
+    Ok(unsafe { text_from_raw((*p).name) }?)
+}
+
+unsafe fn decode_command_result(data: *mut std::os::raw::c_void) -> Result<Node, DecodeError> {
+    if data.is_null() {
+        return Ok(Node::None);
+    }
+    let c = unsafe { &*(data as *const sys::mpv_event_command) };
+    unsafe { Node::from_raw(&raw const c.result) }
+}
+
+unsafe fn decode_start_file_entry(data: *mut std::os::raw::c_void) -> Option<i64> {
+    if data.is_null() {
+        return None;
+    }
+    let id = unsafe { (*(data as *const sys::mpv_event_start_file)).playlist_entry_id };
+    (id > 0).then_some(id)
+}
+
+fn decode_end_file(d: &sys::mpv_event_end_file) -> Event {
+    let playlist_entry_id = (d.playlist_entry_id > 0).then_some(d.playlist_entry_id);
+    let inserted_entries =
+        (d.playlist_insert_id > 0 && d.playlist_insert_num_entries > 0).then(|| {
+            d.playlist_insert_id
+                ..d.playlist_insert_id
+                    .saturating_add(i64::from(d.playlist_insert_num_entries))
+        });
+    Event::EndFile {
+        reason: EndFileReason::from_raw(d.reason, d.error),
+        playlist_entry_id,
+        inserted_entries,
+    }
+}
+
+unsafe fn decode_client_message(
+    m: &sys::mpv_event_client_message,
+) -> Result<Vec<String>, DecodeError> {
+    let len = usize::try_from(m.num_args)?;
+    let mut args = Vec::with_capacity(len);
+    for i in 0..len {
+        let p = unsafe { *m.args.add(i) };
+        args.push(unsafe { text_from_raw(p) }?);
+    }
+    Ok(args)
 }

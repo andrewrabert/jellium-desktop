@@ -41,6 +41,7 @@
         get mediaType() { return 'music'; }
 
         stop(destroyPlayer) {
+            if (destroyPlayer) this.isChangingStream = false;
             const playback = this._playback;
             if (playback.phase === 'idle') {
                 // Nothing of this player is in mpv, so a teardown only stops
@@ -57,6 +58,16 @@
             }
             // Already fading out towards a teardown: it is the same stop.
             if (playback.phase === 'fadingOut' && destroyPlayer) return playback.faded;
+
+            if (playback.phase === 'failed') {
+                this.onEndedInternal(destroyPlayer);
+                return Promise.resolve();
+            }
+            if (playback.phase === 'loading') {
+                if (!destroyPlayer) window.api.player.stop();
+                this.onEndedInternal(destroyPlayer);
+                return Promise.resolve();
+            }
 
             if (!destroyPlayer) {
                 this.pause();

@@ -103,53 +103,61 @@ impl PlaybackSnapshot {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlaybackEventKind {
-    Started = 0,
-    Paused = 1,
-    Finished = 2,
-    Canceled = 3,
-    Error = 4,
-    SeekingChanged = 5,
-    BufferingChanged = 6,
-    MediaTypeChanged = 7,
-    TrackLoaded = 8,
-    PositionChanged = 9,
-    DurationChanged = 10,
-    RateChanged = 11,
-    FullscreenChanged = 12,
-    BufferedRangesChanged = 14,
-    DisplayHzChanged = 15,
-    MetadataChanged = 16,
-    ArtworkChanged = 17,
-    QueueCapsChanged = 18,
-    Seeked = 19,
+    Started {
+        load_id: Option<u64>,
+    },
+    Paused {
+        load_id: Option<u64>,
+    },
+    Finished {
+        load_id: Option<u64>,
+    },
+    Canceled {
+        load_id: Option<u64>,
+    },
+    Error {
+        load_id: Option<u64>,
+        message: String,
+    },
+    SeekingChanged {
+        load_id: Option<u64>,
+        seeking: bool,
+    },
+    BufferingChanged {
+        buffering: bool,
+    },
+    MediaTypeChanged,
+    TrackLoaded {
+        load_id: Option<u64>,
+    },
+    PositionChanged,
+    DurationChanged,
+    RateChanged,
+    FullscreenChanged,
+    BufferedRangesChanged,
+    DisplayHzChanged,
+    MetadataChanged(MediaMetadata),
+    ArtworkChanged(String),
+    QueueCapsChanged {
+        can_go_next: bool,
+        can_go_prev: bool,
+    },
+    Seeked,
 }
 
 #[derive(Clone, Debug)]
 pub struct PlaybackEvent {
     pub kind: PlaybackEventKind,
-    pub flag: bool,
-    pub error_message: String,
     pub snapshot: PlaybackSnapshot,
-    pub metadata: MediaMetadata,
-    pub artwork_uri: String,
-    pub can_go_next: bool,
-    pub can_go_prev: bool,
 }
 
 impl PlaybackEvent {
     pub(crate) fn new(kind: PlaybackEventKind) -> Self {
         Self {
             kind,
-            flag: false,
-            error_message: String::new(),
             snapshot: PlaybackSnapshot::default(),
-            metadata: MediaMetadata::default(),
-            artwork_uri: String::new(),
-            can_go_next: false,
-            can_go_prev: false,
         }
     }
 }

@@ -12,7 +12,9 @@ use tokio::sync::watch;
 
 use crate::business_common::{SettingValueError, apply_setting_value};
 use crate::client::Inner;
-use crate::ipc::{ArgumentError, BrowserMessage, list_bool, list_double, list_int, list_string};
+use crate::ipc::{
+    ArgumentError, BrowserMessage, list_bool, list_double, list_int, list_string, list_u64,
+};
 use jfn_color::{MalformedColor, Rgb};
 use jfn_config::CurrentSettings;
 use jfn_mpv::api::{AudioSelection, TRACK_DISABLE, TrackSelection};
@@ -162,11 +164,12 @@ fn handle_player_load(
     let external_audio_url = Some(list_string(args, 6)?).filter(|url| !url.is_empty());
     let external_sub_url = Some(list_string(args, 7)?).filter(|url| !url.is_empty());
     let is_infinite_stream = list_bool(args, 8)?;
+    let load_id = list_u64(args, 9)?;
     jfn_logging::log(
         jfn_logging::Category::Cef,
         jfn_logging::Level::Info,
         &format!(
-            "playerLoad: video={video} audio={audio_track} sub={subtitle} \
+            "playerLoad: load={load_id} video={video} audio={audio_track} sub={subtitle} \
              start={start_ms}ms infinite={is_infinite_stream} \
              extAudio={} extSub={} url={url}",
             external_audio_url.as_deref().unwrap_or_default(),
@@ -181,9 +184,12 @@ fn handle_player_load(
             AudioSelection::Track(audio_track)
         };
 
+    let mpv = playback.player().mpv()?;
+
     // Atomic pre-load posts so MPRIS/JS see start position before
     // mpv has opened the file.
     playback.enqueue(Input::LoadStarting {
+        load_id: Some(load_id),
         item_id: metadata.id.clone(),
         tracks: TrackSelection {
             video,
@@ -196,10 +202,7 @@ fn handle_player_load(
     playback.enqueue(Input::Position(i64::from(start_ms) * 1000));
     report_metadata(playback, metadata);
 
-    Ok(playback
-        .player()
-        .mpv()?
-        .load_file(&url, f64::from(start_ms) / 1000.0, audio)?)
+    Ok(mpv.load_file(&url, f64::from(start_ms) / 1000.0, audio, load_id)?)
 }
 
 fn with_args(

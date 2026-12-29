@@ -62,6 +62,16 @@ pub fn list_int(args: &ListValue, index: usize) -> Result<i32, ArgumentError> {
     Ok(rounded as i32)
 }
 
+/// Exact non-negative JS safe integer (`0..=2^53 - 1`).
+pub fn list_u64(args: &ListValue, index: usize) -> Result<u64, ArgumentError> {
+    const MAX_SAFE_INTEGER: f64 = ((1u64 << 53) - 1) as f64;
+    let value = list_double(args, index)?;
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
+        return Err(ArgumentError::Range { index, value });
+    }
+    Ok(value as u64)
+}
+
 pub fn list_double(args: &ListValue, index: usize) -> Result<f64, ArgumentError> {
     match args.get_type(index).as_ref() {
         sys::cef_value_type_t::VTYPE_DOUBLE => Ok(args.double(index)),

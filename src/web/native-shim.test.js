@@ -5,125 +5,7 @@
 // (or `just test-js`).
 const test = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-
-const shimTemplate = fs.readFileSync(path.join(__dirname, 'native-shim.js'), 'utf8')
-    .replace('__SETTINGS_JSON__', '{}')
-    .replace('__APP_VERSION__', '0.0.0-test')
-    .replace('__SERVER_URL__', '')
-    .replace('__WINDOW_DECORATIONS__', 'null')
-    .replace('__WINDOW_DECORATION_OPTIONS__', '[]')
-    .replace('__DEVICE_PROFILE_JSON__', '{}');
-const playerBaseSource = fs.readFileSync(path.join(__dirname, 'mpv-player-base.js'), 'utf8');
-const videoPlayerSource = fs.readFileSync(path.join(__dirname, 'mpv-video-player.js'), 'utf8');
-const audioPlayerSource = fs.readFileSync(path.join(__dirname, 'mpv-audio-player.js'), 'utf8');
-
-function makeElement(tag) {
-    const classes = new Set();
-    const children = [];
-    const el = {
-        tagName: tag.toUpperCase(),
-        style: {},
-        parentNode: null,
-        classList: {
-            add: (c) => classes.add(c),
-            remove: (c) => classes.delete(c),
-            contains: (c) => classes.has(c)
-        },
-        appendChild(child) {
-            child.parentNode = el;
-            children.push(child);
-            return child;
-        },
-        removeChild(child) {
-            const idx = children.indexOf(child);
-            if (idx >= 0) children.splice(idx, 1);
-            child.parentNode = null;
-            return child;
-        },
-        remove() {
-            if (el.parentNode) el.parentNode.removeChild(el);
-        },
-        querySelector(sel) {
-            if (sel.startsWith('.')) {
-                const name = sel.slice(1);
-                return children.find((c) => c.classList.contains(name)) || null;
-            }
-            return null;
-        },
-        addEventListener(type, fn) {
-            if (type === 'animationend') queueMicrotask(fn);
-        },
-        children
-    };
-    return el;
-}
-
-function loadEnv({ withPlayers = false } = {}) {
-    const nativeCalls = [];
-    const body = makeElement('body');
-    const documentListeners = new Map();
-    const documentObj = {
-        body,
-        addEventListener(type, fn) {
-            if (!documentListeners.has(type)) documentListeners.set(type, []);
-            documentListeners.get(type).push(fn);
-        },
-        dispatchEvent(event) {
-            for (const fn of documentListeners.get(event.type) || []) fn(event);
-        },
-        createElement: makeElement,
-        querySelector(sel) {
-            return body.querySelector(sel);
-        }
-    };
-    body.insertBefore = (child) => body.appendChild(child);
-
-    const context = {
-        document: documentObj,
-        navigator: { userAgent: 'test', platform: 'Linux' },
-        console: { debug() {}, log() {}, error() {} },
-        setTimeout: (...args) => setTimeout(...args),
-        clearTimeout: (id) => clearTimeout(id),
-        jmpNative: {
-            playerPause: () => {},
-            playerPlay: () => {},
-            playerSetSpeed: () => {},
-            playerLoad: (...args) => nativeCalls.push(['load', ...args]),
-            playerStop: () => nativeCalls.push(['stop']),
-            playerSetVolume: () => {},
-            playerSetAspectMode: () => {},
-            playerSetSubtitleDelay: () => {},
-            playerOsdActive: () => {},
-            notifyRateChange: () => {}
-        }
-    };
-    context.window = context;
-    vm.createContext(context);
-    vm.runInContext(shimTemplate, context, { filename: 'native-shim.js' });
-    if (withPlayers) {
-        vm.runInContext(playerBaseSource, context, { filename: 'mpv-player-base.js' });
-        vm.runInContext(videoPlayerSource, context, { filename: 'mpv-video-player.js' });
-        vm.runInContext(audioPlayerSource, context, { filename: 'mpv-audio-player.js' });
-    }
-    return { window: context, document: documentObj, nativeCalls };
-}
-
-function loadMedia(player, url, callback) {
-    player.load(
-        url,
-        { startMilliseconds: 0, isInfiniteStream: false },
-        null,
-        1,
-        1,
-        0,
-        '',
-        '',
-        callback
-    );
-}
+const { loadEnv, loadMedia } = require('./native-shim.test-helpers.js');
 
 test('signal dispatch invokes every listener even when one disconnects itself', () => {
     const { window } = loadEnv();
@@ -169,7 +51,7 @@ test('signal dispatch skips a listener disconnected by an earlier handler', () =
     assert.deepStrictEqual(called, ['first', 'third']);
 });
 
-test('a load reports once when it starts playing or fails', () => {
+test('a load reports once on playing and never reports success on failure', () => {
     const { window } = loadEnv();
     const { player } = window.api;
     let started = 0;
@@ -184,7 +66,7 @@ test('a load reports once when it starts playing or fails', () => {
     loadMedia(player, 'https://example/video-2', () => failed++);
     window._nativeEmit('error', 'decode failed');
     window._nativeEmit('playing');
-    assert.strictEqual(failed, 1);
+    assert.strictEqual(failed, 0);
 });
 
 test('a superseded load never reports; the newer load does', () => {
@@ -222,7 +104,7 @@ test('a load stopped before it plays never reports, including during the next vi
     assert.deepStrictEqual(reported, ['video-2']);
 });
 
-test('a load still reports when a listener stops the player during its playing or error signal', () => {
+test('a load stopped during its playing or error signal never reports success', () => {
     const { window } = loadEnv();
     const { player } = window.api;
 
@@ -236,7 +118,7 @@ test('a load still reports when a listener stops the player during its playing o
         loadMedia(player, 'https://example/video', () => reported++);
 
         window._nativeEmit(signal, ...args);
-        assert.strictEqual(reported, 1, signal);
+        assert.strictEqual(reported, 0, signal);
     }
 });
 
@@ -714,4 +596,87 @@ test('tearing down music that already finished stops listening to mpv and sends 
     window._nativeEmit('paused');
     window._nativeUpdatePosition(5000);
     assert.deepStrictEqual(playerEvents, []);
+});
+
+test('showing the video OSD itself does not stop a loading video', async () => {
+    const { window, document, nativeCalls } = loadEnv({ withPlayers: true });
+    const playerEvents = [];
+    const player = makeVideoPlayer(window, playerEvents);
+
+    player.play(fullscreenVideo('https://example/reloaded'));
+    await flush();
+    const callsBeforeOsdShow = nativeCalls.length;
+
+    document.dispatchEvent({ type: 'viewshow', target: { id: 'videoOsdPage' } });
+    await flush();
+
+    assert.deepStrictEqual(nativeCalls.slice(callsBeforeOsdShow), []);
+    assert.notStrictEqual(document.querySelector('.videoPlayerContainer'), null);
+
+    window._nativeEmit('playing');
+    assert.deepStrictEqual(playerEvents, ['playing']);
+});
+
+test('navigating to another view does not stop a non-fullscreen theme video while loading', async () => {
+    const { window, document, nativeCalls } = loadEnv({ withPlayers: true });
+    const player = makeVideoPlayer(window);
+
+    player.play({
+        ...fullscreenVideo('https://example/theme-video'),
+        fullscreen: false
+    });
+    await flush();
+    const callsWhileLoading = nativeCalls.length;
+
+    document.dispatchEvent({ type: 'viewshow', target: { id: 'seasonPage' } });
+    await flush();
+
+    assert.deepStrictEqual(nativeCalls.slice(callsWhileLoading), []);
+    assert.notStrictEqual(document.querySelector('.videoPlayerContainer'), null);
+});
+
+test('navigating away while the video dialog is opening preserves the resume position', async () => {
+    const { window, document } = loadEnv({ withPlayers: true });
+    let timeWhenStopped = 'unset';
+    const player = new window._mpvVideoPlayer({
+        events: {
+            trigger(p, name) {
+                if (name === 'stopped') timeWhenStopped = p.currentTime();
+            }
+        },
+        appSettings: { get: () => '1', set() {}, aspectRatio: () => 'auto' },
+        loading: { show() {}, hide() {} },
+        appRouter: { showVideoOsd() {} },
+        globalize: { translate: (k) => k },
+        dashboard: { default: { setBackdropTransparency() {} } },
+        playbackManager: { stop: (p) => p.stop(true) }
+    });
+
+    player.play({
+        ...fullscreenVideo('https://example/resume-video'),
+        playerStartPositionTicks: 27000000000
+    });
+    document.dispatchEvent({ type: 'viewshow', target: { id: 'libraryPage' } });
+    await flush();
+
+    assert.strictEqual(timeWhenStopped, 2700000);
+});
+
+test('stopping audio while it is still loading stops immediately without fading out', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { window, nativeCalls } = loadEnv({ withPlayers: true });
+    const mpvVolumes = [];
+    window.jmpNative.playerSetVolume = (volume) => mpvVolumes.push(volume);
+    const audio = makeAudioPlayer(window);
+
+    audio.play({ url: 'https://example/slow-song', mediaSource: {} });
+    mpvVolumes.length = 0;
+
+    let settled = false;
+    audio.stop(true).then(() => { settled = true; });
+    await flush();
+
+    assert.strictEqual(settled, true, 'stop(true) waited on a fade timer for audio that never started playing');
+    assert.deepStrictEqual(mpvVolumes, []);
+    assert.deepStrictEqual(nativeCalls.at(-1), ['stop']);
 });

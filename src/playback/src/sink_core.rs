@@ -118,10 +118,12 @@ mod harness {
 
     /// Map a playback event kind to the coarse transport phase.
     #[must_use]
-    pub const fn map_kind_to_phase(kind: PlaybackEventKind) -> Phase {
+    pub const fn map_kind_to_phase(kind: &PlaybackEventKind) -> Phase {
         match kind {
-            PlaybackEventKind::Started => Phase::Playing,
-            PlaybackEventKind::Paused | PlaybackEventKind::TrackLoaded => Phase::Paused,
+            PlaybackEventKind::Started { .. } => Phase::Playing,
+            PlaybackEventKind::Paused { .. } | PlaybackEventKind::TrackLoaded { .. } => {
+                Phase::Paused
+            }
             _ => Phase::Stopped,
         }
     }

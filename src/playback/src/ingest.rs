@@ -8,6 +8,7 @@
 //! Per-process state (fullscreen, `window_max`, `display_hz`)
 //! lives in [`IngestState`] so multiple
 //! ingest calls observe the same change-suppression behavior.
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use jfn_mpv::{Event, ObserveId, PropertyValue};
@@ -160,34 +161,80 @@ pub fn ingest<C: IngestCtx>(
 ) -> Result<Vec<IngestOut>, IngestError> {
     Ok(match event {
         Event::Shutdown => vec![IngestOut::Shutdown],
+        Event::StartFile { playlist_entry_id } => vec![IngestOut::Input(Input::StartFile {
+            playlist_entry_id: *playlist_entry_id,
+        })],
         Event::FileLoaded => vec![IngestOut::Input(Input::FileLoaded)],
-        Event::EndFile(reason) => vec![IngestOut::Input(end_file_input(reason)?)],
+        Event::EndFile {
+            reason,
+            playlist_entry_id,
+            inserted_entries,
+        } => vec![IngestOut::Input(end_file_input(
+            reason,
+            *playlist_entry_id,
+            inserted_entries.clone(),
+        )?)],
         Event::QueueOverflow => return Err(IngestError::QueueOverflow),
         Event::PropertyChange { id, value, .. } => digest_property(*id, value, state, ctx)?,
-        Event::GetPropertyReply { error, .. }
-        | Event::SetPropertyReply { error, .. }
-        | Event::CommandReply { error, .. } => {
+        Event::GetPropertyReply { error, .. } | Event::SetPropertyReply { error, .. } => {
             jfn_mpv::check(*error)?;
             Vec::new()
+        }
+        Event::CommandReply {
+            reply,
+            error,
+            result,
+        } => {
+            jfn_mpv::check(*error)?;
+            if *reply != jfn_mpv::FIRE_AND_FORGET_REPLY
+                && let Some(playlist_entry_id) = loadfile_playlist_entry_id(result)
+            {
+                vec![IngestOut::Input(Input::LoadAccepted {
+                    load_id: *reply,
+                    playlist_entry_id,
+                })]
+            } else {
+                Vec::new()
+            }
         }
         _ => Vec::new(),
     })
 }
 
-fn end_file_input(reason: &jfn_mpv::EndFileReason) -> Result<Input, IngestError> {
+fn loadfile_playlist_entry_id(result: &jfn_mpv::Node) -> Option<i64> {
+    let jfn_mpv::Node::Map(entries) = result else {
+        return None;
+    };
+    entries.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("playlist_entry_id", jfn_mpv::Node::Int(id)) if *id > 0 => Some(*id),
+        _ => None,
+    })
+}
+
+fn end_file_input(
+    reason: &jfn_mpv::EndFileReason,
+    playlist_entry_id: Option<i64>,
+    inserted_entries: Option<Range<i64>>,
+) -> Result<Input, IngestError> {
     use jfn_mpv::EndFileReason as R;
     Ok(match reason {
         R::Eof | R::Redirect => Input::EndFile {
             reason: EndReason::Eof,
             error_message: String::new(),
+            playlist_entry_id,
+            inserted_entries,
         },
         R::Stop | R::Quit => Input::EndFile {
             reason: EndReason::Canceled,
             error_message: String::new(),
+            playlist_entry_id,
+            inserted_entries,
         },
         R::Error(e) => Input::EndFile {
             reason: EndReason::Error,
             error_message: e.to_string(),
+            playlist_entry_id,
+            inserted_entries,
         },
         R::Unknown(reason) => return Err(IngestError::EndFileReason(*reason)),
     })
@@ -688,14 +735,48 @@ mod tests {
     fn end_file_maps_reason() {
         let state = IngestState::new();
         let out = ingest_ok(
-            &Event::EndFile(jfn_mpv::EndFileReason::Eof),
+            &Event::EndFile {
+                reason: jfn_mpv::EndFileReason::Eof,
+                playlist_entry_id: Some(42),
+                inserted_entries: None,
+            },
             &state,
             &ctx(Scale::ONE),
         );
-        let IngestOut::Input(Input::EndFile { reason, .. }) = &out[0] else {
+        let IngestOut::Input(Input::EndFile {
+            reason,
+            playlist_entry_id,
+            ..
+        }) = &out[0]
+        else {
             panic!();
         };
         assert_eq!(*reason, EndReason::Eof);
+        assert_eq!(*playlist_entry_id, Some(42));
+    }
+
+    #[test]
+    fn loadfile_command_reply_emits_load_accepted() {
+        let state = IngestState::new();
+        let out = ingest_ok(
+            &Event::CommandReply {
+                reply: 7,
+                error: 0,
+                result: jfn_mpv::Node::Map(vec![(
+                    "playlist_entry_id".into(),
+                    jfn_mpv::Node::Int(101),
+                )]),
+            },
+            &state,
+            &ctx(Scale::ONE),
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [IngestOut::Input(Input::LoadAccepted {
+                load_id: 7,
+                playlist_entry_id: 101,
+            })]
+        ));
     }
 
     #[test]

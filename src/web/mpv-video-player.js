@@ -72,6 +72,7 @@
             };
 
             this.handlers.onTimeUpdate = (time) => {
+                if (this._playback.phase === 'opening') return;
                 if (time && !this._timeUpdated) this._timeUpdated = true;
                 this._seeking = false;
                 this._currentTime = time;
@@ -79,22 +80,39 @@
             };
 
             this.handlers.onError = (error) => {
-                this.removeMediaDialog();
+                const { phase } = this._playback;
+                if (phase === 'idle' || phase === 'opening' || phase === 'failed' || phase === 'aborted') return;
+                if (!(this.isChangingStream && phase === 'playing')) this.removeMediaDialog();
                 console.error(`[Media] [${this.logTag}] media error:`, error);
-                this._reportError();
+                this._reportError(error);
             };
 
-            // Stop playback if the user navigates away before the OSD opens
-            document.addEventListener('viewshow', () => {
-                const { phase } = this._playback;
-                if (phase === 'opening' || phase === 'loading') this.playbackManager.stop(this);
+            // Stop playback if the user navigates away before the OSD opens.
+            // During `failed`, jellyfin-web's 100ms initial-load retry timer
+            // and in-flight changeStream/getPlaybackInfo requests still read
+            // `player.streamInfo` unguarded; mark the retry aborted and stop
+            // once changeStream calls play() instead of clearing streamInfo early.
+            document.addEventListener('viewshow', (e) => {
+                if (e.target?.id === 'videoOsdPage') return;
+                const { phase, options } = this._playback;
+                if ((phase === 'opening' || phase === 'loading') && options.fullscreen) {
+                    this.playbackManager.stop(this);
+                } else if (phase === 'failed' && options.fullscreen) {
+                    this._enter({ phase: 'aborted', options });
+                }
             });
         }
 
         async play(options) {
+            if (this._playback.phase === 'aborted' && this.isChangingStream) {
+                this.playbackManager.stop(this);
+                return new Promise(() => {});
+            }
             console.debug(`[Media] [${this.logTag}] play() called with options:`, options);
             this._timeUpdated = false;
-            this._currentTime = null;
+            this._currentTime = options.playerStartPositionTicks
+                ? Math.round(options.playerStartPositionTicks / 10000)
+                : null;
             if (options.resetSubtitleOffset !== false) this.resetSubtitleOffset();
             if (options.fullscreen) this.loading.show();  // fills entire web content area, not the actual screen
             const opening = { phase: 'opening', options };
@@ -226,8 +244,26 @@
             window.api.player.setAudioStream(relIdx != null ? relIdx : MpvPlayerBase.TRACK_DISABLE);
         }
 
+        _hasMpvPlayback() {
+            const { phase } = this._playback;
+            return phase === 'opening' || phase === 'loading' || phase === 'playing';
+        }
+
         stop(destroyPlayer) {
-            const backdropUrl = this._playback.options?.backdropUrl;
+            if (destroyPlayer) this.isChangingStream = false;
+            const playback = this._playback;
+            if (playback.phase === 'idle') {
+                // Nothing of this player is in mpv, so a teardown only removes
+                // any lingering dialog and stops listening: a stop sent now
+                // would hit whatever else plays.
+                if (destroyPlayer) this.destroy();
+                return Promise.resolve();
+            }
+            if (playback.phase === 'stopping') {
+                if (destroyPlayer) this.destroy();
+                return Promise.resolve();
+            }
+            const backdropUrl = playback.options?.backdropUrl;
             if (!destroyPlayer && this._videoDialog && backdropUrl) {
                 const dlg = this._videoDialog;
                 if (!dlg.querySelector('.mpvPoster')) {
@@ -237,15 +273,14 @@
                     dlg.appendChild(poster);
                 }
             }
-            window.api.player.stop();
-            this.handlers.onEnded();
-            if (destroyPlayer) this.destroy();
+            if (this._hasMpvPlayback()) window.api.player.stop();
+            this.onEndedInternal(destroyPlayer);
             return Promise.resolve();
         }
 
         removeMediaDialog() {
-            this.loading.hide();
-            window.api.player.stop();
+            this.loading?.hide();
+            if (this._hasMpvPlayback()) window.api.player.stop();
             if (window.jmpNative) window.jmpNative.playerOsdActive(false);
             window.api.player.setVideoRectangle(-1, 0, 0, 0);
             document.body.classList.remove('hide-scroll');

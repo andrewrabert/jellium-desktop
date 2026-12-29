@@ -22,11 +22,11 @@ fn apply(platform: &LivePlatform, snap: &PlaybackSnapshot) {
 
 pub(crate) fn deliver(platform: &LivePlatform, ev: &PlaybackEvent) {
     match ev.kind {
-        PlaybackEventKind::Started
-        | PlaybackEventKind::Paused
-        | PlaybackEventKind::Finished
-        | PlaybackEventKind::Canceled
-        | PlaybackEventKind::Error
+        PlaybackEventKind::Started { .. }
+        | PlaybackEventKind::Paused { .. }
+        | PlaybackEventKind::Finished { .. }
+        | PlaybackEventKind::Canceled { .. }
+        | PlaybackEventKind::Error { .. }
         | PlaybackEventKind::MediaTypeChanged => apply(platform, &ev.snapshot),
         _ => {}
     }

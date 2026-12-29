@@ -181,18 +181,18 @@ fn on_button_pressed(
 }
 
 fn deliver(state: &mut WinState, smtc: &mut Smtc, ev: &PlaybackEvent) -> windows::core::Result<()> {
-    match ev.kind {
-        PlaybackEventKind::MetadataChanged => {
-            if !ev.metadata.id.is_empty() && ev.metadata.id == state.metadata.id {
+    match &ev.kind {
+        PlaybackEventKind::MetadataChanged(metadata) => {
+            if !metadata.id.is_empty() && metadata.id == state.metadata.id {
                 return Ok(());
             }
-            state.metadata = ev.metadata.clone();
+            state.metadata = metadata.clone();
         }
-        PlaybackEventKind::ArtworkChanged => {
-            if ev.artwork_uri.is_empty() {
+        PlaybackEventKind::ArtworkChanged(artwork_uri) => {
+            if artwork_uri.is_empty() {
                 return Ok(());
             }
-            let (_, b64) = ev.artwork_uri.split_once(',').ok_or_else(|| {
+            let (_, b64) = artwork_uri.split_once(',').ok_or_else(|| {
                 windows::core::Error::new(E_INVALIDARG, "the artwork URI carries no data")
             })?;
             let ref_stream = make_thumbnail_stream(&decode_base64(b64)?)?;
@@ -200,17 +200,20 @@ fn deliver(state: &mut WinState, smtc: &mut Smtc, ev: &PlaybackEvent) -> windows
             smtc.updater.Update()?;
             smtc.cached_thumbnail = Some(ref_stream);
         }
-        PlaybackEventKind::QueueCapsChanged => {
-            smtc.controls.SetIsNextEnabled(ev.can_go_next)?;
-            smtc.controls.SetIsPreviousEnabled(ev.can_go_prev)?;
+        PlaybackEventKind::QueueCapsChanged {
+            can_go_next,
+            can_go_prev,
+        } => {
+            smtc.controls.SetIsNextEnabled(*can_go_next)?;
+            smtc.controls.SetIsPreviousEnabled(*can_go_prev)?;
         }
-        PlaybackEventKind::Started
-        | PlaybackEventKind::Paused
-        | PlaybackEventKind::TrackLoaded
-        | PlaybackEventKind::Finished
-        | PlaybackEventKind::Canceled
-        | PlaybackEventKind::Error => {
-            let p = map_kind_to_phase(ev.kind);
+        PlaybackEventKind::Started { .. }
+        | PlaybackEventKind::Paused { .. }
+        | PlaybackEventKind::TrackLoaded { .. }
+        | PlaybackEventKind::Finished { .. }
+        | PlaybackEventKind::Canceled { .. }
+        | PlaybackEventKind::Error { .. } => {
+            let p = map_kind_to_phase(&ev.kind);
             state.phase = Some(p);
             match p {
                 Phase::Playing => {

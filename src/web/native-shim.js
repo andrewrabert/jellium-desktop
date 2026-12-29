@@ -179,8 +179,12 @@
         paused: false
     };
 
-    // Callback of the load that has not yet started playing or failed.
-    // A newer load or a stop drops it, so an abandoned load never reports.
+    // Only playing completes a load. Errors use the player's error event:
+    // jellyfin-web treats even a rejected initial play promise as a start.
+    // Every load gets a monotonic id so stale native signals from a prior load
+    // or stop cannot interfere with the active load.
+    let nextLoadId = 1;
+    let activeLoadId = 0;
     let pendingLoad = null;
 
     // window.api.player - MPV control API
@@ -206,15 +210,18 @@
             // Methods
             load(url, options, streamdata, videoStream, audioStream, subtitleStream, externalAudioUrl, externalSubUrl, callback) {
                 console.debug('[Media] player.load:', url);
-                pendingLoad = callback || null;
+                const loadId = nextLoadId++;
+                activeLoadId = loadId;
+                pendingLoad = callback ? { id: loadId, callback } : null;
                 if (window.jmpNative && window.jmpNative.playerLoad) {
                     const metadataJson = streamdata?.metadata ? JSON.stringify(streamdata.metadata) : '{}';
-                    window.jmpNative.playerLoad(url, options.startMilliseconds, videoStream, audioStream, subtitleStream, metadataJson, externalAudioUrl || '', externalSubUrl || '', !!options.isInfiniteStream);
+                    window.jmpNative.playerLoad(url, options.startMilliseconds, videoStream, audioStream, subtitleStream, metadataJson, externalAudioUrl || '', externalSubUrl || '', !!options.isInfiniteStream, loadId);
                 }
             },
             stop() {
                 console.debug('[Media] player.stop');
                 pendingLoad = null;
+                activeLoadId = 0;
                 if (window.jmpNative) window.jmpNative.playerStop();
             },
             pause() {
@@ -329,16 +336,23 @@
         console.debug('[Media] _nativeEmit called with signal:', signal, 'args:', args);
         if (window.api && window.api.player && window.api.player[signal]) {
             console.debug('[Media] Firing signal:', signal);
-            let settledLoad = null;
-            if (signal === 'playing' || signal === 'error') {
-                settledLoad = pendingLoad;
-                pendingLoad = null;
-            }
+            const startedLoad = signal === 'playing' ? pendingLoad : null;
+            if (signal === 'error' || signal === 'finished' || signal === 'canceled') pendingLoad = null;
             window.api.player[signal](...args);
-            if (settledLoad) settledLoad();
+            if (startedLoad && pendingLoad === startedLoad) {
+                pendingLoad = null;
+                startedLoad.callback();
+            }
         } else {
             console.error('[Media] Signal not found:', signal, 'api exists:', !!window.api);
         }
+    };
+    window._nativeEmitForLoad = function(loadId, signal, ...args) {
+        if (!loadId || loadId !== activeLoadId) {
+            console.debug('[Media] Ignoring stale signal:', signal, 'for load:', loadId, 'active:', activeLoadId);
+            return;
+        }
+        window._nativeEmit(signal, ...args);
     };
     window._nativeServerAddressChanged = function(address) {
         window.jmpInfo.settings.main.userWebClient = address;

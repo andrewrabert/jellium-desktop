@@ -32,9 +32,9 @@ impl Chrome {
 
     pub(crate) fn deliver(&self, ev: &PlaybackEvent) {
         match ev.kind {
-            PlaybackEventKind::Finished
-            | PlaybackEventKind::Canceled
-            | PlaybackEventKind::Error => {
+            PlaybackEventKind::Finished { .. }
+            | PlaybackEventKind::Canceled { .. }
+            | PlaybackEventKind::Error { .. } => {
                 self.set_video_active(false);
                 self.set_osd_visible(false);
             }

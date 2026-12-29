@@ -255,7 +255,7 @@ impl BootPump {
             jfn_mpv::api::WaitEvent::None => return Ok(BootEvent::Idle),
             jfn_mpv::api::WaitEvent::LogMessage(m) => jfn_mpv::forward_log_to_tracing(&m),
             jfn_mpv::api::WaitEvent::Event(
-                jfn_mpv::Event::Shutdown | jfn_mpv::Event::EndFile(_),
+                jfn_mpv::Event::Shutdown | jfn_mpv::Event::EndFile { .. },
             ) => {
                 return Err(BootError::MpvTerminated);
             }

@@ -202,7 +202,13 @@ impl Handle {
 
     /// # Errors
     /// The mpv error for queueing the command.
-    pub fn load_file(&self, url: &str, start_secs: f64, audio: AudioSelection) -> Result<()> {
+    pub fn load_file(
+        &self,
+        url: &str,
+        start_secs: f64,
+        audio: AudioSelection,
+        load_id: ReplyUserdata,
+    ) -> Result<()> {
         // Track selection is owned by Jellyfin. With track-auto-selection=no,
         // mpv silently drops aid/vid/sid in loadfile options (loadfile.c
         // skips select_default_track entirely). Load the file *paused* with
@@ -214,7 +220,9 @@ impl Handle {
         if audio == AudioSelection::Demuxer {
             options.push_str(",track-auto-selection=yes");
         }
-        self.request(&["loadfile", url, "replace", "-1", &options])
+        let command = Command::new(["loadfile", url, "replace", "-1", &options])
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        self.command_async(load_id, &command)
     }
 
     /// # Errors

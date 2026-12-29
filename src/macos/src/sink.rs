@@ -307,20 +307,20 @@ fn convert_state(phase: Phase) -> MPNowPlayingPlaybackState {
 }
 
 fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) -> Result<(), PlatformError> {
-    match ev.kind {
-        PlaybackEventKind::MetadataChanged => {
-            if !ev.metadata.id.is_empty() && ev.metadata.id == state.metadata.id {
+    match &ev.kind {
+        PlaybackEventKind::MetadataChanged(metadata) => {
+            if !metadata.id.is_empty() && metadata.id == state.metadata.id {
                 return Ok(());
             }
-            state.metadata = ev.metadata.clone();
+            state.metadata = metadata.clone();
             update_now_playing_info(state)?;
         }
-        PlaybackEventKind::ArtworkChanged => {
-            state.metadata.art_data_uri = ev.artwork_uri.clone();
-            if ev.artwork_uri.is_empty() {
+        PlaybackEventKind::ArtworkChanged(artwork_uri) => {
+            state.metadata.art_data_uri.clone_from(artwork_uri);
+            if artwork_uri.is_empty() {
                 return Ok(());
             }
-            let (_, base64) = ev.artwork_uri.split_once(',').ok_or_else(|| {
+            let (_, base64) = artwork_uri.split_once(',').ok_or_else(|| {
                 PlatformError::new("media artwork", "the artwork URI carries no data")
             })?;
             unsafe {
@@ -360,18 +360,21 @@ fn deliver(state: &mut MacosSink, ev: &PlaybackEvent) -> Result<(), PlatformErro
                 }
             }
         }
-        PlaybackEventKind::QueueCapsChanged => unsafe {
+        PlaybackEventKind::QueueCapsChanged {
+            can_go_next,
+            can_go_prev,
+        } => unsafe {
             let center = MPRemoteCommandCenter::sharedCommandCenter();
-            center.nextTrackCommand().setEnabled(ev.can_go_next);
-            center.previousTrackCommand().setEnabled(ev.can_go_prev);
+            center.nextTrackCommand().setEnabled(*can_go_next);
+            center.previousTrackCommand().setEnabled(*can_go_prev);
         },
-        PlaybackEventKind::Started
-        | PlaybackEventKind::Paused
-        | PlaybackEventKind::TrackLoaded
-        | PlaybackEventKind::Finished
-        | PlaybackEventKind::Canceled
-        | PlaybackEventKind::Error => {
-            let p = map_kind_to_phase(ev.kind);
+        PlaybackEventKind::Started { .. }
+        | PlaybackEventKind::Paused { .. }
+        | PlaybackEventKind::TrackLoaded { .. }
+        | PlaybackEventKind::Finished { .. }
+        | PlaybackEventKind::Canceled { .. }
+        | PlaybackEventKind::Error { .. } => {
+            let p = map_kind_to_phase(&ev.kind);
             if p == Phase::Stopped {
                 state.metadata = MediaMetadata::default();
                 state.position_us = 0;

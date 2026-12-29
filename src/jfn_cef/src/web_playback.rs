@@ -58,30 +58,41 @@ impl WebPlayback {
     }
 }
 
+fn emit_signal(load_id: Option<u64>, signal: &str) -> String {
+    load_id.map_or_else(
+        || format!("window._nativeEmit('{signal}')"),
+        |id| format!("window._nativeEmitForLoad({id},'{signal}')"),
+    )
+}
+
 fn event_script(event: &PlaybackEvent) -> Result<Option<String>, serde_json::Error> {
     let snapshot = &event.snapshot;
-    Ok(Some(match event.kind {
-        PlaybackEventKind::Started => "window._nativeEmit('playing')".to_owned(),
-        PlaybackEventKind::Paused => "window._nativeEmit('paused')".to_owned(),
-        PlaybackEventKind::Finished => "window._nativeEmit('finished')".to_owned(),
-        PlaybackEventKind::Canceled => "window._nativeEmit('canceled')".to_owned(),
-        PlaybackEventKind::Error => {
-            let message = if event.error_message.is_empty() {
+    Ok(Some(match &event.kind {
+        PlaybackEventKind::Started { load_id } => emit_signal(*load_id, "playing"),
+        PlaybackEventKind::Paused { load_id } => emit_signal(*load_id, "paused"),
+        PlaybackEventKind::Finished { load_id } => emit_signal(*load_id, "finished"),
+        PlaybackEventKind::Canceled { load_id } => emit_signal(*load_id, "canceled"),
+        PlaybackEventKind::Error { load_id, message } => {
+            let message = if message.is_empty() {
                 "Playback error"
             } else {
-                event.error_message.as_str()
+                message.as_str()
             };
             let message = jfn_js_json::to_js_json(message)?;
-            format!("window._nativeEmit('error',{message})")
+            load_id.map_or_else(
+                || format!("window._nativeEmit('error',{message})"),
+                |id| format!("window._nativeEmitForLoad({id},'error',{message})"),
+            )
         }
-        PlaybackEventKind::SeekingChanged if event.flag => {
-            "window._nativeEmit('seeking')".to_owned()
-        }
+        PlaybackEventKind::SeekingChanged {
+            load_id,
+            seeking: true,
+        } => emit_signal(*load_id, "seeking"),
         // Variant switch (same Jellyfin Id): JS's playerLoad path doesn't
         // fire its own pause UI, so drive the pause indicator from here.
         // Cleared on first-frame Started via the Started → 'playing' emit.
-        PlaybackEventKind::TrackLoaded if snapshot.variant_switch_pending => {
-            "window._nativeEmit('paused')".to_owned()
+        PlaybackEventKind::TrackLoaded { load_id } if snapshot.variant_switch_pending => {
+            emit_signal(*load_id, "paused")
         }
         PlaybackEventKind::PositionChanged => {
             format!(
@@ -112,14 +123,14 @@ fn event_script(event: &PlaybackEvent) -> Result<Option<String>, serde_json::Err
             let ranges = jfn_js_json::to_js_json(&ranges)?;
             format!("window._nativeUpdateBufferedRanges({ranges})")
         }
-        PlaybackEventKind::SeekingChanged
-        | PlaybackEventKind::TrackLoaded
+        PlaybackEventKind::SeekingChanged { .. }
+        | PlaybackEventKind::TrackLoaded { .. }
         | PlaybackEventKind::DisplayHzChanged
-        | PlaybackEventKind::BufferingChanged
+        | PlaybackEventKind::BufferingChanged { .. }
         | PlaybackEventKind::MediaTypeChanged
-        | PlaybackEventKind::MetadataChanged
-        | PlaybackEventKind::ArtworkChanged
-        | PlaybackEventKind::QueueCapsChanged
+        | PlaybackEventKind::MetadataChanged(_)
+        | PlaybackEventKind::ArtworkChanged(_)
+        | PlaybackEventKind::QueueCapsChanged { .. }
         | PlaybackEventKind::Seeked => return Ok(None),
     }))
 }
@@ -136,5 +147,49 @@ fn action_script(action: &PlaybackAction) -> Option<String> {
             Some(format!("if(window._nativeSeek) window._nativeSeek({ms});"))
         }
         PlaybackAction::ApplyTrackSelectionAndPlay(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jfn_playback::PlaybackSnapshot;
+
+    fn event(kind: PlaybackEventKind) -> PlaybackEvent {
+        PlaybackEvent {
+            kind,
+            snapshot: PlaybackSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn event_script_uses_load_scoped_emit_when_load_id_is_present() {
+        let started = event(PlaybackEventKind::Started { load_id: Some(7) });
+        assert_eq!(
+            event_script(&started).expect("script").as_deref(),
+            Some("window._nativeEmitForLoad(7,'playing')")
+        );
+
+        let canceled = event(PlaybackEventKind::Canceled { load_id: Some(3) });
+        assert_eq!(
+            event_script(&canceled).expect("script").as_deref(),
+            Some("window._nativeEmitForLoad(3,'canceled')")
+        );
+
+        let error = event(PlaybackEventKind::Error {
+            load_id: Some(9),
+            message: "decode failed".into(),
+        });
+        assert_eq!(
+            event_script(&error).expect("script").as_deref(),
+            Some("window._nativeEmitForLoad(9,'error',\"decode failed\")")
+        );
+
+        let mut variant = event(PlaybackEventKind::TrackLoaded { load_id: Some(4) });
+        variant.snapshot.variant_switch_pending = true;
+        assert_eq!(
+            event_script(&variant).expect("script").as_deref(),
+            Some("window._nativeEmitForLoad(4,'paused')")
+        );
     }
 }

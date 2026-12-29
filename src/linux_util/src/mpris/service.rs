@@ -546,40 +546,43 @@ async fn handle_event(ev: &PlaybackEvent, bus: &mut Bus) -> Result<(), MprisErro
     let mut emit_seeked = false;
     {
         let mut s = bus.state.lock();
-        match ev.kind {
-            PlaybackEventKind::MetadataChanged => {
+        match &ev.kind {
+            PlaybackEventKind::MetadataChanged(metadata) => {
                 // Same-Id dedup: same-Id setMetadata is a semantic no-op
                 // (identical item). Otherwise empty art fields in the
                 // incoming meta would clobber cached art from notifyArtwork
                 // on every variant switch.
-                if ev.metadata.id.is_empty() || ev.metadata.id != s.content.metadata.id {
-                    s.content.metadata = ev.metadata.clone();
+                if metadata.id.is_empty() || metadata.id != s.content.metadata.id {
+                    s.content.metadata = metadata.clone();
                     do_recompute = true;
                 }
             }
-            PlaybackEventKind::ArtworkChanged => {
-                s.content.metadata.art_data_uri.clone_from(&ev.artwork_uri);
+            PlaybackEventKind::ArtworkChanged(artwork_uri) => {
+                s.content.metadata.art_data_uri.clone_from(artwork_uri);
                 do_recompute = true;
             }
-            PlaybackEventKind::QueueCapsChanged => {
-                s.content.can_go_next = ev.can_go_next;
-                s.content.can_go_previous = ev.can_go_prev;
+            PlaybackEventKind::QueueCapsChanged {
+                can_go_next,
+                can_go_prev,
+            } => {
+                s.content.can_go_next = *can_go_next;
+                s.content.can_go_previous = *can_go_prev;
                 do_recompute = true;
             }
-            PlaybackEventKind::Started => {
+            PlaybackEventKind::Started { .. } => {
                 do_recompute = true;
                 emit_seeked = true;
             }
             PlaybackEventKind::Seeked => {
                 emit_seeked = true;
             }
-            PlaybackEventKind::Paused
-            | PlaybackEventKind::Finished
-            | PlaybackEventKind::Canceled
-            | PlaybackEventKind::Error
-            | PlaybackEventKind::SeekingChanged
-            | PlaybackEventKind::BufferingChanged
-            | PlaybackEventKind::TrackLoaded
+            PlaybackEventKind::Paused { .. }
+            | PlaybackEventKind::Finished { .. }
+            | PlaybackEventKind::Canceled { .. }
+            | PlaybackEventKind::Error { .. }
+            | PlaybackEventKind::SeekingChanged { .. }
+            | PlaybackEventKind::BufferingChanged { .. }
+            | PlaybackEventKind::TrackLoaded { .. }
             | PlaybackEventKind::RateChanged => {
                 do_recompute = true;
             }

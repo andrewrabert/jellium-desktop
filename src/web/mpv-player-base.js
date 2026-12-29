@@ -1,9 +1,10 @@
 (function() {
     class MpvPlayerBase {
-        constructor({ events, appHost, appSettings }) {
+        constructor({ events, appHost, appSettings, loading }) {
             this.events = events;
             this.appHost = appHost;
             this.appSettings = appSettings;
+            this.loading = loading;
             this.type = 'mediaplayer';
 
             this._duration = undefined;
@@ -19,8 +20,10 @@
             // that phase needs. `options` are the play options of the media.
             //   { phase: 'idle' }
             //   { phase: 'opening', options }    video dialog opening; mpv not asked yet
-            //   { phase: 'loading', options }    mpv asked to load; not playing yet
+            //   { phase: 'loading', options, reject }    mpv asked to load; not playing yet
             //   { phase: 'playing', options }
+            //   { phase: 'failed', options }     media failed; manager may retry or stop
+            //   { phase: 'aborted', options }    user navigated away during a pending retry
             //   { phase: 'fadingOut', options, faded, leave, teardown }    stopped music fading out
             //   { phase: 'stopping', options, teardown }    reporting 'stopped'; src still readable
             // A phase that holds something to release carries `leave`. A phase
@@ -32,15 +35,26 @@
                 onPlaying: null,
                 onTimeUpdate: null,
                 onSeeking: () => { this._seeking = true; },
-                onEnded: () => { this.onEndedInternal(); },
+                onEnded: () => {
+                    const { phase } = this._playback;
+                    if (phase === 'opening' || phase === 'failed' || phase === 'aborted') return;
+                    if (phase === 'loading') {
+                        this.handlers.onError(new Error('stream ended before playback started'));
+                        return;
+                    }
+                    this.onEndedInternal();
+                },
                 onPause: () => {
+                    if (this._playback.phase === 'opening') return;
                     this._paused = true;
                     this.events.trigger(this, 'pause');
                 },
                 onDuration: (duration) => { this._duration = duration; },
                 onError: (error) => {
+                    const { phase } = this._playback;
+                    if (phase === 'idle' || phase === 'opening' || phase === 'failed' || phase === 'aborted') return;
                     console.error(`[Media] [${this.logTag}] media error:`, error);
-                    this._reportError();
+                    this._reportError(error);
                 }
             };
 
@@ -82,22 +96,47 @@
             if (left.leave) left.leave();
         }
 
-        onEndedInternal() {
-            const { phase, options, teardown } = this._playback;
+        onEndedInternal(teardown = false) {
+            const { phase, options, teardown: owed } = this._playback;
             if (phase === 'idle' || phase === 'stopping') return;
-            const stopping = { phase: 'stopping', options, teardown };
+            if (phase === 'opening' || phase === 'loading') this.loading?.hide();
+            const stopping = { phase: 'stopping', options, teardown: owed || teardown };
             this._enter(stopping);
             this.events.trigger(this, 'stopped', [{ src: this.currentSrc() }]);
             if (this._playback === stopping) this._finish(stopping);
             if (this._playback.phase === 'idle') this._currentTime = null;
         }
 
-        // Media that failed is over once its error has been reported, unless
-        // whoever heard the error already started something else.
-        _reportError() {
+        // Media that failed is over in mpv, unless whoever heard the error
+        // already tore the player down or started something else. When the
+        // manager keeps the player active (e.g. a pending transcoding retry),
+        // stay in `failed` so a subsequent stop() still reports 'stopped'.
+        _reportError(error) {
             const failed = this._playback;
+            if (failed.phase === 'idle' || failed.phase === 'opening' || failed.phase === 'failed' || failed.phase === 'aborted') return;
+            // Killing the previous transcode during stopActiveEncodings can
+            // fail the old stream while changeStreamToUrl is still pending.
+            if (this.isChangingStream && failed.phase === 'playing') {
+                this._finish(failed);
+                return;
+            }
+            this.loading?.hide();
+            // Rejecting play() lets jellyfin-web clear isChangingStream in
+            // setSrcIntoPlayer and initialize _currentPlayer/playlist before a
+            // transcoding fallback in playAfterBitrateDetect. Fatal initial
+            // loads stay unsettled and report via the error event instead so
+            // jellyfin-web does not report a start after teardown.
+            if (failed.phase === 'loading' && failed.reject
+                && (this.isChangingStream || failed.options?.mediaSource?.SupportsTranscoding)) {
+                this._enter({ phase: 'failed', options: failed.options });
+                failed.reject(error);
+                return;
+            }
             this.events.trigger(this, 'error', [{ type: 'mediadecodeerror' }]);
-            if (this._playback === failed) this._finish(failed);
+            if (this._playback === failed) {
+                if (failed.teardown) this.destroy();
+                else this._enter({ phase: 'failed', options: failed.options });
+            }
         }
 
         // The media of `playback` is over: the player is idle, torn down
@@ -139,9 +178,9 @@
         _beforeLoad(/* options */) {}
 
         setCurrentSrc(options) {
-            return new Promise((resolve) => {
+            return new Promise((resolve, reject) => {
                 const val = options.url;
-                this._enter({ phase: 'loading', options });
+                this._enter({ phase: 'loading', options, reject });
                 console.debug(`[Media] [${this.logTag}] Playing:`, val);
 
                 const ms = Math.round((options.playerStartPositionTicks || 0) / 10000);
@@ -161,7 +200,9 @@
                     subParam,
                     externalAudioUrl,
                     externalSubUrl,
-                    resolve);
+                    () => {
+                        if (this._playback.phase === 'playing' && this._playback.options === options) resolve();
+                    });
             });
         }
 

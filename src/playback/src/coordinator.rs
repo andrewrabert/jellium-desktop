@@ -8,6 +8,7 @@
 //! own.
 
 use parking_lot::Mutex;
+use std::ops::Range;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -29,8 +30,16 @@ use crate::types::{
 
 #[derive(Debug)]
 pub enum Input {
+    LoadAccepted {
+        load_id: u64,
+        playlist_entry_id: i64,
+    },
+    StartFile {
+        playlist_entry_id: Option<i64>,
+    },
     FileLoaded,
     LoadStarting {
+        load_id: Option<u64>,
         item_id: String,
         tracks: TrackSelection,
     },
@@ -38,6 +47,8 @@ pub enum Input {
     EndFile {
         reason: EndReason,
         error_message: String,
+        playlist_entry_id: Option<i64>,
+        inserted_entries: Option<Range<i64>>,
     },
     SeekingChanged(bool),
     PausedForCache(bool),
@@ -439,13 +450,30 @@ fn dispatch(
 
 fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEvent>) {
     let mut emitted = match input {
+        Input::LoadAccepted {
+            load_id,
+            playlist_entry_id,
+        } => {
+            sm.on_load_accepted(load_id, playlist_entry_id);
+            Vec::new()
+        }
+        Input::StartFile { playlist_entry_id } => {
+            sm.on_start_file(playlist_entry_id);
+            Vec::new()
+        }
         Input::FileLoaded => sm.on_file_loaded(),
-        Input::LoadStarting { item_id, tracks } => sm.on_load_starting(item_id, tracks),
+        Input::LoadStarting {
+            load_id,
+            item_id,
+            tracks,
+        } => sm.on_load_starting(load_id, item_id, tracks),
         Input::PauseChanged(paused) => sm.on_pause_changed(paused),
         Input::EndFile {
             reason,
             error_message,
-        } => sm.on_end_file(reason, error_message),
+            playlist_entry_id,
+            inserted_entries,
+        } => sm.on_end_file(reason, error_message, playlist_entry_id, inserted_entries),
         Input::SeekingChanged(seeking) => sm.on_seeking_changed(seeking),
         Input::PausedForCache(pfc) => sm.on_paused_for_cache(pfc),
         Input::CoreIdle(ci) => sm.on_core_idle(ci),
@@ -464,9 +492,7 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
             // Route media_type through the SM so snapshot.media_type
             // tracks metadata changes (idle inhibit reads it).
             let mut events = sm.on_media_type(m.media_type);
-            let mut ev = PlaybackEvent::new(PlaybackEventKind::MetadataChanged);
-            ev.metadata = m;
-            events.push(ev);
+            events.push(PlaybackEvent::new(PlaybackEventKind::MetadataChanged(m)));
             events
         }
         Input::WebTransport(transport) => {
@@ -474,18 +500,16 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
             Vec::new()
         }
         Input::Artwork(uri) => {
-            let mut ev = PlaybackEvent::new(PlaybackEventKind::ArtworkChanged);
-            ev.artwork_uri = uri;
-            vec![ev]
+            vec![PlaybackEvent::new(PlaybackEventKind::ArtworkChanged(uri))]
         }
         Input::QueueCaps {
             can_go_next,
             can_go_prev,
         } => {
-            let mut ev = PlaybackEvent::new(PlaybackEventKind::QueueCapsChanged);
-            ev.can_go_next = can_go_next;
-            ev.can_go_prev = can_go_prev;
-            vec![ev]
+            vec![PlaybackEvent::new(PlaybackEventKind::QueueCapsChanged {
+                can_go_next,
+                can_go_prev,
+            })]
         }
         Input::Seeked(p) => {
             let mut events = sm.on_position(p);
@@ -602,6 +626,7 @@ mod tests {
             panic!("action() applies tracks");
         };
         coord.enqueue(Input::LoadStarting {
+            load_id: None,
             item_id: "item".into(),
             tracks,
         });
@@ -655,6 +680,8 @@ mod tests {
         handle.enqueue(Input::EndFile {
             reason: EndReason::Eof,
             error_message: String::new(),
+            playlist_entry_id: None,
+            inserted_entries: None,
         });
         assert_eq!(coord.snapshot().presence, PlayerPresence::Present);
     }
