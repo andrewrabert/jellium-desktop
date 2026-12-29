@@ -1,4 +1,6 @@
-use jfn_gpu_paint::RefreshRate;
+use std::cell::Cell;
+
+use jfn_gpu_paint::{DisplayRefresh, RefreshRate, RefreshSource};
 use jfn_platform_abi::geometry::{Bounds, ClampError, MpvScreen, ScreenName, TargetScreen};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -10,11 +12,10 @@ use windows::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
-    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
-    MonitorFromPoint, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::core::BOOL;
 
 pub struct Monitor {
     handle: HMONITOR,
@@ -40,9 +41,9 @@ impl Monitor {
     }
 
     pub(crate) fn name(&self) -> Result<Option<ScreenName>, std::string::FromUtf16Error> {
-        Ok(ScreenName::new(String::from_utf16(c_wide_slice(
-            &self.info.szDevice,
-        ))?))
+        let device = &self.info.szDevice;
+        let end = device.iter().position(|&c| c == 0).unwrap_or(device.len());
+        Ok(ScreenName::new(String::from_utf16(&device[..end])?))
     }
 
     pub(crate) const fn work_area(&self) -> RECT {
@@ -53,48 +54,94 @@ impl Monitor {
         self.info.monitorInfo.rcMonitor
     }
 
-    /// Current display refresh rate for this monitor.
-    ///
-    /// Queries `QueryDisplayConfig` for the monitor's exact rational refresh
-    /// rate, logging and falling back to `EnumDisplaySettingsW`'s integer mode
-    /// rate if CCD cannot supply one.
-    pub(crate) fn refresh_rate(&self) -> Option<RefreshRate> {
-        match display_config_refresh_rate(c_wide_slice(&self.info.szDevice)) {
-            Ok(rate) => return Some(rate),
-            Err(error) => {
-                tracing::warn!(
-                    target: "platform",
-                    "QueryDisplayConfig refresh rate unavailable, falling back to EnumDisplaySettingsW: {error}"
-                );
+    pub(crate) fn refresh_rate(&self) -> Result<RefreshRate, DisplayConfigError> {
+        let device_end = self
+            .info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(self.info.szDevice.len());
+        let device = &self.info.szDevice[..device_end];
+
+        let paths = loop {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let sized = unsafe {
+                GetDisplayConfigBufferSizes(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &raw mut path_count,
+                    &raw mut mode_count,
+                )
+            };
+            if sized != ERROR_SUCCESS {
+                return Err(DisplayConfigError::BufferSizes(windows::core::Error::from(
+                    sized,
+                )));
             }
-        }
-        let mut mode = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let queried = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &raw mut path_count,
+                    paths.as_mut_ptr(),
+                    &raw mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if queried == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if queried != ERROR_SUCCESS {
+                return Err(DisplayConfigError::Query(windows::core::Error::from(
+                    queried,
+                )));
+            }
+            paths.truncate(path_count as usize);
+            break paths;
         };
-        let ok = unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR::from_raw(self.info.szDevice.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &raw mut mode,
-            )
+
+        let mut matched_invalid = None;
+        let mut source_error = None;
+        for path in paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                viewGdiDeviceName: [0; 32],
+            };
+            let status = unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) };
+            if u32::try_from(status) != Ok(ERROR_SUCCESS.0) {
+                source_error.get_or_insert(DisplayConfigError::DeviceInfo(status));
+                continue;
+            }
+            let source_end = source
+                .viewGdiDeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(source.viewGdiDeviceName.len());
+            if &source.viewGdiDeviceName[..source_end] != device {
+                continue;
+            }
+            let rate = path.targetInfo.refreshRate;
+            if rate.Denominator != 0
+                && let Some(hz) =
+                    RefreshRate::from_hz(f64::from(rate.Numerator) / f64::from(rate.Denominator))
+            {
+                return Ok(hz);
+            }
+            matched_invalid.get_or_insert(DisplayConfigError::InvalidRate {
+                numerator: rate.Numerator,
+                denominator: rate.Denominator,
+            });
         }
-        .as_bool();
-        if !ok {
-            tracing::warn!(target: "platform", "EnumDisplaySettingsW failed for monitor");
-            return None;
-        }
-        let rate = (mode.dmDisplayFrequency > 1)
-            .then_some(mode.dmDisplayFrequency)
-            .and_then(|hz| RefreshRate::from_hz(f64::from(hz)));
-        if rate.is_none() {
-            tracing::warn!(
-                target: "platform",
-                frequency = mode.dmDisplayFrequency,
-                "EnumDisplaySettingsW reported an unusable display frequency"
-            );
-        }
-        rate
+        Err(matched_invalid
+            .or(source_error)
+            .unwrap_or(DisplayConfigError::NoMatchingPath))
     }
 
     /// The monitor `screen` names: an index in `EnumDisplayMonitors` order,
@@ -167,8 +214,37 @@ fn enumerate() -> Result<Vec<HMONITOR>, ClampError> {
     Ok(found)
 }
 
+pub struct DisplayMonitor {
+    display: DisplayRefresh,
+    current: Cell<Option<HMONITOR>>,
+}
+
+impl DisplayMonitor {
+    pub(crate) const fn new(display: DisplayRefresh) -> Self {
+        Self {
+            display,
+            current: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn check_moved(&self, monitor: &Monitor) -> Result<(), DisplayConfigError> {
+        if self.current.replace(Some(monitor.handle())) != Some(monitor.handle()) {
+            self.display
+                .report(RefreshSource::OutputMode, monitor.refresh_rate()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mode_changed(&self, monitor: &Monitor) -> Result<(), DisplayConfigError> {
+        self.current.set(Some(monitor.handle()));
+        self.display
+            .report(RefreshSource::OutputMode, monitor.refresh_rate()?);
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-enum DisplayConfigError {
+pub enum DisplayConfigError {
     #[error("GetDisplayConfigBufferSizes: {0}")]
     BufferSizes(#[source] windows::core::Error),
     #[error("QueryDisplayConfig: {0}")]
@@ -179,96 +255,4 @@ enum DisplayConfigError {
     NoMatchingPath,
     #[error("active display-config path reported refresh rate {numerator}/{denominator}")]
     InvalidRate { numerator: u32, denominator: u32 },
-}
-
-fn c_wide_slice(buf: &[u16]) -> &[u16] {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    &buf[..end]
-}
-
-fn display_config_refresh_rate(device: &[u16]) -> Result<RefreshRate, DisplayConfigError> {
-    let mut last_error = None;
-    for path in active_display_paths()? {
-        let source_name = match source_device_name(&path) {
-            Ok(name) => name,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        if c_wide_slice(&source_name) != device {
-            continue;
-        }
-        let rate = path.targetInfo.refreshRate;
-        if rate.Denominator != 0
-            && let Some(hz) =
-                RefreshRate::from_hz(f64::from(rate.Numerator) / f64::from(rate.Denominator))
-        {
-            return Ok(hz);
-        }
-        last_error = Some(DisplayConfigError::InvalidRate {
-            numerator: rate.Numerator,
-            denominator: rate.Denominator,
-        });
-    }
-    Err(last_error.unwrap_or(DisplayConfigError::NoMatchingPath))
-}
-
-fn active_display_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, DisplayConfigError> {
-    loop {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let sized = unsafe {
-            GetDisplayConfigBufferSizes(
-                QDC_ONLY_ACTIVE_PATHS,
-                &raw mut path_count,
-                &raw mut mode_count,
-            )
-        };
-        if sized != ERROR_SUCCESS {
-            return Err(DisplayConfigError::BufferSizes(windows::core::Error::from(
-                sized,
-            )));
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let queried = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &raw mut path_count,
-                paths.as_mut_ptr(),
-                &raw mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if queried == ERROR_INSUFFICIENT_BUFFER {
-            continue;
-        }
-        if queried != ERROR_SUCCESS {
-            return Err(DisplayConfigError::Query(windows::core::Error::from(
-                queried,
-            )));
-        }
-        paths.truncate(path_count as usize);
-        return Ok(paths);
-    }
-}
-
-fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<[u16; 32], DisplayConfigError> {
-    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-            adapterId: path.sourceInfo.adapterId,
-            id: path.sourceInfo.id,
-        },
-        viewGdiDeviceName: [0; 32],
-    };
-    let status = unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) };
-    if u32::try_from(status) == Ok(ERROR_SUCCESS.0) {
-        Ok(source.viewGdiDeviceName)
-    } else {
-        Err(DisplayConfigError::DeviceInfo(status))
-    }
 }
