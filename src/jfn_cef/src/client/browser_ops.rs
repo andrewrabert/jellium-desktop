@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::Inner;
 use crate::cef_bool::{CefBool, Refused};
+use crate::ipc::PageArg;
 use jfn_platform_abi::PlatformError;
 
 /// The ARGB color whose zero alpha turns on CEF's transparent painting.
@@ -80,27 +81,29 @@ impl Inner {
         }
     }
 
-    pub(crate) fn exec_js(&self, js: &str) {
-        let Some(b) = self.browser_clone() else {
-            return;
-        };
-        let Some(f) = b.main_frame() else { return };
-        let code = CefString::from(js);
-        f.execute_java_script(Some(&code), Some(&CefString::from("")), 0);
-    }
-
     /// Tells the page the server address as it is now.
     pub(crate) fn tell_server_address(&self) {
         let address = self
             .settings
-            .read(|settings| jfn_js_json::to_js_json(settings.server_url()));
-        match address {
-            Ok(address) => self.exec_js(&format!("window._nativeServerAddressChanged({address})")),
-            Err(e) => self
-                .surface()
-                .platform()
-                .failed(PlatformError::new("server address for the page", e)),
-        }
+            .read(|settings| settings.server_url().to_owned());
+        self.call_page("_nativeServerAddressChanged", &[PageArg::Text(&address)]);
+    }
+
+    pub(crate) fn call_page(&self, function: &str, arguments: &[PageArg<'_>]) {
+        let Some(frame) = self.browser_clone().and_then(|b| b.main_frame()) else {
+            return;
+        };
+        let Some(mut message) = crate::ipc::page_call_message(function, arguments) else {
+            self.surface().platform().failed(PlatformError::new(
+                "renderer message",
+                format!("CEF could not create the call of {function}"),
+            ));
+            return;
+        };
+        frame.send_process_message(
+            ProcessId::from(sys::cef_process_id_t::PID_RENDERER),
+            Some(&mut message),
+        );
     }
 
     pub(super) fn send_process_message_named(&self, name: &str) {

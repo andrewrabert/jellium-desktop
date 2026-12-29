@@ -405,6 +405,11 @@ impl cef::ImplRenderProcessHandler for RphBuilder {
             return Handling::Default.into();
         };
         match userfree_to_string(&msg.name()).as_deref() {
+            Ok(crate::ipc::PAGE_CALL) => {
+                if let Err(e) = call_page(frame, msg) {
+                    report_failure(frame, &format!("page call: {e}"));
+                }
+            }
             Ok("getPopupOptions") => match popup_options_message(frame) {
                 Ok(mut message) => frame.send_process_message(
                     ProcessId::from(sys::cef_process_id_t::PID_BROWSER),
@@ -453,6 +458,87 @@ fn install_native_functions(
     CefBool::from(global.set_value_bykey(Some(&key), Some(&mut jmp_native), readonly_attr()))
         .accepted()
         .map_err(|Refused| NativeFunctionRefused("jmpNative"))
+}
+
+fn call_page(frame: &Frame, message: &ProcessMessage) -> Result<(), crate::ipc::ArgumentError> {
+    let Some(args) = message.argument_list() else {
+        return Err(crate::ipc::ArgumentError::Type {
+            index: 0,
+            expected: "string",
+        });
+    };
+    if args.get_type(0).as_ref() != &sys::cef_value_type_t::VTYPE_STRING {
+        return Err(crate::ipc::ArgumentError::Type {
+            index: 0,
+            expected: "string",
+        });
+    }
+    let Some(context) = frame.v8_context() else {
+        return Ok(());
+    };
+    if CefBool::from(context.enter()) == CefBool::False {
+        return Ok(());
+    }
+    let _exit = ContextExit(&context);
+    let name_uf = args.string(0);
+    let name = CefString::from(&name_uf);
+    let Some(function) = context
+        .global()
+        .and_then(|global| global.value_bykey(Some(&name)))
+        .filter(|function| CefBool::from(function.is_function()) == CefBool::True)
+    else {
+        return Ok(());
+    };
+    let count = args.size().saturating_sub(1);
+    let mut v8_args = Vec::with_capacity(count);
+    for i in 1..=count {
+        let Some(val) = args.value(i).and_then(|v| cef_value_to_v8(&v)) else {
+            return Err(crate::ipc::ArgumentError::Type {
+                index: i,
+                expected: "supported page value",
+            });
+        };
+        v8_args.push(Some(val));
+    }
+    function.execute_function(None, Some(&v8_args));
+    Ok(())
+}
+
+fn cef_value_to_v8(value: &Value) -> Option<V8Value> {
+    match value.get_type().as_ref() {
+        sys::cef_value_type_t::VTYPE_BOOL => v8_value_create_bool(value.bool()),
+        sys::cef_value_type_t::VTYPE_INT => v8_value_create_int(value.int()),
+        sys::cef_value_type_t::VTYPE_DOUBLE => v8_value_create_double(value.double()),
+        sys::cef_value_type_t::VTYPE_STRING => {
+            v8_value_create_string(Some(&CefString::from(&value.string())))
+        }
+        sys::cef_value_type_t::VTYPE_NULL => v8_value_create_null(),
+        sys::cef_value_type_t::VTYPE_LIST => {
+            let list = value.list()?;
+            let array = v8_value_create_array(c_int::try_from(list.size()).ok()?)?;
+            for i in 0..list.size() {
+                let mut item = cef_value_to_v8(&list.value(i)?)?;
+                array.set_value_byindex(c_int::try_from(i).ok()?, Some(&mut item));
+            }
+            Some(array)
+        }
+        sys::cef_value_type_t::VTYPE_DICTIONARY => {
+            let dict = value.dictionary()?;
+            let obj = v8_value_create_object(None, None)?;
+            let mut keys = CefStringList::new();
+            dict.keys(Some(&mut keys));
+            let attr = V8Propertyattribute::from(
+                sys::cef_v8_propertyattribute_t::V8_PROPERTY_ATTRIBUTE_NONE,
+            );
+            for key in keys {
+                let cef_key = CefString::from(key.as_str());
+                let mut item = cef_value_to_v8(&dict.value(Some(&cef_key))?)?;
+                obj.set_value_bykey(Some(&cef_key), Some(&mut item), attr);
+            }
+            Some(obj)
+        }
+        _ => None,
+    }
 }
 
 struct ContextExit<'a>(&'a V8Context);

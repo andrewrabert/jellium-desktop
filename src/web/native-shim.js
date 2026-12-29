@@ -56,6 +56,11 @@
     function createSignal(name) {
         const callbacks = [];
         const signal = function(...args) {
+            if (callbacks.length === 0) return;
+            if (callbacks.length === 1) {
+                try { callbacks[0](...args); } catch(e) { console.error('[Media] [Signal] ' + name + ' error:', e); }
+                return;
+            }
             for (const cb of [...callbacks]) {
                 if (!callbacks.includes(cb)) continue;
                 try { cb(...args); } catch(e) { console.error('[Media] [Signal] ' + name + ' error:', e); }

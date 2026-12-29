@@ -424,7 +424,7 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
         // renderer's rAF loop. Counter remains past pump so subsequent
         // paints don't re-fire.
         state.invalidate_stop.store(true, Ordering::Release);
-        inner.exec_js("window.__cefStopRaf && window.__cefStopRaf();");
+        inner.call_page("__cefStopRaf", &[]);
     }
     verdict
 }
