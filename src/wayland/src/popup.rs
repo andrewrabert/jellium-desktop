@@ -3,6 +3,7 @@ use jfn_platform_abi::{
     Generation, LogicalSize, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
     MenuOutcome, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
 };
+use tokio::sync::oneshot;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use crate::popup_protocol::PopupCommand;
@@ -26,21 +27,20 @@ impl PopupSurface for WlPopupSurface {
         self.rt.window().basis()
     }
 
-    fn create(&self, generation: Generation, place: MenuPlacement) {
-        if !self.rt.client().is_running() {
-            if let Some(menu) = self.rt.menu() {
-                menu.on_done(generation);
-            }
+    fn create(&self, generation: Generation, place: MenuPlacement, done: oneshot::Sender<()>) {
+        let rt = self.rt;
+        if !rt.client().is_running() {
             return;
         }
-        self.rt.client().popup(PopupCommand::Create {
+        rt.client().popup(PopupCommand::Create {
             generation,
             place,
             input: std::sync::Arc::new(MenuInput {
-                rt: self.rt,
+                rt,
                 generation,
                 popup: std::sync::OnceLock::new(),
             }),
+            done,
         });
     }
 
@@ -86,11 +86,6 @@ impl crate::protocol::InputTarget for MenuInput {
     fn configured(&self, size: LogicalSize) {
         if let Some(menu) = self.rt.menu() {
             menu.on_ready(self.generation, size);
-        }
-    }
-    fn dismissed(&self) {
-        if let Some(menu) = self.rt.menu() {
-            menu.on_done(self.generation);
         }
     }
     fn motion(&self, at: &SurfacePoint, _: u32) {

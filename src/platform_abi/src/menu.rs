@@ -241,7 +241,14 @@ pub trait PopupSurface: Send + Sync {
 
     fn window_basis(&self) -> crate::geometry::WindowBasis;
 
-    fn create(&self, generation: Generation, place: MenuPlacement);
+    /// Creates the native popup for `generation`. Resolving or dropping `done`
+    /// notifies the menu that this popup has ended.
+    fn create(
+        &self,
+        generation: Generation,
+        place: MenuPlacement,
+        done: tokio::sync::oneshot::Sender<()>,
+    );
 
     fn present(&self, paint: MenuPaint);
 
