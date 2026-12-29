@@ -167,12 +167,8 @@ mod tests {
     fn output_mode_rate_is_readable_and_outranks_mpv() {
         let display = DisplayRefresh::default();
         assert_eq!(display.rate(), None);
-        let Some(output) = RefreshRate::from_hz(60.002) else {
-            return;
-        };
-        let Some(mpv) = RefreshRate::from_hz(120.0) else {
-            return;
-        };
+        let output = RefreshRate::from_hz(60.002).unwrap();
+        let mpv = RefreshRate::from_hz(120.0).unwrap();
         display.report(RefreshSource::OutputMode, output);
         display.report(RefreshSource::MpvDisplayFps, mpv);
         assert_eq!(display.rate(), Some(output));
