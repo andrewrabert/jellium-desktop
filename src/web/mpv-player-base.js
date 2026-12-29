@@ -1,9 +1,10 @@
 (function() {
     class MpvPlayerBase {
-        constructor({ events, appHost, appSettings }) {
+        constructor({ events, appHost, appSettings, loading }) {
             this.events = events;
             this.appHost = appHost;
             this.appSettings = appSettings;
+            this.loading = loading;
             this.type = 'mediaplayer';
 
             this._duration = undefined;
@@ -15,22 +16,43 @@
             this._hasConnection = false;
             this._seeking = false;
 
-            this._currentSrc = null;
-            this._currentPlayOptions = null;
-            this._started = false;
+            this._media = null;
+            this._ending = false;
 
             this.handlers = {
                 onPlaying: null,
                 onTimeUpdate: null,
                 onSeeking: () => { this._seeking = true; },
-                onEnded: () => { this.onEndedInternal(); },
+                onEnded: () => {
+                    const media = this._media;
+                    if (!media || media.state === 'failed') return;
+                    if (media.state === 'loading') {
+                        this.handlers.onError(new Error('stream ended before playback started'));
+                        return;
+                    }
+                    this.onEndedInternal(false);
+                },
                 onPause: () => {
                     this._paused = true;
                     this.events.trigger(this, 'pause');
                 },
                 onDuration: (duration) => { this._duration = duration; },
                 onError: (error) => {
+                    const media = this._media;
+                    if (!media || media.state === 'failed' || this._ending) return;
+                    if (this.isChangingStream && media.state === 'playing') {
+                        this._media = null;
+                        return;
+                    }
                     console.error(`[Media] [${this.logTag}] media error:`, error);
+                    this.loading?.hide();
+                    this._onMediaError();
+                    this._media = { state: 'failed', options: media.options };
+                    if (media.state === 'loading'
+                        && (this.isChangingStream || this._canRetryWithTranscoding(media.options))) {
+                        media.reject(error);
+                        return;
+                    }
                     this.events.trigger(this, 'error', [{ type: 'mediadecodeerror' }]);
                 }
             };
@@ -65,14 +87,54 @@
             p.paused.disconnect(this.handlers.onPause);
         }
 
-        onEndedInternal() {
-            this.events.trigger(this, 'stopped', [{ src: this._currentSrc }]);
-            this._currentTime = null;
-            this._currentSrc = null;
-            this._currentPlayOptions = null;
+        _hasMpvPlayback() {
+            return !this._ending && (this._media?.state === 'loading' || this._media?.state === 'playing');
         }
 
-        currentSrc() { return this._currentSrc; }
+        _onMediaError() {}
+
+        stop(destroyPlayer) {
+            // jellyfin-web stores isChangingStream directly on the player object;
+            // tearing down mid-switch abandons setSrcIntoPlayer's promise so clear it here.
+            if (destroyPlayer) this.isChangingStream = false;
+            if (this._ending || !this._media) {
+                if (destroyPlayer) this.destroy();
+                return Promise.resolve();
+            }
+            if (this._media.state === 'failed') {
+                this.onEndedInternal(destroyPlayer);
+                return Promise.resolve();
+            }
+            return this._stopActive(this._media, destroyPlayer);
+        }
+
+        onEndedInternal(destroyPlayer = false) {
+            const media = this._media;
+            if (!media || this._ending) return;
+            if (media.state === 'loading') this.loading?.hide();
+            this._ending = true;
+            try {
+                this.events.trigger(this, 'stopped', [{ src: media.options.url }]);
+            } finally {
+                this._ending = false;
+            }
+            if (this._media !== media) return;
+            if (destroyPlayer) {
+                this.destroy();
+            } else {
+                this._media = null;
+                this._currentTime = null;
+            }
+        }
+
+        _canRetryWithTranscoding(options) {
+            if (!options?.mediaSource?.SupportsTranscoding) return false;
+            const url = (options.url || '').toLowerCase();
+            return !url.includes('allowvideostreamcopy=false')
+                || !url.includes('allowaudiostreamcopy=false');
+        }
+
+        currentSrc() { return this._media?.options.url ?? null; }
 
         getDeviceProfile(item, options) {
             return this.appHost?.getDeviceProfile
@@ -104,13 +166,12 @@
         _beforeLoad(/* options */) {}
 
         setCurrentSrc(options) {
-            return new Promise((resolve) => {
+            return new Promise((resolve, reject) => {
                 const val = options.url;
-                this._currentSrc = val;
+                this._media = { state: 'loading', options, reject };
                 console.debug(`[Media] [${this.logTag}] Playing:`, val);
 
                 const ms = Math.round((options.playerStartPositionTicks || 0) / 10000);
-                this._currentPlayOptions = options;
                 this._currentTime = ms;
 
                 const { videoParam, audioParam, subParam, externalAudioUrl, externalSubUrl } = this._resolveTracks(options);
@@ -127,7 +188,9 @@
                     subParam,
                     externalAudioUrl,
                     externalSubUrl,
-                    resolve);
+                    () => {
+                        if (this._media?.state === 'playing' && this._media.options === options) resolve();
+                    });
             });
         }
 

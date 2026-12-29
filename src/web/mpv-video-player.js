@@ -21,8 +21,7 @@
     class mpvVideoPlayer extends window.MpvPlayerBase {
         constructor(args) {
             super(args);
-            const { loading, appRouter, globalize, dashboard, playbackManager } = args;
-            this.loading = loading;
+            const { appRouter, globalize, dashboard, playbackManager } = args;
             this.appRouter = appRouter;
             this.globalize = globalize;
             this.playbackManager = playbackManager;
@@ -44,17 +43,17 @@
             window._mpvVideoPlayerInstance = this;
 
             this._videoDialog = undefined;
-            this._currentSrc = undefined;
             this._timeUpdated = false;
-            this._currentPlayOptions = undefined;
-            this._endedPending = false;
+            this._opening = null;
+            this._abortedRetry = false;
 
             // Support jellyfin-web v10.10.7
             this._currentAspectRatio = undefined;
 
             this.handlers.onPlaying = () => {
-                if (!this._started) {
-                    this._started = true;
+                if (this._opening || !this._hasMpvPlayback()) return;
+                if (this._media.state === 'loading') {
+                    this._media = { state: 'playing', options: this._media.options };
                     this.loading.hide();
                     const dlg = this._videoDialog;
                     // Remove poster so video shows through from subsurface
@@ -63,7 +62,7 @@
                         if (poster) poster.remove();
                     }
                     // "fullscreen" = fills entire web content area, not the actual screen
-                    if (this._currentPlayOptions?.fullscreen) {
+                    if (this._media.options.fullscreen) {
                         this.appRouter.showVideoOsd();
                         if (dlg) dlg.style.zIndex = 'unset';
                     }
@@ -73,41 +72,69 @@
             };
 
             this.handlers.onTimeUpdate = (time) => {
+                if (this._opening) return;
                 if (time && !this._timeUpdated) this._timeUpdated = true;
                 this._seeking = false;
                 this._currentTime = time;
                 this.events.trigger(this, 'timeupdate');
             };
 
-            this.handlers.onEnded = () => {
-                if (!this._endedPending) {
-                    this._endedPending = true;
-                    this.onEndedInternal();
-                }
-            };
+            for (const key of ['onEnded', 'onPause', 'onError']) {
+                const base = this.handlers[key];
+                this.handlers[key] = (...args) => {
+                    if (!this._opening) base(...args);
+                };
+            }
 
-            this.handlers.onError = (error) => {
-                this.removeMediaDialog();
-                console.error(`[Media] [${this.logTag}] media error:`, error);
-                this.events.trigger(this, 'error', [{ type: 'mediadecodeerror' }]);
-            };
+            document.addEventListener('viewshow', (e) => {
+                if (e.target?.id === 'videoOsdPage') return;
+                if (this._opening?.options.fullscreen
+                    || (this._media?.state === 'loading' && this._media.options.fullscreen)) {
+                    this.playbackManager.stop(this);
+                } else if (this._media?.state === 'failed' && this._media.options.fullscreen) {
+                    this._abortedRetry = true;
+                }
+            });
+        }
+
+        currentSrc() { return this._opening?.options.url ?? super.currentSrc(); }
+
+        _onMediaError() { this.removeMediaDialog(); }
+
+        getDeviceProfile(item, options) {
+            if (this._abortedRetry && options?.isRetry) {
+                this.playbackManager.stop(this);
+                return new Promise(() => {});
+            }
+            return super.getDeviceProfile(item, options);
         }
 
         async play(options) {
+            if (this._abortedRetry && this.isChangingStream) {
+                this.playbackManager.stop(this);
+                return new Promise(() => {});
+            }
+            this._abortedRetry = false;
             console.debug(`[Media] [${this.logTag}] play() called with options:`, options);
-            this._started = false;
             this._timeUpdated = false;
-            this._currentTime = null;
-            this._endedPending = false;
+            this._currentTime = options.playerStartPositionTicks
+                ? Math.round(options.playerStartPositionTicks / 10000)
+                : null;
             if (options.resetSubtitleOffset !== false) this.resetSubtitleOffset();
             if (options.fullscreen) this.loading.show();  // fills entire web content area, not the actual screen
+            const opening = { options };
+            this._opening = opening;
+            this._media = null;
             await this.createMediaElement(options);
+            if (this._opening !== opening) return new Promise(() => {});
+            this._opening = null;
+            this.connectSignals();
             console.debug(`[Media] [${this.logTag}] createMediaElement done, calling setCurrentSrc`);
             const result = await this.setCurrentSrc(options);
 
             // needed when only audio is single external
             const externalAudio = options.mediaSource?.MediaStreams?.find(s => s.Type === 'Audio' && s.IsExternal);
-            if (externalAudio && options.playMethod !== 'Transcode') {
+            if (externalAudio && options.playMethod !== 'Transcode' && this._media?.options === options) {
                 this.setAudioStreamIndex(externalAudio.Index);
             }
             return result;
@@ -172,7 +199,7 @@
                 window.api.player.setSubtitleStream(MpvPlayerBase.TRACK_DISABLE);
                 return;
             }
-            const streams = this._currentPlayOptions?.mediaSource?.MediaStreams || [];
+            const streams = this._media?.options?.mediaSource?.MediaStreams || [];
             const stream = getStreamByIndex(streams, index);
             if (stream && stream.DeliveryMethod === 'External' && stream.DeliveryUrl) {
                 window.api.player.addSubtitleStream(stream.DeliveryUrl);
@@ -205,7 +232,7 @@
                 window.api.player.setAudioStream(MpvPlayerBase.TRACK_DISABLE);
                 return;
             }
-            const streams = this._currentPlayOptions?.mediaSource?.MediaStreams || [];
+            const streams = this._media?.options?.mediaSource?.MediaStreams || [];
             const stream = getStreamByIndex(streams, index);
             if (stream?.IsExternal) {
                 // External audio isn't part of the source container and the server
@@ -226,24 +253,35 @@
         }
 
         stop(destroyPlayer) {
-            if (!destroyPlayer && this._videoDialog && this._currentPlayOptions?.backdropUrl) {
+            this._abortedRetry = false;
+            if (this._opening) {
+                const opening = this._opening;
+                this._opening = null;
+                this.loading.hide();
+                this._media = { state: 'loading', options: opening.options };
+            }
+            return super.stop(destroyPlayer);
+        }
+
+        _stopActive(media, destroyPlayer) {
+            const backdropUrl = media.options?.backdropUrl;
+            if (!destroyPlayer && this._videoDialog && backdropUrl) {
                 const dlg = this._videoDialog;
-                const url = this._currentPlayOptions.backdropUrl;
                 if (!dlg.querySelector('.mpvPoster')) {
                     const poster = document.createElement('div');
                     poster.classList.add('mpvPoster');
-                    poster.style.cssText = `position:absolute;top:0;left:0;right:0;bottom:0;background:#000 url('${url}') center/cover no-repeat;`;
+                    poster.style.cssText = `position:absolute;top:0;left:0;right:0;bottom:0;background:#000 url('${backdropUrl}') center/cover no-repeat;`;
                     dlg.appendChild(poster);
                 }
             }
             window.api.player.stop();
-            this.handlers.onEnded();
-            if (destroyPlayer) this.destroy();
+            this.onEndedInternal(destroyPlayer);
             return Promise.resolve();
         }
 
         removeMediaDialog() {
-            window.api.player.stop();
+            this.loading?.hide();
+            if (this._hasMpvPlayback()) window.api.player.stop();
             if (window.jmpNative) window.jmpNative.playerOsdActive(false);
             window.api.player.setVideoRectangle(-1, 0, 0, 0);
             document.body.classList.remove('hide-scroll');
@@ -256,8 +294,11 @@
         }
 
         destroy() {
+            this._opening = null;
+            this._abortedRetry = false;
             this.removeMediaDialog();
             this.disconnectSignals();
+            this._media = null;
 
             // Support jellyfin-web v10.10.7
             this._currentAspectRatio = undefined;
@@ -275,7 +316,6 @@
                 document.body.insertBefore(dlg, document.body.firstChild);
                 this._videoDialog = dlg;
 
-                this.connectSignals();
                 if (window.jmpNative) {
                     window.jmpNative.notifyRateChange(this._playRate);
                 }
@@ -300,7 +340,9 @@
                     resolve();
                 }
             });
-            if (isNewDlg) ready.then(() => this.setTransparency(2));
+            if (isNewDlg) ready.then(() => {
+                if (this._videoDialog === dlg) this.setTransparency(2);
+            });
             dlg.appendChild(poster);
 
             if (options.fullscreen) document.body.classList.add('hide-scroll');  // fills entire web content area, not the actual screen

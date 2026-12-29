@@ -56,7 +56,8 @@
     function createSignal(name) {
         const callbacks = [];
         const signal = function(...args) {
-            for (const cb of callbacks) {
+            for (const cb of [...callbacks]) {
+                if (!callbacks.includes(cb)) continue;
                 try { cb(...args); } catch(e) { console.error('[Media] [Signal] ' + name + ' error:', e); }
             }
         };
@@ -178,6 +179,8 @@
         paused: false
     };
 
+    let pendingLoad = null;
+
     // window.api.player - MPV control API
     window.api = {
         player: {
@@ -201,21 +204,7 @@
             // Methods
             load(url, options, streamdata, videoStream, audioStream, subtitleStream, externalAudioUrl, externalSubUrl, callback) {
                 console.debug('[Media] player.load:', url);
-                if (callback) {
-                    // Wait for playing signal before calling callback
-                    const onPlaying = () => {
-                        this.playing.disconnect(onPlaying);
-                        this.error.disconnect(onError);
-                        callback();
-                    };
-                    const onError = () => {
-                        this.playing.disconnect(onPlaying);
-                        this.error.disconnect(onError);
-                        callback();
-                    };
-                    this.playing.connect(onPlaying);
-                    this.error.connect(onError);
-                }
+                pendingLoad = callback ? { callback } : null;
                 if (window.jmpNative && window.jmpNative.playerLoad) {
                     const metadataJson = streamdata?.metadata ? JSON.stringify(streamdata.metadata) : '{}';
                     window.jmpNative.playerLoad(url, options.startMilliseconds, videoStream, audioStream, subtitleStream, metadataJson, externalAudioUrl || '', externalSubUrl || '', !!options.isInfiniteStream);
@@ -223,6 +212,7 @@
             },
             stop() {
                 console.debug('[Media] player.stop');
+                pendingLoad = null;
                 if (window.jmpNative) window.jmpNative.playerStop();
             },
             pause() {
@@ -337,7 +327,13 @@
         console.debug('[Media] _nativeEmit called with signal:', signal, 'args:', args);
         if (window.api && window.api.player && window.api.player[signal]) {
             console.debug('[Media] Firing signal:', signal);
+            const startedLoad = signal === 'playing' ? pendingLoad : null;
+            if (signal === 'error' || signal === 'finished') pendingLoad = null;
             window.api.player[signal](...args);
+            if (startedLoad && pendingLoad === startedLoad) {
+                pendingLoad = null;
+                startedLoad.callback();
+            }
         } else {
             console.error('[Media] Signal not found:', signal, 'api exists:', !!window.api);
         }
