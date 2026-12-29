@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use jfn_color::Rgb;
-use jfn_gpu_paint::{DisplayRefresh, RefreshSource};
+use jfn_gpu_paint::DisplayRefresh;
 use jfn_input::{PointerFocus, Router};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
@@ -29,7 +29,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH, HMONITOR};
+use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -50,7 +50,7 @@ use jfn_playback::sink_core::RunningSink;
 
 use crate::input::PointerError;
 use crate::menu::{MenuState, MenuTrackError, Pending};
-use crate::monitor::Monitor;
+use crate::monitor::{DisplayMonitor, Monitor};
 use crate::render::Renderer;
 use crate::window::Sample;
 
@@ -357,8 +357,7 @@ pub struct WindowThreadState {
     pub(crate) leave_tracked: Cell<bool>,
     commands: RefCell<mpsc::UnboundedReceiver<Command>>,
     published: watch::Sender<Option<Sample>>,
-    display: DisplayRefresh,
-    last_monitor: Cell<Option<HMONITOR>>,
+    monitor: DisplayMonitor,
     minimized: Cell<bool>,
     /// The windowed placement fullscreen replaced, maximized state included.
     placement: Cell<Option<WINDOWPLACEMENT>>,
@@ -390,35 +389,8 @@ impl WindowThreadState {
         }
     }
 
-    fn report_refresh(&self, monitor: &Monitor) {
-        if let Some(rate) = monitor.refresh_rate() {
-            self.last_monitor.set(Some(monitor.handle()));
-            self.display.report(RefreshSource::OutputMode, rate);
-        }
-    }
-
-    fn report_refresh_if_moved(&self, monitor: &Monitor) {
-        if self.last_monitor.get() != Some(monitor.handle()) {
-            self.report_refresh(monitor);
-        }
-    }
-
-    fn refresh_display(&self, hwnd: HWND) {
-        match Monitor::for_window(hwnd) {
-            Ok(monitor) => self.report_refresh(&monitor),
-            Err(error) => {
-                tracing::warn!(
-                    target: "platform",
-                    "monitor query for refresh rate failed: {error}"
-                );
-            }
-        }
-    }
-
-    fn publish(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
-        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
-        if let Some(sample) = crate::window::sample(hwnd, &monitor)? {
-            self.report_refresh_if_moved(&monitor);
+    fn record_sample(&self, hwnd: HWND, monitor: &Monitor) -> Result<(), WindowThreadError> {
+        if let Some(sample) = crate::window::sample(hwnd, monitor)? {
             let extent = sample.state.extent;
             let previous = self.published.send_replace(Some(sample));
             if previous.is_none_or(|p| p.state.extent != extent) {
@@ -426,6 +398,76 @@ impl WindowThreadState {
             }
         }
         Ok(())
+    }
+
+    fn on_minimized(&self) {
+        if !self.minimized.replace(true) {
+            self.playback
+                .lifecycle()
+                .report(LifecycleEvent::Visible(false));
+        }
+    }
+
+    fn on_resized(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
+        let restored = self.minimized.replace(false);
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        if let Err(error) = self.monitor.check_moved(&monitor) {
+            tracing::error!(target: "platform", "monitor refresh rate: {error}");
+        }
+        self.record_sample(hwnd, &monitor)?;
+        if restored {
+            self.playback
+                .lifecycle()
+                .report(LifecycleEvent::Visible(true));
+        }
+        Ok(())
+    }
+
+    fn on_moved(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        if let Err(error) = self.monitor.check_moved(&monitor) {
+            tracing::error!(target: "platform", "monitor refresh rate: {error}");
+        }
+        self.record_sample(hwnd, &monitor)
+    }
+
+    fn on_style_changed(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        self.record_sample(hwnd, &monitor)
+    }
+
+    fn on_dpi_changed(
+        &self,
+        hwnd: HWND,
+        suggested: Option<&RECT>,
+    ) -> Result<(), WindowThreadError> {
+        if let Some(r) = suggested {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(WindowThreadError::DpiRect)?;
+        }
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        if let Err(error) = self.monitor.check_moved(&monitor) {
+            tracing::error!(target: "platform", "monitor refresh rate: {error}");
+        }
+        self.record_sample(hwnd, &monitor)
+    }
+
+    fn on_display_changed(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
+        let monitor = Monitor::for_window(hwnd).map_err(|_| WindowStateError::MonitorInfo)?;
+        if let Err(error) = self.monitor.mode_changed(&monitor) {
+            tracing::error!(target: "platform", "monitor refresh rate: {error}");
+        }
+        self.record_sample(hwnd, &monitor)
     }
 
     fn drain(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
@@ -666,8 +708,7 @@ fn run_window_thread(
         leave_tracked: Cell::new(false),
         commands: RefCell::new(commands),
         published,
-        display,
-        last_monitor: Cell::new(None),
+        monitor: DisplayMonitor::new(display),
         minimized: Cell::new(false),
         placement: Cell::new(None),
         menu: MenuState::new(),
@@ -690,11 +731,16 @@ fn run_window_thread(
         SW_SHOWNORMAL
     };
     let _ = unsafe { ShowWindow(hwnd, show) };
-    if let Err(e) = state.publish(hwnd) {
-        state.fail(e);
-    }
-    if state.last_monitor.get().is_none() {
-        state.refresh_display(hwnd);
+    match Monitor::for_window(hwnd) {
+        Ok(monitor) => {
+            if let Err(error) = state.monitor.check_moved(&monitor) {
+                tracing::error!(target: "platform", "monitor refresh rate: {error}");
+            }
+            if let Err(e) = state.record_sample(hwnd, &monitor) {
+                state.fail(e);
+            }
+        }
+        Err(_) => state.fail(WindowStateError::MonitorInfo.into()),
     }
     if ready.send(Ok(hwnd.0 as isize)).is_err() {
         unsafe { DestroyWindow(hwnd) }.map_err(WindowThreadError::Destroy)?;
@@ -759,57 +805,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return PROCESSED;
         }
         WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
-            if !state.minimized.replace(true) {
-                state
-                    .playback
-                    .lifecycle()
-                    .report(LifecycleEvent::Visible(false));
-            }
+            state.on_minimized();
             return PROCESSED;
         }
         WM_SIZE => {
-            let restored = state.minimized.replace(false);
-            if let Err(e) = state.publish(hwnd) {
+            if let Err(e) = state.on_resized(hwnd) {
                 state.fail(e);
-            }
-            if restored {
-                state
-                    .playback
-                    .lifecycle()
-                    .report(LifecycleEvent::Visible(true));
             }
             return PROCESSED;
         }
-        WM_MOVE | WM_STYLECHANGED => {
-            if let Err(e) = state.publish(hwnd) {
+        WM_MOVE => {
+            if let Err(e) = state.on_moved(hwnd) {
+                state.fail(e);
+            }
+            return PROCESSED;
+        }
+        WM_STYLECHANGED => {
+            if let Err(e) = state.on_style_changed(hwnd) {
                 state.fail(e);
             }
             return PROCESSED;
         }
         WM_DISPLAYCHANGE => {
-            state.refresh_display(hwnd);
-            if let Err(e) = state.publish(hwnd) {
+            if let Err(e) = state.on_display_changed(hwnd) {
                 state.fail(e);
             }
             return PROCESSED;
         }
         WM_DPICHANGED => {
-            if let Some(r) = unsafe { (lp.0 as *const RECT).as_ref() }
-                && let Err(e) = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                }
-            {
-                state.fail(WindowThreadError::DpiRect(e));
-            }
-            if let Err(e) = state.publish(hwnd) {
+            let suggested = unsafe { (lp.0 as *const RECT).as_ref() };
+            if let Err(e) = state.on_dpi_changed(hwnd, suggested) {
                 state.fail(e);
             }
             return PROCESSED;
