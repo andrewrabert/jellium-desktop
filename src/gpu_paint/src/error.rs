@@ -30,6 +30,8 @@ pub enum Kind {
     AdapterDescription(#[from] windows::core::Error),
     #[error("device request failed: {0}")]
     DeviceRequest(#[from] wgpu::RequestDeviceError),
+    #[error("shared-frame device wait failed: {0}")]
+    DevicePoll(#[from] wgpu::PollError),
     #[error("surface creation failed: {0}")]
     SurfaceCreate(#[from] wgpu::CreateSurfaceError),
     #[error("adapter does not support requested surface")]

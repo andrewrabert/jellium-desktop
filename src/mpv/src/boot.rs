@@ -131,6 +131,9 @@ fn apply_defaults(handle: &Handle, display: DisplayBackend) -> Result<(), BootEr
     // avoids a macOS deadlock: "immediate" calls handle_force_window
     // inside `mpv_initialize`, which triggers `DispatchQueue.main.sync`
     // while the main thread is blocked in init.
+    // Jellium owns the Windows host. Let mpv release its embedded video
+    // output when playback stops while the host and idle player stay alive.
+    #[cfg(not(windows))]
     set("force-window", "yes")?;
     set("idle", "yes")?;
 

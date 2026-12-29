@@ -54,6 +54,12 @@ impl RefreshRate {
         self.0.get()
     }
 
+    /// This rate in hertz.
+    #[must_use]
+    pub const fn hz(self) -> f64 {
+        self.0.get() as f64 / MILLIHERTZ_PER_HERTZ
+    }
+
     /// The frame period this rate names: one second divided by the rate,
     /// integer round-half-up in nanoseconds. The only place a period is
     /// derived from a rate.
@@ -112,11 +118,18 @@ impl DisplayRefresh {
         }
     }
 
+    /// The display's current refresh rate; `None` while no source has reported
+    /// one.
+    #[must_use]
+    pub fn rate(&self) -> Option<RefreshRate> {
+        self.reported.lock().map(|held| held.rate)
+    }
+
     /// The time between two refreshes; `None` while no source has reported a
     /// rate.
     #[must_use]
     pub fn interval(&self) -> Option<Duration> {
-        self.reported.lock().map(|held| held.rate.period())
+        self.rate().map(RefreshRate::period)
     }
 
     /// Calls `on_change` after every report that changed the interval.
@@ -148,5 +161,21 @@ mod tests {
         assert_eq!(RefreshRate::from_hz(f64::NAN), None);
         assert_eq!(RefreshRate::from_millihertz(0), None);
         assert_eq!(RefreshRate::from_millihertz(-1), None);
+    }
+
+    #[test]
+    fn output_mode_rate_is_readable_and_outranks_mpv() {
+        let display = DisplayRefresh::default();
+        assert_eq!(display.rate(), None);
+        let Some(output) = RefreshRate::from_hz(60.002) else {
+            return;
+        };
+        let Some(mpv) = RefreshRate::from_hz(120.0) else {
+            return;
+        };
+        display.report(RefreshSource::OutputMode, output);
+        display.report(RefreshSource::MpvDisplayFps, mpv);
+        assert_eq!(display.rate(), Some(output));
+        assert!((output.hz() - 60.002).abs() < f64::EPSILON);
     }
 }
