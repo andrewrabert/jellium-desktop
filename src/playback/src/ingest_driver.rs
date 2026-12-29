@@ -147,32 +147,6 @@ impl CoordinatorHandle {
         self.window_changes().notify();
         Ok(true)
     }
-
-    #[must_use]
-    pub fn display_hz(&self) -> f64 {
-        self.observed().display_hz()
-    }
-
-    /// Sync mpv read for `display-fps`; seeds [`Self::display_hz`] from a
-    /// non-event context. Must not be called from inside an mpv event
-    /// callback — sync property reads from the event thread deadlock.
-    ///
-    /// An unavailable property leaves the rate as it was.
-    ///
-    /// # Errors
-    /// Any other mpv error for the read.
-    pub fn seed_display_hz(&self, mpv: &Handle) -> jfn_mpv::Result<()> {
-        match mpv.get_property::<f64>("display-fps") {
-            Ok(fps) => {
-                if fps > 0.0 {
-                    self.observed().set_display_hz(fps);
-                }
-                Ok(())
-            }
-            Err(e) if e.code == jfn_mpv::sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------

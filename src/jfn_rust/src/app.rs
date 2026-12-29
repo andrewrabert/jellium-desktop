@@ -143,8 +143,6 @@ enum StartupError {
     ThemeColor(#[source] PlatformError),
     #[error("device profile: {0}")]
     DeviceProfile(#[from] DeviceProfileError),
-    #[error("display refresh rate: {0}")]
-    DisplayRefreshRate(#[source] jfn_mpv::Error),
     #[error("[FLOW] mpv size reconcile: {0}")]
     MpvSize(#[from] MpvReconcileError),
     #[error("playback coordinator: {0}")]
@@ -1101,21 +1099,6 @@ impl RunningRuntime<'_> {
             EXIT_SUCCESS
         }
     }
-}
-
-fn boot_display_hz(
-    mpv: &jfn_mpv::Handle,
-    playback: &CoordinatorHandle,
-    display: &jfn_gpu_paint::DisplayRefresh,
-) -> jfn_mpv::Result<(f64, Option<jfn_gpu_paint::RefreshRate>)> {
-    playback.seed_display_hz(mpv)?;
-    let hz = playback.display_hz();
-    if let Some(rate) = jfn_gpu_paint::RefreshRate::from_hz(hz) {
-        display.report(jfn_gpu_paint::RefreshSource::MpvDisplayFps, rate);
-    }
-    let rate = display.rate();
-    let hz = rate.map_or(hz, jfn_gpu_paint::RefreshRate::hz);
-    Ok((hz, rate))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2106,14 +2089,12 @@ async fn run_with_cef(
         .playback
         .as_mut()
         .ok_or(StartupError::PlaybackMissing)?;
-    let (hz, rate) = mpv
-        .handle()
-        .and_then(|mpv| boot_display_hz(&mpv, &playback.handle(), gpu.refresh()))
-        .map_err(StartupError::DisplayRefreshRate)?;
     boot_mpv_reconcile(
         *backend,
         &*mpv.handle().map_err(MpvReconcileError::from)?,
-        hz,
+        gpu.refresh()
+            .rate()
+            .map_or(0.0, jfn_gpu_paint::RefreshRate::hz),
         &start.settings,
     )?;
     playback
@@ -2143,7 +2124,6 @@ async fn run_with_cef(
                 let shell = start.shell.clone();
                 move |event| shell.web_event(event)
             }),
-            frame_rate: rate,
             shared_textures: cef.shared_textures,
             device_profile_json,
             application_menu: start.menu.cef_menu(),

@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use jfn_gpu_paint::{DisplayRefresh, RefreshRate, RefreshSource};
+use jfn_gpu_paint::{DisplayRefresh, RefreshRate};
 use jfn_platform_abi::geometry::{Bounds, ClampError, MpvScreen, ScreenName, TargetScreen};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -229,16 +229,14 @@ impl DisplayMonitor {
 
     pub(crate) fn check_moved(&self, monitor: &Monitor) -> Result<(), DisplayConfigError> {
         if self.current.replace(Some(monitor.handle())) != Some(monitor.handle()) {
-            self.display
-                .report(RefreshSource::OutputMode, monitor.refresh_rate()?);
+            self.display.report(monitor.refresh_rate()?);
         }
         Ok(())
     }
 
     pub(crate) fn mode_changed(&self, monitor: &Monitor) -> Result<(), DisplayConfigError> {
         self.current.set(Some(monitor.handle()));
-        self.display
-            .report(RefreshSource::OutputMode, monitor.refresh_rate()?);
+        self.display.report(monitor.refresh_rate()?);
         Ok(())
     }
 }

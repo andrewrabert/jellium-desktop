@@ -209,6 +209,10 @@ impl Platform for X11Platform {
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
+            rt.spawn(crate::mpv_host::follow_mpv_display_refresh(
+                self.playback.subscribe_events(),
+                gpu.refresh().clone(),
+            ));
             self.gpu.set(gpu).map_err(|_| {
                 jfn_platform_abi::PlatformInitError::backend(
                     "X11 GPU device installation",

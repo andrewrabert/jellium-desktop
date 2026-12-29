@@ -441,9 +441,7 @@ impl ClientState {
             .filter(|mhz| *mhz > 0)
             && let Some(rate) = jfn_gpu_paint::RefreshRate::from_millihertz(refresh)
         {
-            self.rt
-                .refresh()
-                .report(jfn_gpu_paint::RefreshSource::OutputMode, rate);
+            self.rt.refresh().report(rate);
         }
     }
 }

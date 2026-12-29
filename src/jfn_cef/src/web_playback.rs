@@ -3,7 +3,6 @@ use std::sync::Weak;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use jfn_gpu_paint::{RefreshRate, RefreshSource};
 use jfn_platform_abi::PlatformError;
 use jfn_playback::{
     CoordinatorHandle, PlaybackAction, PlaybackEvent, PlaybackEventKind, ScreenMode, WebTransport,
@@ -36,21 +35,6 @@ impl WebPlayback {
         loop {
             let script = tokio::select! {
                 Some(event) = self.events.recv() => {
-                    if event.kind == PlaybackEventKind::DisplayHzChanged {
-                        let Some(overlay) = self.overlay.upgrade() else {
-                            return;
-                        };
-                        let hz = event.snapshot.display_hz;
-                        jfn_logging::log(
-                            jfn_logging::Category::Main,
-                            jfn_logging::Level::Info,
-                            &format!("Display refresh rate changed: {hz} Hz"),
-                        );
-                        if let Some(rate) = RefreshRate::from_hz(hz) {
-                            overlay.display.report(RefreshSource::MpvDisplayFps, rate);
-                        }
-                        continue;
-                    }
                     event_script(&event)
                 }
                 Some(action) = self.actions.recv() => Ok(action_script(&action)),
