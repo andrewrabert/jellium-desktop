@@ -13,7 +13,6 @@ crate-type = ["rlib"]
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-playback = { path = "../playback" }
-cef.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",

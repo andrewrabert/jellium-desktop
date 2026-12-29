@@ -2704,7 +2704,6 @@ dependencies = [
 name = "jfn-windows"
 version = "0.1.0-dev"
 dependencies = [
- "cef",
  "jfn-color",
  "jfn-gpu-paint",
  "jfn-input",
