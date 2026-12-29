@@ -693,7 +693,7 @@ impl Loop {
                 frame_requested.notify_one();
             }) as Arc<dyn Fn() + Send + Sync>
         };
-        let painter = Painter::new(gpu, target, extent, Arc::clone(&wake))
+        let mut painter = Painter::new(gpu, target, extent, Arc::clone(&wake))
             .map_err(LoopStartError::Painter)?;
         let server_url = settings.read(|settings| settings.server_url().to_owned());
         let connection = crate::connection::Connection::new(server_url, settings.clone());
@@ -725,7 +725,7 @@ impl Loop {
             move || wake()
         });
         publish(&router, &model);
-        apply_visibility(surface, &model).await;
+        apply_visibility(&mut painter, surface, &model).await;
         let redraw = Redraw(shell.frame_requested());
         Ok(Self {
             actions,
@@ -993,7 +993,7 @@ impl Loop {
         }
         self.immediate = true;
         publish(&self.router, &self.model);
-        apply_visibility(self.surface, &self.model).await;
+        apply_visibility(&mut self.painter, self.surface, &self.model).await;
     }
 }
 
@@ -1195,13 +1195,7 @@ async fn paint(
     cursor: Cursor,
     redraw: &Redraw,
 ) -> Result<Painted, jfn_gpu_paint::SurfaceLost> {
-    // Hidden shell overlays never present. Resizing their DXGI buffers on each
-    // window change strands unpresented allocations in System, so defer the
-    // resize until right before the visibility commit for the next shown frame.
-    if cfg!(windows) && model.visibility().is_shown() {
-        painter.sync_swapchain();
-    }
-    Ok(match apply_visibility(surface, model).await {
+    Ok(match apply_visibility(painter, surface, model).await {
         Visibility::Hidden => Painted::Hidden,
         Visibility::Shown => match painter.acquire()? {
             Acquired::Deferred(deferred) => deferred.retry_at().map_or_else(
@@ -1422,7 +1416,18 @@ fn publish(router: &jfn_input::Router, model: &Model) {
 /// Writes the overlay surface's visibility and returns once the commit
 /// carrying it has landed. The surface's own backend holds the value; the model
 /// holds only what it asked for.
-async fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
+///
+/// On Windows, hidden shell overlays defer swapchain resizes because resizing
+/// unpresented DXGI buffers strands allocations in System; sync the swapchain
+/// right before a `Shown` commit so the commit publishes the rebound buffer.
+async fn apply_visibility(
+    painter: &mut Painter,
+    surface: SurfaceHandle,
+    model: &Model,
+) -> Visibility {
+    if cfg!(windows) && model.visibility().is_shown() {
+        painter.sync_swapchain();
+    }
     model
         .platform
         .platform()
