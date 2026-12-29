@@ -36,7 +36,7 @@ pub use context::DisplayServer;
 pub use context::{FORMAT, Surfaces};
 pub use error::{DeviceFailure, SurfaceLost};
 pub use painter::{PresentFailed, Surface};
-pub use refresh::{DisplayRefresh, RefreshRate, RefreshSource};
+pub use refresh::{DisplayRefresh, RefreshRate};
 #[cfg(windows)]
 pub use shared::adapter_luid;
 #[cfg(target_os = "linux")]

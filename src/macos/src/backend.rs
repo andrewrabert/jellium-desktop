@@ -485,11 +485,15 @@ impl Platform for MacosPlatform {
     fn init<'a>(
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
-        _rt: &'a tokio::runtime::Handle,
+        rt: &'a tokio::runtime::Handle,
         gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
+            rt.spawn(crate::mpv_host::follow_mpv_display_refresh(
+                self.playback.subscribe_events(),
+                gpu.refresh().clone(),
+            ));
             self.gpu.set(gpu).map_err(|_| {
                 jfn_platform_abi::PlatformInitError::backend(
                     "macOS GPU device installation",

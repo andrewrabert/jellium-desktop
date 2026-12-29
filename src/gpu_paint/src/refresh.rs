@@ -1,4 +1,3 @@
-//! The display's refresh, reported by the platform and by mpv.
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,25 +70,9 @@ impl RefreshRate {
     }
 }
 
-/// Where a refresh interval came from. A compositor-reported output mode
-/// outranks mpv's report, so a later mpv value never overwrites one the
-/// platform gave.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum RefreshSource {
-    MpvDisplayFps,
-    OutputMode,
-}
-
-#[derive(Clone, Copy)]
-struct Reported {
-    source: RefreshSource,
-    rate: RefreshRate,
-}
-
-/// The refresh of the display the app is on. Clones share one display.
 #[derive(Clone)]
 pub struct DisplayRefresh {
-    reported: Arc<Mutex<Option<Reported>>>,
+    reported: Arc<Mutex<Option<RefreshRate>>>,
     subscribers: Subscribers,
 }
 
@@ -103,30 +86,18 @@ impl Default for DisplayRefresh {
 }
 
 impl DisplayRefresh {
-    /// Takes `rate` as the display's refresh, unless a higher-ranked source
-    /// reported one before.
-    pub fn report(&self, source: RefreshSource, rate: RefreshRate) {
-        let previous = {
-            let mut reported = self.reported.lock();
-            if reported.is_some_and(|held| held.source > source) {
-                return;
-            }
-            reported.replace(Reported { source, rate })
-        };
-        if previous.map(|held| held.rate.period()) != Some(rate.period()) {
+    pub fn report(&self, rate: RefreshRate) {
+        let previous = self.reported.lock().replace(rate);
+        if previous.map(RefreshRate::period) != Some(rate.period()) {
             self.subscribers.notify();
         }
     }
 
-    /// The display's current refresh rate; `None` while no source has reported
-    /// one.
     #[must_use]
     pub fn rate(&self) -> Option<RefreshRate> {
-        self.reported.lock().map(|held| held.rate)
+        *self.reported.lock()
     }
 
-    /// The time between two refreshes; `None` while no source has reported a
-    /// rate.
     #[must_use]
     pub fn interval(&self) -> Option<Duration> {
         self.rate().map(RefreshRate::period)
@@ -164,14 +135,15 @@ mod tests {
     }
 
     #[test]
-    fn output_mode_rate_is_readable_and_outranks_mpv() {
+    fn the_latest_report_is_the_displays_rate() {
         let display = DisplayRefresh::default();
         assert_eq!(display.rate(), None);
-        let output = RefreshRate::from_hz(60.002).unwrap();
-        let mpv = RefreshRate::from_hz(120.0).unwrap();
-        display.report(RefreshSource::OutputMode, output);
-        display.report(RefreshSource::MpvDisplayFps, mpv);
-        assert_eq!(display.rate(), Some(output));
-        assert!((output.hz() - 60.002).abs() < f64::EPSILON);
+        let first = RefreshRate::from_hz(60.002).unwrap();
+        let second = RefreshRate::from_hz(120.0).unwrap();
+        display.report(first);
+        assert_eq!(display.rate(), Some(first));
+        display.report(second);
+        assert_eq!(display.rate(), Some(second));
+        assert_eq!(display.interval(), Some(second.period()));
     }
 }

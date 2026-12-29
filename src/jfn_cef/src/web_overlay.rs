@@ -38,7 +38,6 @@ pub struct WebOverlayConfig {
     pub directories: Directories,
     pub display: DisplayRefresh,
     pub input: Arc<jfn_input::Router>,
-    pub frame_rate: Option<RefreshRate>,
     pub shared_textures: bool,
     pub device_profile_json: String,
 }
@@ -202,7 +201,7 @@ impl WebOverlay {
                         inner.set_refresh_rate(rate);
                     }
                 });
-                let initial_rate = config.display.rate().or(config.frame_rate);
+                let initial_rate = config.display.rate();
                 Overlay {
                     phase: Mutex::new(OverlayPhase::Attached(Attachment {
                         _window_subscription: window_subscription,

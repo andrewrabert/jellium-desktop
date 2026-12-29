@@ -148,3 +148,17 @@ impl MpvHost for X11MpvHost {
         self.window.get().is_some()
     }
 }
+
+pub async fn follow_mpv_display_refresh(
+    mut events: tokio::sync::mpsc::UnboundedReceiver<jfn_playback::PlaybackEvent>,
+    display: jfn_gpu_paint::DisplayRefresh,
+) {
+    while let Some(event) = events.recv().await {
+        if event.kind == jfn_playback::PlaybackEventKind::DisplayHzChanged
+            && let Some(rate) = jfn_gpu_paint::RefreshRate::from_hz(event.snapshot.display_hz)
+        {
+            tracing::info!(target: "Main", "Display refresh rate changed: {} Hz", rate.hz());
+            display.report(rate);
+        }
+    }
+}
