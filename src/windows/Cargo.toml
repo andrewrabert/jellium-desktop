@@ -20,6 +20,7 @@ windows = { workspace = true, features = [
     "Media",
     "Media_Playback",
     "Storage_Streams",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectComposition",
