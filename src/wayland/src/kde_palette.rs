@@ -1,11 +1,21 @@
 //! KDE/KWin per-window titlebar color support.
+//!
+//! Writing and removing the `.colors` scheme files happens off the Wayland
+//! client thread via `tokio::task::spawn_blocking`, then the resulting path is
+//! sent back to `wl-client` to issue `org_kde_kwin_server_decoration_palette.set_palette`.
 
-use parking_lot::Mutex;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use wayland_protocols_plasma::server_decoration_palette::client::org_kde_kwin_server_decoration_palette::OrgKdeKwinServerDecorationPalette;
+
+use parking_lot::Mutex;
+use tokio::sync::{Notify, watch};
+
+use jfn_color::Rgb;
+use jfn_platform_abi::PlatformError;
+
+use crate::runtime::WlRuntime;
 
 const COLOR_SCHEME_TEMPLATE: &str = include_str!("kde_palette_template.ini");
 
@@ -44,13 +54,21 @@ impl PaletteState {
 
 pub struct Palette {
     state: Mutex<Option<PaletteState>>,
+    stop: Notify,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Palette {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            stop: Notify::new(),
+            task: Mutex::new(None),
         }
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.state.lock().is_some()
     }
 }
 
@@ -87,7 +105,7 @@ fn make_colors_dir() -> Result<PathBuf, PaletteError> {
     }
 }
 
-pub fn init(rt: &crate::runtime::WlRuntime) -> Result<(), PaletteError> {
+pub fn init(rt: &WlRuntime) -> Result<(), PaletteError> {
     let colors_dir = make_colors_dir()?;
     *rt.palette().state.lock() = Some(PaletteState {
         colors_dir,
@@ -96,11 +114,9 @@ pub fn init(rt: &crate::runtime::WlRuntime) -> Result<(), PaletteError> {
     Ok(())
 }
 
-pub fn set_color(
-    rt: &crate::runtime::WlRuntime,
-    titlebar: &OrgKdeKwinServerDecorationPalette,
-    color: jfn_color::Rgb,
-) -> Result<(), PaletteError> {
+/// Writes a `.colors` file for `color` and removes the previous one. Returns
+/// `Ok(None)` when the color matches the scheme already on disk.
+fn write_color(rt: &WlRuntime, color: Rgb) -> Result<Option<String>, PaletteError> {
     let [_, r, g, b] = color.packed().to_be_bytes();
 
     let mut guard = rt.palette().state.lock();
@@ -110,7 +126,7 @@ pub fn set_color(
         .colors_dir
         .join(format!("JelliumDesktop-{:06x}.colors", color.packed()));
     if state.current_path.as_ref() == Some(&path) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(name) = path.to_str().map(str::to_owned) else {
         return Err(PaletteError::PathEncoding(path));
@@ -122,11 +138,64 @@ pub fn set_color(
     state.remove_current()?;
     state.current_path = Some(path);
     drop(guard);
-    titlebar.set_palette(name);
-    Ok(())
+    Ok(Some(name))
 }
 
-pub fn post_window_cleanup(rt: &crate::runtime::WlRuntime) -> Result<(), PaletteError> {
+/// Follows `theme_color` on `handle`, writing `.colors` files via
+/// `spawn_blocking` and sending each path to `wl-client`. No-op when the
+/// compositor did not advertise the KDE palette manager.
+pub fn follow(
+    rt: &'static WlRuntime,
+    handle: &tokio::runtime::Handle,
+    mut theme_color: watch::Receiver<Rgb>,
+) {
+    if !rt.palette().is_initialized() {
+        return;
+    }
+    let task = handle.spawn(async move {
+        let shutdown = rt.playback().shutdown().clone();
+        loop {
+            tokio::select! {
+                biased;
+                () = rt.palette().stop.notified() => return,
+                changed = theme_color.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            let color = *theme_color.borrow_and_update();
+            match tokio::task::spawn_blocking(move || write_color(rt, color)).await {
+                Ok(Ok(Some(name))) => rt.client().set_titlebar_palette(name),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    shutdown.fail(PlatformError::new("KDE titlebar palette", error));
+                    return;
+                }
+                Err(error) => {
+                    shutdown.fail(PlatformError::new("KDE titlebar palette", error));
+                    return;
+                }
+            }
+        }
+    });
+    let previous = rt.palette().task.lock().replace(task);
+    if let Some(previous) = previous {
+        previous.abort();
+    }
+}
+
+/// Stops the palette writer task and waits for any in-flight file write to
+/// complete before `post_window_cleanup` removes the scheme file.
+pub async fn stop(rt: &WlRuntime) {
+    rt.palette().stop.notify_one();
+    let task = rt.palette().task.lock().take();
+    if let Some(task) = task {
+        let _ = task.await;
+    }
+}
+
+pub fn post_window_cleanup(rt: &WlRuntime) -> Result<(), PaletteError> {
     rt.palette()
         .state
         .lock()

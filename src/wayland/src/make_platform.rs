@@ -146,6 +146,8 @@ impl Platform for WaylandPlatform {
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
         Box::pin(async move {
+            #[cfg(feature = "kde-palette")]
+            crate::kde_palette::stop(self.rt()).await;
             let dbus = self.dbus.stop().await;
             let released = crate::lifecycle::cleanup(self.rt());
             jfn_platform_abi::DetachError::first([dbus, released])
@@ -306,9 +308,17 @@ impl Platform for WaylandPlatform {
 
     fn follow_theme_color(
         &self,
-        _rt: &tokio::runtime::Handle,
+        rt: &tokio::runtime::Handle,
         mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
     ) -> Result<(), PlatformError> {
+        #[cfg(feature = "kde-palette")]
+        {
+            let mut palette_color = theme_color.clone();
+            palette_color.mark_changed();
+            crate::kde_palette::follow(self.rt(), rt, palette_color);
+        }
+        #[cfg(not(feature = "kde-palette"))]
+        let _ = rt;
         theme_color.mark_changed();
         self.rt().client().follow_theme_color(theme_color);
         Ok(())
