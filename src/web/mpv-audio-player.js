@@ -1,31 +1,4 @@
 (function() {
-    let fadeTimeout;
-
-    function fade(instance, startingVolume) {
-        instance._isFadingOut = true;
-        const newVolume = Math.max(0, startingVolume - 15);
-        instance.setVolume(newVolume, false);
-
-        if (newVolume <= 0) {
-            instance._isFadingOut = false;
-            return Promise.resolve();
-        }
-
-        return new Promise((resolve, reject) => {
-            cancelFadeTimeout();
-            fadeTimeout = setTimeout(() => {
-                fade(instance, newVolume).then(resolve, reject);
-            }, 100);
-        });
-    }
-
-    function cancelFadeTimeout() {
-        if (fadeTimeout) {
-            clearTimeout(fadeTimeout);
-            fadeTimeout = null;
-        }
-    }
-
     class mpvAudioPlayer extends window.MpvPlayerBase {
         constructor(args) {
             super(args);
@@ -36,11 +9,11 @@
             this.syncPlayWrapAs = 'htmlaudioplayer';
             this.useServerPlaybackInfoForAudio = true;
 
-            this._isFadingOut = false;
-
             this.handlers.onPlaying = () => {
-                if (!this._started) {
-                    this._started = true;
+                const playback = this._playback;
+                if (playback.phase !== 'loading' && playback.phase !== 'playing') return;
+                if (playback.phase === 'loading') {
+                    this._enter({ phase: 'playing', options: playback.options });
                     const volume = this.getSavedVolume() * 100;
                     this.setVolume(volume, volume !== this._volume);
                 }
@@ -49,7 +22,7 @@
             };
 
             this.handlers.onTimeUpdate = (time) => {
-                if (!this._isFadingOut) {
+                if (this._playback.phase !== 'fadingOut') {
                     this._seeking = false;
                     this._currentTime = time;
                     this.events.trigger(this, 'timeupdate');
@@ -59,7 +32,6 @@
         }
 
         play(options) {
-            this._started = false;
             this._currentTime = null;
             this._duration = undefined;
             this.connectSignals();
@@ -69,31 +41,72 @@
         get mediaType() { return 'music'; }
 
         stop(destroyPlayer) {
-            cancelFadeTimeout();
-            const src = this._currentSrc;
-
-            if (src) {
-                if (!destroyPlayer) {
-                    this.pause();
-                    this.onEndedInternal();
-                    return Promise.resolve();
+            const playback = this._playback;
+            if (playback.phase === 'idle') {
+                // Nothing of this player is in mpv, so a teardown only stops
+                // listening: a stop sent now would hit whatever else plays.
+                if (destroyPlayer) {
+                    this.disconnectSignals();
+                    this._duration = undefined;
                 }
-
-                const originalVolume = this._volume;
-                return fade(this, this._volume).then(() => {
-                    this.pause();
-                    this.setVolume(originalVolume, false);
-                    this.onEndedInternal();
-                    this.destroy();
-                });
+                return Promise.resolve();
             }
-            return Promise.resolve();
+            if (playback.phase === 'stopping') {
+                if (destroyPlayer) this.destroy();
+                return Promise.resolve();
+            }
+            // Already fading out towards a teardown: it is the same stop.
+            if (playback.phase === 'fadingOut' && destroyPlayer) return playback.faded;
+
+            if (!destroyPlayer) {
+                this.pause();
+                this.onEndedInternal();
+                return Promise.resolve();
+            }
+            return this._fadeOut(playback.options);
+        }
+
+        // Lowers the volume step by step, then ends the music. The fade owes a
+        // teardown, which follows however the music ends. Leaving the fade,
+        // finished or not, gives mpv back the volume it had and settles the
+        // stop that started it.
+        _fadeOut(options) {
+            const originalVolume = this._volume;
+            let timer = null;
+            let settle;
+            const faded = new Promise((resolve) => { settle = resolve; });
+
+            const lower = (volume) => {
+                const lowered = Math.max(0, volume - 15);
+                this.setVolume(lowered, false);
+                if (lowered > 0) {
+                    timer = setTimeout(() => lower(lowered), 100);
+                    return;
+                }
+                this.pause();
+                this.onEndedInternal();
+            };
+
+            this._enter({
+                phase: 'fadingOut',
+                options,
+                faded,
+                teardown: true,
+                leave: () => {
+                    clearTimeout(timer);
+                    this.setVolume(originalVolume, false);
+                    settle();
+                }
+            });
+            lower(originalVolume);
+            return faded;
         }
 
         destroy() {
             window.api.player.stop();
             this.disconnectSignals();
             this._duration = undefined;
+            this._enter({ phase: 'idle' });
         }
 
         canPlayMediaType(mediaType) {

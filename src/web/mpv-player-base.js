@@ -15,9 +15,18 @@
             this._hasConnection = false;
             this._seeking = false;
 
-            this._currentSrc = null;
-            this._currentPlayOptions = null;
-            this._started = false;
+            // What the player is doing: exactly one phase, holding only what
+            // that phase needs. `options` are the play options of the media.
+            //   { phase: 'idle' }
+            //   { phase: 'opening', options }    video dialog opening; mpv not asked yet
+            //   { phase: 'loading', options }    mpv asked to load; not playing yet
+            //   { phase: 'playing', options }
+            //   { phase: 'fadingOut', options, faded, leave, teardown }    stopped music fading out
+            //   { phase: 'stopping', options, teardown }    reporting 'stopped'; src still readable
+            // A phase that holds something to release carries `leave`. A phase
+            // whose end tears the player down carries `teardown`, so however it
+            // ends, the teardown follows.
+            this._playback = { phase: 'idle' };
 
             this.handlers = {
                 onPlaying: null,
@@ -31,7 +40,7 @@
                 onDuration: (duration) => { this._duration = duration; },
                 onError: (error) => {
                     console.error(`[Media] [${this.logTag}] media error:`, error);
-                    this.events.trigger(this, 'error', [{ type: 'mediadecodeerror' }]);
+                    this._reportError();
                 }
             };
 
@@ -65,14 +74,40 @@
             p.paused.disconnect(this.handlers.onPause);
         }
 
-        onEndedInternal() {
-            this.events.trigger(this, 'stopped', [{ src: this._currentSrc }]);
-            this._currentTime = null;
-            this._currentSrc = null;
-            this._currentPlayOptions = null;
+        // The only way the playback changes phase: the phase left behind
+        // releases what it held, so nothing of it outlives it.
+        _enter(playback) {
+            const left = this._playback;
+            this._playback = playback;
+            if (left.leave) left.leave();
         }
 
-        currentSrc() { return this._currentSrc; }
+        onEndedInternal() {
+            const { phase, options, teardown } = this._playback;
+            if (phase === 'idle' || phase === 'stopping') return;
+            const stopping = { phase: 'stopping', options, teardown };
+            this._enter(stopping);
+            this.events.trigger(this, 'stopped', [{ src: this.currentSrc() }]);
+            if (this._playback === stopping) this._finish(stopping);
+            if (this._playback.phase === 'idle') this._currentTime = null;
+        }
+
+        // Media that failed is over once its error has been reported, unless
+        // whoever heard the error already started something else.
+        _reportError() {
+            const failed = this._playback;
+            this.events.trigger(this, 'error', [{ type: 'mediadecodeerror' }]);
+            if (this._playback === failed) this._finish(failed);
+        }
+
+        // The media of `playback` is over: the player is idle, torn down
+        // first when that phase owed a teardown.
+        _finish(playback) {
+            if (playback.teardown) this.destroy();
+            else this._enter({ phase: 'idle' });
+        }
+
+        currentSrc() { return this._playback.options?.url ?? null; }
 
         getDeviceProfile(item, options) {
             return this.appHost?.getDeviceProfile
@@ -106,11 +141,10 @@
         setCurrentSrc(options) {
             return new Promise((resolve) => {
                 const val = options.url;
-                this._currentSrc = val;
+                this._enter({ phase: 'loading', options });
                 console.debug(`[Media] [${this.logTag}] Playing:`, val);
 
                 const ms = Math.round((options.playerStartPositionTicks || 0) / 10000);
-                this._currentPlayOptions = options;
                 this._currentTime = ms;
 
                 const { videoParam, audioParam, subParam, externalAudioUrl, externalSubUrl } = this._resolveTracks(options);
