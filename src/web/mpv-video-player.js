@@ -103,6 +103,14 @@
             });
         }
 
+        getDeviceProfile(item, options) {
+            if (this._playback.phase === 'aborted' && options?.isRetry) {
+                this.playbackManager.stop(this);
+                return new Promise(() => {});
+            }
+            return super.getDeviceProfile(item, options);
+        }
+
         async play(options) {
             if (this._playback.phase === 'aborted' && this.isChangingStream) {
                 this.playbackManager.stop(this);

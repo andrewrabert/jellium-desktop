@@ -36,6 +36,7 @@ impl cef::ImplLoadHandler for JfnLoadHandlerBuilder {
         _transition_type: TransitionType,
     ) {
         if frame.is_some_and(|f| CefBool::from(f.is_main()) == CefBool::True) {
+            self.inner.on_main_frame_load_start();
             self.inner.tell_server_address();
         }
     }

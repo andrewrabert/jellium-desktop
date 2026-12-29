@@ -23,6 +23,7 @@ use crate::web_overlay::WebOverlaySurface;
 
 use crate::frame_rate::FrameRate;
 use crate::paint_scheduler::{PaintMode, PaintScheduler};
+use crate::web_playback::PageLoads;
 
 mod accel;
 mod browser_ops;
@@ -246,6 +247,9 @@ pub(crate) struct Inner {
     /// The navigation waiting for a main frame.
     deferred_navigation: Arc<DeferredNavigation>,
 
+    /// Isolates per-page JS load IDs from browser-wide monotonic mpv load IDs.
+    page_loads: Arc<Mutex<PageLoads>>,
+
     // app-level callback slots, stored as boxed closures.
     message_handler: Mutex<Option<Box<MessageFn>>>,
     created_callback: Mutex<Option<Arc<CreatedFn>>>,
@@ -356,6 +360,7 @@ impl Inner {
             last_was_resized_ns: AtomicI64::new(0),
             popup: Mutex::new(PopupState::default()),
             deferred_navigation,
+            page_loads: Arc::new(Mutex::new(PageLoads::new())),
             message_handler: Mutex::new(None),
             created_callback: Mutex::new(None),
             context_menu_builder: Mutex::new(None),
@@ -386,6 +391,18 @@ impl Inner {
 
     pub(crate) const fn input(&self) -> &Arc<jfn_input::Router> {
         &self.input
+    }
+
+    pub(crate) const fn page_loads(&self) -> &Arc<Mutex<PageLoads>> {
+        &self.page_loads
+    }
+
+    pub(crate) fn on_main_frame_load_start(&self) {
+        self.page_loads.lock().on_page_load();
+    }
+
+    pub(crate) fn resolve_page_load(&self, native_load_id: u64) -> Option<u64> {
+        self.page_loads.lock().page_load_id(native_load_id)
     }
 
     pub(crate) fn apply_view_size(

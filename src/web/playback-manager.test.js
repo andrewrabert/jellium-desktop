@@ -746,3 +746,89 @@ test('navigating away while a transcode retry getPlaybackInfo request is in flig
         'Transcoded retry started playing on the page the user navigated to'
     );
 });
+
+test('navigating away during the retry timer stops playback even if getPlaybackInfo fails or returns ErrorCode', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { window, document, player, manager, reports, stream, self } = setup('video');
+    const direct = {
+        ...stream,
+        fullscreen: true,
+        url: 'https://example/unsupported-direct',
+        liveStreamId: null,
+        mediaSource: { SupportsTranscoding: true }
+    };
+
+    let getPlaybackInfoCalled = false;
+    // Mirrors jellyfin-web playbackmanager.js:1719-1780: changeStream reads
+    // player.streamInfo.liveStreamId, then awaits player.getDeviceProfile(item, { isRetry: true })
+    // before calling getPlaybackInfo (which has no .catch() and does not call
+    // changeStreamToUrl when validatePlaybackInfoResult returns false).
+    player.streamInfo = direct;
+    player.play(direct).then(() => {
+        manager.onPlaybackStarted(player, {}, direct);
+    }, () => {
+        manager.onPlaybackStarted(player, {}, direct);
+        setTimeout(() => {
+            const liveStreamId = player.streamInfo.liveStreamId;
+            void liveStreamId;
+            player.getDeviceProfile(direct.item, { isRetry: true }).then(() => {
+                getPlaybackInfoCalled = true;
+                // Simulate validatePlaybackInfoResult returning false / rejected getPlaybackInfo:
+                // changeStreamToUrl is never called.
+            });
+        }, 100);
+    });
+    await flush();
+
+    window._nativeEmit('error', 'decode failed');
+    await flush();
+    reports.length = 0;
+
+    // User navigates away during the 100ms timer before changeStream runs.
+    document.dispatchEvent({ type: 'viewshow', target: { id: 'homePage' } });
+    await flush();
+
+    t.mock.timers.tick(100);
+    await flush();
+
+    assert.equal(getPlaybackInfoCalled, false, 'Aborted retry should stop before requesting getPlaybackInfo');
+    assert.equal(self._currentPlayer, null, 'Player must be released when aborted retry never reaches play()');
+    assert.equal(player.streamInfo, null);
+    assert.ok(reports.includes('reportPlaybackStopped'));
+});
+
+for (const mediaType of ['audio', 'video']) {
+    test(`an initial ${mediaType} load error with both stream-copy fallbacks already disabled does not report playback started`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { window, player, manager, reports, stream, self } = setup(mediaType);
+        const exhausted = {
+            ...stream,
+            url: 'https://example/master.m3u8?allowVideoStreamCopy=false&allowAudioStreamCopy=false',
+            mediaSource: { SupportsTranscoding: true }
+        };
+        player.streamInfo = exhausted;
+        player.play(exhausted).then(() => {
+            manager.onPlaybackStarted(player, {}, exhausted);
+        }, (err) => {
+            manager.onPlaybackStarted(player, {}, exhausted);
+            setTimeout(() => {
+                manager.onPlaybackError.call(player, err, {
+                    type: err?.name === 'NotSupportedError' ? 'MEDIA_NOT_SUPPORTED' : 'PLAYER_ERROR',
+                    streamInfo: exhausted
+                });
+            }, 100);
+        });
+        await flush();
+
+        window._nativeEmit('error', 'decode failed');
+        await flush();
+
+        assert.ok(reports.includes('reportPlaybackStopped'), 'Exhausted initial load error must stop immediately');
+        assert.equal(
+            reports.includes('reportPlaybackStart'),
+            false,
+            'Exhausted initial load error must not report playback started before teardown'
+        );
+        assert.equal(self._currentPlayer, null);
+    });
+}

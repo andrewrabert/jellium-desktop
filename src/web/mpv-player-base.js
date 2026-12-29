@@ -107,6 +107,16 @@
             if (this._playback.phase === 'idle') this._currentTime = null;
         }
 
+        // Mirrors jellyfin-web's enablePlaybackRetryWithTranscoding check so
+        // an initial load whose stream-copy fallbacks are already exhausted is
+        // treated as fatal instead of triggering a bogus reportPlaybackStart.
+        _canRetryWithTranscoding(options) {
+            if (!options?.mediaSource?.SupportsTranscoding) return false;
+            const url = (options.url || '').toLowerCase();
+            return !url.includes('allowvideostreamcopy=false')
+                || !url.includes('allowaudiostreamcopy=false');
+        }
+
         // Media that failed is over in mpv, unless whoever heard the error
         // already tore the player down or started something else. When the
         // manager keeps the player active (e.g. a pending transcoding retry),
@@ -127,7 +137,7 @@
             // loads stay unsettled and report via the error event instead so
             // jellyfin-web does not report a start after teardown.
             if (failed.phase === 'loading' && failed.reject
-                && (this.isChangingStream || failed.options?.mediaSource?.SupportsTranscoding)) {
+                && (this.isChangingStream || this._canRetryWithTranscoding(failed.options))) {
                 this._enter({ phase: 'failed', options: failed.options });
                 failed.reject(error);
                 return;

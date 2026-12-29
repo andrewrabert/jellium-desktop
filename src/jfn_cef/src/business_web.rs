@@ -15,6 +15,7 @@ use crate::client::Inner;
 use crate::ipc::{
     ArgumentError, BrowserMessage, list_bool, list_double, list_int, list_string, list_u64,
 };
+use crate::web_playback::PageLoads;
 use jfn_color::{MalformedColor, Rgb};
 use jfn_config::CurrentSettings;
 use jfn_mpv::api::{AudioSelection, TRACK_DISABLE, TrackSelection};
@@ -72,6 +73,7 @@ struct WebMessages {
     playback: CoordinatorHandle,
     settings: CurrentSettings,
     directories: Directories,
+    page_loads: Arc<Mutex<PageLoads>>,
     fullscreen_before_osd: Mutex<bool>,
 }
 
@@ -98,6 +100,7 @@ pub(crate) fn install(
         playback,
         settings,
         directories,
+        page_loads: Arc::clone(client.page_loads()),
         fullscreen_before_osd: Mutex::new(false),
     };
     client.set_message_handler(Some(Box::new(move |message| {
@@ -154,6 +157,7 @@ fn report_metadata(playback: &CoordinatorHandle, metadata: MediaMetadata) {
 fn handle_player_load(
     args: &ListValue,
     playback: &CoordinatorHandle,
+    page_loads: &Mutex<PageLoads>,
 ) -> Result<(), WebMessageError> {
     let url = list_string(args, 0)?;
     let start_ms = list_int(args, 1)?;
@@ -164,12 +168,13 @@ fn handle_player_load(
     let external_audio_url = Some(list_string(args, 6)?).filter(|url| !url.is_empty());
     let external_sub_url = Some(list_string(args, 7)?).filter(|url| !url.is_empty());
     let is_infinite_stream = list_bool(args, 8)?;
-    let load_id = list_u64(args, 9)?;
+    let page_load_id = list_u64(args, 9)?;
+    let load_id = page_loads.lock().register(page_load_id);
     jfn_logging::log(
         jfn_logging::Category::Cef,
         jfn_logging::Level::Info,
         &format!(
-            "playerLoad: load={load_id} video={video} audio={audio_track} sub={subtitle} \
+            "playerLoad: load={load_id} page_load={page_load_id} video={video} audio={audio_track} sub={subtitle} \
              start={start_ms}ms infinite={is_infinite_stream} \
              extAudio={} extSub={} url={url}",
             external_audio_url.as_deref().unwrap_or_default(),
@@ -314,7 +319,7 @@ impl WebMessages {
         let playback = &self.playback;
         let player = playback.player();
         match name {
-            "playerLoad" => with_args(args, |a| handle_player_load(a, playback)),
+            "playerLoad" => with_args(args, |a| handle_player_load(a, playback, &self.page_loads)),
             "playerStop" => Ok(player.mpv()?.stop()?),
             "playerPause" => Ok(player.mpv()?.pause()?),
             "playerPlay" => Ok(player.mpv()?.play()?),
