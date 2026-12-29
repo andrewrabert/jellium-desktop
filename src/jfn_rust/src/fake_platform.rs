@@ -11,7 +11,7 @@ use jfn_platform_abi::{
     Ack, AllocError, CefPaths, DecorationOptions, DefaultMpvHost, DetachError, DisplayBackend,
     EffectiveDecorations, HostReleaseError, IdleInhibitLevel, Instance, LifecycleAccess,
     LivePlatform, LocalBoxFuture, MediaSink, MenuDelivery, MenuKind, MpvCreatedWindow, MpvHost,
-    OnText, PaintFrame, PlacedGeometry, Platform, PlatformError, PlatformInitError, PlatformLease,
+    PaintFrame, PlacedGeometry, Platform, PlatformError, PlatformInitError, PlatformLease,
     PreparedPlatform, Presented, ResizeGate, Scale, SurfaceHandle, SurfaceSize, TitlebarControls,
     Visibility, VisibilityCommit, WindowDecorations, WindowGeometry, WindowOwner, WindowPlacement,
     WindowPos, WindowSource, WindowState, WindowStateError, WindowTarget,
@@ -250,7 +250,9 @@ impl Platform for FakePlatform {
 
     fn set_shared_texture_unsupported(&self) {}
 
-    fn clipboard_read_text_async(&self, _on_done: OnText) -> Result<(), PlatformError> {
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
         Err(PlatformError::new("clipboard read", "fake platform"))
     }
 

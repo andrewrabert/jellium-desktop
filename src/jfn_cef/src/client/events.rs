@@ -79,20 +79,22 @@ impl Inner {
         if !p.web_paste_reads_clipboard() {
             return false;
         }
-        let inner = Arc::clone(self);
-        let requested = p.clipboard_read_text_async(Box::new(move |text| {
-            let Some(text) = text.filter(|t| !t.is_empty()) else {
-                return;
-            };
-            if let Err(e) = tasks::post_paste_js(Arc::clone(&inner), text.to_owned()) {
-                inner
-                    .surface()
-                    .platform()
-                    .failed(PlatformError::new("paste", e));
+        match p.clipboard_read_text_async() {
+            Ok(rx) => {
+                let inner = Arc::clone(self);
+                self.session.rt.spawn(async move {
+                    let Some(text) = rx.await.ok().flatten().filter(|t| !t.is_empty()) else {
+                        return;
+                    };
+                    if let Err(e) = tasks::post_paste_js(Arc::clone(&inner), text) {
+                        inner
+                            .surface()
+                            .platform()
+                            .failed(PlatformError::new("paste", e));
+                    }
+                });
             }
-        }));
-        if let Err(error) = requested {
-            p.failed(error);
+            Err(error) => p.failed(error),
         }
         true
     }

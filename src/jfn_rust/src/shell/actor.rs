@@ -1294,16 +1294,14 @@ fn queue_edit(
 /// Requests the OS clipboard's text; the reply arrives as
 /// [`Input::SelectionText`].
 fn read_clipboard(platform: &PlatformLease, shell: ShellHandle, reader: Reader) {
-    let requested = platform
-        .platform()
-        .clipboard_read_text_async(Box::new(move |text| {
-            shell.post(Input::SelectionText {
-                reader,
-                text: text.map(str::to_owned),
+    match platform.platform().clipboard_read_text_async() {
+        Ok(rx) => {
+            tokio::spawn(async move {
+                let text = rx.await.ok().flatten();
+                shell.post(Input::SelectionText { reader, text });
             });
-        }));
-    if let Err(error) = requested {
-        platform.failed(error);
+        }
+        Err(error) => platform.failed(error),
     }
 }
 
@@ -1314,14 +1312,14 @@ fn read_primary(platform: &PlatformLease, shell: ShellHandle, reader: Reader) {
         shell.post(Input::SelectionText { reader, text: None });
         return;
     };
-    let requested = primary.read_text_async(Box::new(move |text| {
-        shell.post(Input::SelectionText {
-            reader,
-            text: text.map(str::to_owned),
-        });
-    }));
-    if let Err(error) = requested {
-        platform.failed(error);
+    match primary.read_text_async() {
+        Ok(rx) => {
+            tokio::spawn(async move {
+                let text = rx.await.ok().flatten();
+                shell.post(Input::SelectionText { reader, text });
+            });
+        }
+        Err(error) => platform.failed(error),
     }
 }
 

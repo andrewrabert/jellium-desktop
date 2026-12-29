@@ -19,7 +19,7 @@ use crate::x11_state::{AlreadyInitialized, PaintServices, RealDisplay};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{AllocError, DetachError, LocalBoxFuture, PlatformError, PlatformInitError};
 pub use jfn_platform_abi::{
-    DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
+    DisplayBackend, IdleInhibitLevel, JfnRect, PaintFrame, Platform, Presented, ResizeGate,
     SurfaceHandle, SurfaceSize, TitlebarControls, Visibility, VisibilityCommit, WindowDecorations,
     WindowGeometry, WindowOwner, WindowPos,
 };
@@ -431,11 +431,13 @@ impl Platform for X11Platform {
         false
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
+    fn clipboard_read_text_async(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, PlatformError> {
         self.selections
             .get()
             .ok_or(SelectionError::NotInstalled)
-            .and_then(|selections| selections.read_text_async(Kind::Clipboard, on_done))
+            .and_then(|selections| selections.read_text_async(Kind::Clipboard))
             .map_err(|e| PlatformError::new("X11 clipboard read", e))
     }
 

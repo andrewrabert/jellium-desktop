@@ -74,7 +74,7 @@ use crate::overlays::{
 use crate::popup_protocol::{PopupCommand, PopupPaintError, Popups};
 use crate::probe::ScaleProbeError;
 use crate::runtime::WlRuntime;
-use crate::selection::{SelectionError, SelectionState};
+use crate::selection::{SelectionCommand, SelectionError, SelectionState};
 use crate::toplevel::{
     BootGeometry, DecorationRequest, EffectiveState, ModeRequest, ToplevelState,
 };
@@ -157,6 +157,7 @@ enum ClientCommand {
     #[cfg(feature = "kde-palette")]
     SetTitlebarPalette(String),
     Popup(PopupCommand),
+    Selection(SelectionCommand),
     Stop,
 }
 
@@ -236,13 +237,21 @@ impl ClientShared {
 
     fn send(&self, cmd: ClientCommand) {
         if let Err(error) = self.commands_tx.send(cmd) {
-            self.shutdown
-                .fail(PlatformError::new("Wayland client request", error));
+            self.shutdown.fail(PlatformError::new(
+                "Wayland client request",
+                error.to_string(),
+            ));
         }
     }
 
     pub(crate) fn popup(&self, cmd: PopupCommand) {
         let _ = self.commands_tx.send(ClientCommand::Popup(cmd));
+    }
+
+    pub(crate) fn send_selection(&self, cmd: SelectionCommand) -> Result<(), ()> {
+        self.commands_tx
+            .send(ClientCommand::Selection(cmd))
+            .map_err(|_| ())
     }
 
     pub(crate) fn set_cursor(&self, shape: CursorShape) -> bool {
@@ -389,6 +398,7 @@ impl ClientState {
             #[cfg(feature = "kde-palette")]
             ClientCommand::SetTitlebarPalette(path) => self.set_titlebar_palette(path),
             ClientCommand::Popup(popup) => self.apply_popup_command(popup),
+            ClientCommand::Selection(selection) => self.apply_selection_command(selection)?,
             ClientCommand::Stop => self.stopped = true,
         }
         Ok(())
@@ -693,8 +703,6 @@ async fn drive(
     socket: &AsyncFd<OwnedFd>,
 ) -> Result<(), ClientError> {
     let client = state.rt.client();
-    let selections = state.rt.selections();
-    let qh = queue.handle();
     loop {
         state.settle()?;
         if state.stopped {
@@ -738,14 +746,6 @@ async fn drive(
                 let color = *state.toplevel.theme_color.borrow_and_update();
                 state.set_theme_color(color)?;
             }
-            () = selections.woken() => {
-                drop(guard);
-                state.serve_selections(&qh)?;
-            }
-            ready = state.selection.pipe_ready() => {
-                drop(guard);
-                state.serve_pipe(ready)?;
-            }
             () = repeat_deadline(repeat_at) => {
                 drop(guard);
                 state.repeat_due();
@@ -777,9 +777,8 @@ fn run_client_loop(
             };
             let result = runtime.block_on(drive(conn, &mut queue, &mut state, &socket));
             state.input.cancel_all();
-            state.drain_selection_reads();
             state.toplevel.clear_presentation();
-            // Selection pipe AsyncFds and socket must drop while `runtime` is live.
+            // Socket registration must drop while `runtime` is live.
             drop(state);
             drop(socket);
             result
