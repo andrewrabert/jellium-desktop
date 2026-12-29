@@ -48,7 +48,6 @@ impl WebPlayback {
                         );
                         if let Some(rate) = RefreshRate::from_hz(hz) {
                             overlay.display.report(RefreshSource::MpvDisplayFps, rate);
-                            overlay.set_refresh_rate(rate);
                         }
                         continue;
                     }
