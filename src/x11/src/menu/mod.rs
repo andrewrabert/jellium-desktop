@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::time::Sleep;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError, ReplyOrIdError};
@@ -121,7 +122,7 @@ impl X11MenuHost {
                 move || {
                     let ended = popup_thread(&mut queued, host, paint, &engine)
                         .inspect_err(|error| tracing::error!(%error, "X11 popup worker failed"));
-                    popup.close(queued, &engine);
+                    popup.close(queued);
                     ended
                 }
             })
@@ -198,13 +199,10 @@ impl X11PopupSurface {
         }
     }
 
-    fn close(&self, mut rx: UnboundedReceiver<Op>, engine: &SoftwareMenu) {
+    fn close(&self, rx: UnboundedReceiver<Op>) {
         *self.tx.lock() = None;
-        while let Ok(op) = rx.try_recv() {
-            if let Op::Create { generation, .. } = op {
-                engine.on_done(generation);
-            }
-        }
+        // Dropping `rx` drops every queued `Op::Create`'s `done` sender.
+        drop(rx);
     }
 }
 
@@ -220,8 +218,12 @@ impl PopupSurface for X11PopupSurface {
         WindowBasis::FIXED
     }
 
-    fn create(&self, generation: Generation, place: MenuPlacement) {
-        self.send(Op::Create { generation, place });
+    fn create(&self, generation: Generation, place: MenuPlacement, done: oneshot::Sender<()>) {
+        self.send(Op::Create {
+            generation,
+            place,
+            done,
+        });
     }
 
     fn present(&self, paint: MenuPaint) {
@@ -237,6 +239,7 @@ enum Op {
     Create {
         generation: Generation,
         place: MenuPlacement,
+        done: oneshot::Sender<()>,
     },
     Present(MenuPaint),
     Destroy {
@@ -327,6 +330,8 @@ struct Window {
     win: XWindow,
     gc: Gcontext,
     buf: ShmBuffer,
+    /// Held for the lifetime of the popup window; dropping it notifies the menu.
+    _done: oneshot::Sender<()>,
 }
 
 struct PopupLoop<'a> {
@@ -356,7 +361,11 @@ async fn grab_deadline(timeout: &mut Option<(Generation, Pin<Box<Sleep>>)>) -> G
 impl PopupLoop<'_> {
     fn on_op(&mut self, op: Op) -> Result<(), PopupError> {
         match op {
-            Op::Create { generation, place } => self.create(generation, place)?,
+            Op::Create {
+                generation,
+                place,
+                done,
+            } => self.create(generation, place, done)?,
             Op::Present(paint) => self.present(&paint)?,
             Op::Destroy { generation } => {
                 if self.owns(generation) {
@@ -373,9 +382,14 @@ impl PopupLoop<'_> {
             .is_some_and(|w| w.generation == generation)
     }
 
-    fn create(&mut self, generation: Generation, place: MenuPlacement) -> Result<(), PopupError> {
+    fn create(
+        &mut self,
+        generation: Generation,
+        place: MenuPlacement,
+        done: oneshot::Sender<()>,
+    ) -> Result<(), PopupError> {
         self.tear_down()?;
-        self.phase = Phase::Grabbing(self.build(generation, place)?);
+        self.phase = Phase::Grabbing(self.build(generation, place, done)?);
         self.watch_releases(true)?;
         self.try_grab()?;
         if matches!(self.phase, Phase::Grabbing(_)) {
@@ -421,7 +435,12 @@ impl PopupLoop<'_> {
         self.watch_releases(false)
     }
 
-    fn build(&self, generation: Generation, place: MenuPlacement) -> Result<Window, BuildError> {
+    fn build(
+        &self,
+        generation: Generation,
+        place: MenuPlacement,
+        done: oneshot::Sender<()>,
+    ) -> Result<Window, BuildError> {
         let (anchor, extent) = (place.anchor, place.view.physical());
         let site = self.menu_site().ok_or(BuildError::NoMenuSite)?;
         let (wx, wy) = Self::place(&site, anchor, extent)?;
@@ -459,6 +478,7 @@ impl PopupLoop<'_> {
             win,
             gc,
             buf: ShmBuffer::empty(),
+            _done: done,
         })
     }
 

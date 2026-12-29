@@ -8,6 +8,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
 use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface as _};
 use smithay_client_toolkit::shm::slot::{ActivateSlotError, Buffer as SlotBuffer};
+use tokio::sync::oneshot;
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_positioner::{
@@ -32,6 +33,7 @@ pub enum PopupCommand {
         generation: Generation,
         place: MenuPlacement,
         input: Arc<dyn InputTarget>,
+        done: oneshot::Sender<()>,
     },
     Paint(MenuPaint),
     Destroy {
@@ -44,6 +46,8 @@ struct LivePopup {
     popup: Popup,
     viewport: WpViewport,
     input: Arc<dyn InputTarget>,
+    /// Held for the lifetime of the popup; dropping it notifies the menu.
+    _done: oneshot::Sender<()>,
 }
 
 impl LivePopup {
@@ -105,6 +109,13 @@ impl PopupMapping {
         }
     }
 
+    fn take_live(&mut self) -> Option<LivePopup> {
+        match std::mem::take(self) {
+            Self::None => None,
+            Self::Created { live } | Self::Mapped { live, .. } => Some(live),
+        }
+    }
+
     fn paint(&mut self, buffer: SlotBuffer, paint: &MenuPaint) -> Result<(), ActivateSlotError> {
         let (live, retired) = match std::mem::take(self) {
             Self::None => return Ok(()),
@@ -147,9 +158,10 @@ impl ClientState {
                 generation,
                 place,
                 input,
-            } => self.create_popup(generation, place, &input),
+                done,
+            } => self.create_popup(generation, place, input, done),
             PopupCommand::Paint(paint) => self.paint_popup(&paint),
-            PopupCommand::Destroy { generation } => self.destroy_popup(generation),
+            PopupCommand::Destroy { generation } => self.dismiss_popup(generation),
         }
     }
 
@@ -157,32 +169,27 @@ impl ClientState {
         &mut self,
         generation: Generation,
         place: MenuPlacement,
-        input: &Arc<dyn InputTarget>,
+        input: Arc<dyn InputTarget>,
+        done: oneshot::Sender<()>,
     ) {
         if generation.get() <= self.popups.latest_generation || place.serial == 0 {
-            input.dismissed();
             return;
         }
         let Some(seat) = self.input.seat.clone() else {
-            input.dismissed();
             return;
         };
         self.popups.latest_generation = generation.get();
-        if let Some(live) = self.popups.current.live() {
-            self.input.protocol.retire(&live.popup.wl_surface().id());
+        if let Some(previous) = self.popups.current.take_live() {
+            self.input
+                .protocol
+                .retire(&previous.popup.wl_surface().id());
         }
-        self.popups.current = PopupMapping::None;
         let rt = self.rt;
         let created = rt.window().with_basis(place.basis, || {
-            self.open_popup(generation, place, input.clone(), &seat)
+            self.open_popup(generation, place, input, done, &seat)
         });
-        match created {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.failed(e);
-                input.dismissed();
-            }
-            Err(Superseded) => input.dismissed(),
+        if let Ok(Err(e)) = created {
+            self.failed(e);
         }
     }
 
@@ -191,6 +198,7 @@ impl ClientState {
         generation: Generation,
         place: MenuPlacement,
         input: Arc<dyn InputTarget>,
+        done: oneshot::Sender<()>,
         seat: &wayland_client::protocol::wl_seat::WlSeat,
     ) -> Result<(), GlobalError> {
         let positioner = positioner(&self.xdg_shell, place.anchor, place.view.logical())?;
@@ -227,6 +235,7 @@ impl ClientState {
                 popup,
                 viewport,
                 input,
+                _done: done,
             },
         };
         Ok(())
@@ -258,26 +267,13 @@ impl ClientState {
         Ok(())
     }
 
-    fn destroy_popup(&mut self, generation: Generation) {
+    pub(crate) fn dismiss_popup(&mut self, generation: Generation) {
         if self.popups.current.generation() != Some(generation) {
             return;
         }
-        if let Some(live) = self.popups.current.live() {
+        if let Some(live) = self.popups.current.take_live() {
             self.input.protocol.retire(&live.popup.wl_surface().id());
-        }
-        self.popups.current = PopupMapping::None;
-    }
-
-    pub(crate) fn dismiss_popup(&mut self, generation: Generation) {
-        let input = self
-            .popups
-            .current
-            .live()
-            .filter(|live| live.generation == generation)
-            .map(|live| live.input.clone());
-        self.destroy_popup(generation);
-        if let Some(input) = input {
-            input.dismissed();
+            // Dropping `live` drops `_done`, resolving the menu if still open.
         }
     }
 

@@ -55,7 +55,6 @@ impl SurfacePoint {
 pub trait InputTarget: Send + Sync {
     fn registered(&self, _surface: &WlSurface) {}
     fn configured(&self, _size: jfn_platform_abi::LogicalSize) {}
-    fn dismissed(&self) {}
     fn motion(&self, _at: &SurfacePoint, _modifiers: u32) {}
     fn leave(&self, _at: &SurfacePoint, _modifiers: u32) {}
     fn button(&self, _button: u32, _pressed: bool, _at: &SurfacePoint, _modifiers: u32) {}
