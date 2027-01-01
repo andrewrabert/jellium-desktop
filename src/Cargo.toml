@@ -64,7 +64,7 @@ wgpu = "=30.0.2"
 windows = "0.101"
 windows-core = "0.101"
 windows-sys = "0.101"
-zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+zbus = { version = "6.10.0", default-features = false, features = ["tokio", "service"] }
 
 [workspace.lints.rust]
 warnings = "deny"
